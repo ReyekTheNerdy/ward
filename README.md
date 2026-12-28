@@ -28,6 +28,22 @@ make build
 make test
 ```
 
+### Cross-Compilation
+
+Override `CC` and `TARGET` to isolate cross-compiled artifacts under `build/<target>/`:
+
+```sh
+# Linux -> Windows (MinGW-w64)
+make build CC=x86_64-w64-mingw32-gcc TARGET=x86_64-w64-mingw32
+
+# Using zig cc (any target)
+make build CC="zig cc -target aarch64-linux-musl" TARGET=aarch64-linux-musl
+make build CC="zig cc -target aarch64-macos"      TARGET=aarch64-macos
+
+# Package a release archive (build/dist/ward-<VERSION>-<TARGET>.tar.gz)
+make dist VERSION=0.1.0 TARGET=x86_64-linux-gnu
+```
+
 ### Run an Example
 
 ```sh

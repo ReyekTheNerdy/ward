@@ -71,6 +71,7 @@ Source (.wd)
 | `mir_drop` | Explicit `copy`/`move` tagging, reverse-order scope drops, conditional `_drop_x` flags, array/enum drops. |
 | `codegen_c` | Flat C11 emitter (labels/`goto`, NPO pointers, ZST elision, array wrappers, static vtable thunks). |
 | `toml`, `manifest` | Zero-dependency TOML parser and `scroll.toml` loader (`[scroll]`, `[dependencies]`, `[features]`, `[c-dependencies]`). |
+| `platform` | OS abstraction shim (POSIX & Win32) for process execution, temp dirs, canonical paths, and directory traversal. |
 | `driver`, `main` | CLI (`build`, `run`, `check`, `clean`, `--emit=ast|mir|c`), scroll resolution, `cc` invocation. |
 
 ## C11 Engineering Standards & Invariants

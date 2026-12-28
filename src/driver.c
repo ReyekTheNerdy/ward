@@ -1,6 +1,3 @@
-#define _POSIX_C_SOURCE 200809L
-#define _XOPEN_SOURCE 700
-
 #include "ward/driver.h"
 
 #include "ward/arena.h"
@@ -15,19 +12,14 @@
 #include "ward/mir_drop.h"
 #include "ward/mono.h"
 #include "ward/parser.h"
+#include "ward/platform.h"
 #include "ward/sema.h"
 
-#include <dirent.h>
 #include <errno.h>
-#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 static void set_err(char *buf, size_t size, const char *fmt, ...) {
     if (buf == NULL || size == 0) {
@@ -127,77 +119,7 @@ bool ward_parse_args(int argc, const char *const *argv, WardOptions *out_opts,
 
 static int run_cc_argv(const char *cc, char *const *cc_argv, char *err_buf,
                        size_t err_buf_size) {
-    if (err_buf != NULL && err_buf_size > 0) {
-        err_buf[0] = '\0';
-    }
-    int err_pipe[2];
-    if (pipe(err_pipe) != 0) {
-        set_err(err_buf, err_buf_size, "pipe() failed: %s", strerror(errno));
-        return -1;
-    }
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        set_err(err_buf, err_buf_size, "fork() failed: %s", strerror(errno));
-        close(err_pipe[0]);
-        close(err_pipe[1]);
-        return -1;
-    }
-
-    if (pid == 0) {
-        close(err_pipe[0]);
-        (void)dup2(err_pipe[1], STDERR_FILENO);
-        close(err_pipe[1]);
-        execvp(cc, cc_argv);
-        _exit(127);
-    }
-
-    close(err_pipe[1]);
-
-    size_t used = 0;
-    char drain[256];
-    for (;;) {
-        ssize_t n = read(err_pipe[0], drain, sizeof(drain));
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            break;
-        }
-        if (n == 0) {
-            break;
-        }
-        if (err_buf != NULL && err_buf_size > 1 && used + 1 < err_buf_size) {
-            size_t avail = err_buf_size - 1 - used;
-            size_t to_copy = (size_t)n < avail ? (size_t)n : avail;
-            memcpy(err_buf + used, drain, to_copy);
-            used += to_copy;
-            err_buf[used] = '\0';
-        }
-    }
-    close(err_pipe[0]);
-
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) {
-            set_err(err_buf, err_buf_size, "waitpid() failed: %s",
-                    strerror(errno));
-            return -1;
-        }
-    }
-
-    if (WIFEXITED(status)) {
-        int code = WEXITSTATUS(status);
-        if (code != 0 && err_buf != NULL && err_buf_size > 0 &&
-            err_buf[0] == '\0') {
-            set_err(err_buf, err_buf_size, "'%s' exited with code %d", cc,
-                    code);
-        }
-        return code;
-    }
-
-    set_err(err_buf, err_buf_size, "'%s' terminated abnormally", cc);
-    return -1;
+    return ward_plat_run_process(cc, cc_argv, err_buf, err_buf_size);
 }
 
 int ward_cc_compile_c11(const char *cc_path, const char *c_source_path,
@@ -218,42 +140,7 @@ int ward_cc_compile_c11(const char *cc_path, const char *c_source_path,
 }
 
 int ward_exec_binary(const char *bin_path, int *out_exit_code) {
-    if (out_exit_code != NULL) {
-        *out_exit_code = -1;
-    }
-    if (bin_path == NULL) {
-        return -1;
-    }
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        return -1;
-    }
-
-    if (pid == 0) {
-        char *const argv[] = {(char *)bin_path, NULL};
-        execv(bin_path, argv);
-        _exit(127);
-    }
-
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) {
-            return -1;
-        }
-    }
-
-    if (WIFEXITED(status)) {
-        if (out_exit_code != NULL) {
-            *out_exit_code = WEXITSTATUS(status);
-        }
-        return 0;
-    }
-
-    if (WIFSIGNALED(status) && out_exit_code != NULL) {
-        *out_exit_code = 128 + WTERMSIG(status);
-    }
-    return -1;
+    return ward_plat_exec_binary(bin_path, out_exit_code);
 }
 
 static char *read_file_to_arena(Arena *arena, const char *path,
@@ -351,51 +238,19 @@ static void emit_diag_bag(const SourceMap *sm, const DiagBag *bag,
 }
 
 static bool path_is_dir(const char *path) {
-    struct stat st;
-    return path != NULL && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+    return ward_plat_is_dir(path);
 }
 
 static bool path_exists_file(const char *path) {
-    struct stat st;
-    return path != NULL && stat(path, &st) == 0 && S_ISREG(st.st_mode);
+    return ward_plat_is_file(path);
 }
 
 static int ensure_dir(const char *path) {
-    if (mkdir(path, 0755) == 0) {
-        return 0;
-    }
-    return errno == EEXIST ? 0 : -1;
+    return ward_plat_mkdir(path);
 }
 
 static int rm_rf(const char *path) {
-    struct stat st;
-    if (lstat(path, &st) != 0) {
-        return errno == ENOENT ? 0 : -1;
-    }
-    if (!S_ISDIR(st.st_mode)) {
-        return unlink(path);
-    }
-    DIR *d = opendir(path);
-    if (d == NULL) {
-        return -1;
-    }
-    struct dirent *ent;
-    int rc = 0;
-    while ((ent = readdir(d)) != NULL) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
-            continue;
-        }
-        char child[1024];
-        (void)snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
-        if (rm_rf(child) != 0) {
-            rc = -1;
-        }
-    }
-    closedir(d);
-    if (rmdir(path) != 0) {
-        rc = -1;
-    }
-    return rc;
+    return ward_plat_rm_rf(path);
 }
 
 /* ---------- Scroll Graph Loader (Multi-File Modules + C-Deps) ---------- */
@@ -423,8 +278,8 @@ typedef struct ScrollGraph {
 } ScrollGraph;
 
 static const char *canonical_dir(Arena *arena, const char *dir) {
-    char resolved[PATH_MAX];
-    if (realpath(dir, resolved) != NULL) {
+    char resolved[4096];
+    if (ward_plat_realpath(dir, resolved, sizeof(resolved))) {
         return arena_strndup(arena, resolved, strlen(resolved));
     }
     return arena_strndup(arena, dir, strlen(dir));
@@ -776,8 +631,8 @@ int ward_driver_run(const WardOptions *opts, FILE *out_stream,
         }
         (void)snprintf(c_path, sizeof(c_path), "%s/%s.c", build_dir,
                        graph.root->name);
-        (void)snprintf(default_bin, sizeof(default_bin), "%s/%s", build_dir,
-                       graph.root->name);
+        (void)snprintf(default_bin, sizeof(default_bin), "%s/%s%s", build_dir,
+                       graph.root->name, WARD_EXE_SUFFIX);
         if (write_text_file(c_path, c_src) != 0) {
             diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
                        "failed to write generated C file '%s': %s", c_path,
@@ -902,9 +757,8 @@ int ward_driver_run(const WardOptions *opts, FILE *out_stream,
     }
 
     /* Single-file mode */
-    char dir_tmpl[] = "/tmp/ward_drv_XXXXXX";
-    char *tmp_dir = mkdtemp(dir_tmpl);
-    if (tmp_dir == NULL) {
+    char tmp_dir[512];
+    if (ward_plat_mkdtemp("ward_drv_", tmp_dir, sizeof(tmp_dir)) != 0) {
         diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
                    "failed to create temporary directory: %s", strerror(errno));
         emit_diag_bag(&sm, &bag, err_stream);
@@ -912,7 +766,7 @@ int ward_driver_run(const WardOptions *opts, FILE *out_stream,
         return 1;
     }
 
-    char c_path[512];
+    char c_path[640];
     (void)snprintf(c_path, sizeof(c_path), "%s/ward_out.c", tmp_dir);
 
     if (write_text_file(c_path, c_src) != 0) {
@@ -920,19 +774,19 @@ int ward_driver_run(const WardOptions *opts, FILE *out_stream,
                    "failed to write temporary C file '%s': %s", c_path,
                    strerror(errno));
         emit_diag_bag(&sm, &bag, err_stream);
-        (void)unlink(c_path);
-        (void)rmdir(tmp_dir);
+        (void)ward_plat_remove_file(c_path);
+        (void)ward_plat_rmdir(tmp_dir);
         arena_free_all(&arena);
         return 1;
     }
 
     char default_out[512];
-    char run_bin_path[512];
+    char run_bin_path[640];
     const char *bin_path = NULL;
 
     if (opts->cmd == WARD_CMD_RUN) {
-        (void)snprintf(run_bin_path, sizeof(run_bin_path), "%s/ward_prog",
-                       tmp_dir);
+        (void)snprintf(run_bin_path, sizeof(run_bin_path), "%s/ward_prog%s",
+                       tmp_dir, WARD_EXE_SUFFIX);
         bin_path = run_bin_path;
     } else {
         if (opts->output_path != NULL && opts->output_path[0] != '\0') {
@@ -947,7 +801,7 @@ int ward_driver_run(const WardOptions *opts, FILE *out_stream,
     char cc_err[1024];
     int cc_rc = ward_cc_compile_c11(opts->cc_path, c_path, bin_path, cc_err,
                                     sizeof(cc_err));
-    (void)unlink(c_path);
+    (void)ward_plat_remove_file(c_path);
 
     if (cc_rc != 0) {
         diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
@@ -955,9 +809,9 @@ int ward_driver_run(const WardOptions *opts, FILE *out_stream,
                    cc_err[0] != '\0' ? cc_err : "unknown error");
         emit_diag_bag(&sm, &bag, err_stream);
         if (opts->cmd == WARD_CMD_RUN) {
-            (void)unlink(run_bin_path);
+            (void)ward_plat_remove_file(run_bin_path);
         }
-        (void)rmdir(tmp_dir);
+        (void)ward_plat_rmdir(tmp_dir);
         arena_free_all(&arena);
         return 1;
     }
@@ -966,8 +820,8 @@ int ward_driver_run(const WardOptions *opts, FILE *out_stream,
     if (opts->cmd == WARD_CMD_RUN) {
         int child_exit = 1;
         int exec_rc = ward_exec_binary(run_bin_path, &child_exit);
-        (void)unlink(run_bin_path);
-        (void)rmdir(tmp_dir);
+        (void)ward_plat_remove_file(run_bin_path);
+        (void)ward_plat_rmdir(tmp_dir);
         if (exec_rc != 0) {
             diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
                        "failed to execute compiled binary");
@@ -977,7 +831,7 @@ int ward_driver_run(const WardOptions *opts, FILE *out_stream,
         }
         result = child_exit;
     } else {
-        (void)rmdir(tmp_dir);
+        (void)ward_plat_rmdir(tmp_dir);
     }
 
     arena_free_all(&arena);
