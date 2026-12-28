@@ -1,0 +1,7 @@
+// expect-code: E0405
+// expect-line: 6
+// expect-msg: incompatible lifetime
+fn pick<'a, 'b>(x: &'a i32, y: &'b i32) -> &'a i32 {
+    let _unused = *x;
+    return y;
+}

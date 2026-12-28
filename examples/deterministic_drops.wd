@@ -1,0 +1,81 @@
+// Demonstrates Milestone 2 deterministic drops (RAII), move semantics,
+// conditional-move drop flags, early `?` cleanup, and Option<Resource> drops.
+
+extern "C" fn puts(s: *const u8) -> i32;
+
+struct Resource {
+    id: i32,
+}
+
+impl Resource {
+    fn drop(self: &mut Self) {
+        match self.id {
+            1 => { puts("dropped 1"); }
+            2 => { puts("dropped 2"); }
+            3 => { puts("dropped 3"); }
+            4 => { puts("dropped 4"); }
+            5 => { puts("dropped 5"); }
+            6 => { puts("dropped 6"); }
+            7 => { puts("dropped 7"); }
+            8 => { puts("dropped 8"); }
+            _ => { puts("dropped ?"); }
+        }
+    }
+}
+
+fn consume(r: Resource) {
+    // `r` is dropped deterministically when `consume` returns.
+}
+
+fn normal_scope() {
+    let a = Resource { id: 1 };
+    let b = Resource { id: 2 };
+}
+
+fn conditional_move(should_move: bool, id: i32) {
+    let r = Resource { id: id };
+    if should_move {
+        consume(r);
+    }
+    puts("after if");
+}
+
+fn fail_step() -> Result<(), i32> {
+    return Err(1);
+}
+
+fn early_try() -> Result<(), i32> {
+    let first = Resource { id: 5 };
+    let second = Resource { id: 6 };
+    fail_step()?;
+    let third = Resource { id: 7 };
+    return Ok(());
+}
+
+fn option_drop(present: bool) {
+    let opt: Option<Resource> = if_make_opt(present);
+}
+
+fn if_make_opt(present: bool) -> Option<Resource> {
+    if present {
+        return Some(Resource { id: 8 });
+    }
+    return None;
+}
+
+fn main() -> i32 {
+    normal_scope();
+    conditional_move(true, 3);
+    conditional_move(false, 4);
+    let r: Result<(), i32> = early_try();
+    let code: i32 = match r {
+        Ok(_) => 1,
+        Err(e) => e,
+    };
+    option_drop(true);
+    option_drop(false);
+    if code == 1 {
+        return 0;
+    }
+    return 1;
+}

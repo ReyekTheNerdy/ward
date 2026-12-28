@@ -1,0 +1,73 @@
+// Traits, bounded comptime, T.implements(Trait), and opt-in &dyn Trait dispatch.
+
+extern "C" fn puts(s: *const u8) -> i32;
+
+trait Formatter {
+    fn format(self: &Self) -> i32;
+    fn bump(self: &mut Self, delta: i32) -> i32;
+}
+
+struct Metric {
+    value: i32,
+}
+
+struct Ratio {
+    num: i32,
+    den: i32,
+}
+
+struct Plain {
+    raw: i32,
+}
+
+impl Formatter for Metric {
+    fn format(self: &Self) -> i32 {
+        puts("format:Metric");
+        return self.value;
+    }
+
+    fn bump(self: &mut Self, delta: i32) -> i32 {
+        self.value = self.value + delta;
+        return self.value;
+    }
+}
+
+impl Formatter for Ratio {
+    fn format(self: &Self) -> i32 {
+        puts("format:Ratio");
+        return self.num / self.den;
+    }
+
+    fn bump(self: &mut Self, delta: i32) -> i32 {
+        self.num = self.num + delta * self.den;
+        return self.num / self.den;
+    }
+}
+
+// Static dispatch via bounded comptime parameter
+fn static_format(comptime T: Formatter, x: &T) -> i32 {
+    return x.format();
+}
+
+// Opt-in dynamic dispatch via fat pointer (&dyn Formatter / &mut dyn Formatter)
+fn dynamic_format(f: &dyn Formatter) -> i32 {
+    return f.format();
+}
+
+fn dynamic_bump(f: &mut dyn Formatter, d: i32) -> i32 {
+    return f.bump(d);
+}
+
+fn main() -> i32 {
+    comptime assert(Metric.implements(Formatter), "Metric implements Formatter");
+    comptime assert(!Plain.implements(Formatter), "Plain does not implement Formatter");
+
+    var m: Metric = Metric { value: 10 };
+    var r: Ratio = Ratio { num: 30, den: 3 };
+
+    let a: i32 = static_format(Metric, &m);  // 10
+    let b: i32 = dynamic_format(&r);         // 10
+    let c: i32 = dynamic_bump(&mut m, 2);    // 12
+    let d: i32 = dynamic_format(&m);         // 12 (total 44 - 2 = 42)
+    return a + b + c + d - 2;
+}

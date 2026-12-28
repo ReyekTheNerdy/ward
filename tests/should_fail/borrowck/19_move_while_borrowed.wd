@@ -1,0 +1,12 @@
+// expect-code: E0404
+// expect-line: 10
+// expect-msg: cannot move out of 'r' because it is borrowed
+struct Res { id: i32 }
+impl Res { fn drop(self: &mut Self) {} }
+fn take(r: Res) {}
+fn main() -> i32 {
+    let r = Res { id: 1 };
+    let br = &r;
+    take(r);
+    return br.id;
+}

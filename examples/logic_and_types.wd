@@ -1,0 +1,29 @@
+// Demonstrates Milestone 1 primitive types (`i32`, `u8`, `bool`, `()`),
+// short-circuit boolean operators, unary operators, and inner-block shadowing.
+
+fn is_ascii_upper(ch: u8) -> bool {
+    return ch >= 65 && ch <= 90;
+}
+
+fn noop() {
+    let unit_val: () = ();
+    let _copy: () = unit_val;
+    return;
+}
+
+fn main() -> i32 {
+    noop();
+
+    let letter: u8 = 87; // 'W'
+    var score: i32 = 10;
+
+    if is_ascii_upper(letter) || !true {
+        let score: i32 = -5; // shadows outer `score` inside this block
+        if score < 0 {
+            noop();
+        }
+    }
+
+    score = score + 32;
+    return score;
+}

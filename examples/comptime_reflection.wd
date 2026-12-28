@@ -1,0 +1,31 @@
+// Comptime reflection, dead-branch pruning, and monomorphization example.
+
+extern "C" fn puts(s: *const u8) -> i32;
+
+fn max(comptime T: type, a: T, b: T) -> T {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+fn extract_or_add_size(comptime T: type, val: T, fallback: i32) -> i32 {
+    puts(T.name());
+    comptime if T.is_option() {
+        comptime assert(T.unwrap_type() == i32, "expected Option<i32>");
+        return match val {
+            Some(x) => x,
+            None => fallback,
+        };
+    } else {
+        comptime assert(T.is_c_abi(), "expected C-ABI scalar");
+        return val + T.size();
+    }
+}
+
+fn main() -> i32 {
+    let a: i32 = extract_or_add_size(Option<i32>, Some(20), 0);
+    let b: i32 = extract_or_add_size(Option<i32>, None, 10);
+    let c: i32 = extract_or_add_size(i32, max(i32, 3, 8), 99);
+    return a + b + c; // 20 + 10 + (8 + 4) = 42
+}

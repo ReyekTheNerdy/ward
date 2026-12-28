@@ -1,0 +1,377 @@
+#include "test_harness.h"
+#include "ward/arena.h"
+#include "ward/diag.h"
+#include "ward/intern.h"
+#include "ward/lexer.h"
+
+#include <string.h>
+
+typedef struct LexFixture {
+    Arena arena;
+    Interner interner;
+    SourceMap sm;
+    DiagBag diags;
+    FileId fid;
+    Lexer lexer;
+} LexFixture;
+
+static void fixture_init(LexFixture *fx, const char *src) {
+    arena_init(&fx->arena, 0);
+    interner_init(&fx->interner, &fx->arena, 64);
+    source_map_init(&fx->sm, &fx->arena);
+    diag_bag_init(&fx->diags, &fx->arena);
+    fx->fid = source_map_add(&fx->sm, "test.wd", src, strlen(src));
+    lexer_init(&fx->lexer, fx->fid, &fx->sm, &fx->arena, &fx->interner,
+               &fx->diags);
+}
+
+static void fixture_free(LexFixture *fx) {
+    arena_free_all(&fx->arena);
+}
+
+TEST(test_lex_keywords_and_identifiers) {
+    LexFixture fx;
+    fixture_init(&fx,
+                 "fn extern let var if else while return true false const mut "
+                 "i32 u8 bool null _foo bar123 _foo");
+
+    const TokenKind expected_kw[] = {
+        TOK_KW_FN,   TOK_KW_EXTERN, TOK_KW_LET,   TOK_KW_VAR,
+        TOK_KW_IF,   TOK_KW_ELSE,   TOK_KW_WHILE, TOK_KW_RETURN,
+        TOK_KW_TRUE, TOK_KW_FALSE,  TOK_KW_CONST, TOK_KW_MUT,
+    };
+    size_t nkw = sizeof(expected_kw) / sizeof(expected_kw[0]);
+
+    for (size_t i = 0; i < nkw; i++) {
+        Token t = lexer_next(&fx.lexer);
+        ASSERT_EQ_INT(t.kind, expected_kw[i]);
+        ASSERT_NE(t.sym, SYM_INVALID);
+    }
+
+    const char *expected_idents[] = {"i32", "u8", "bool", "null", "_foo",
+                                     "bar123"};
+    SymId foo_sym = SYM_INVALID;
+    for (size_t i = 0; i < 6; i++) {
+        Token t = lexer_next(&fx.lexer);
+        ASSERT_EQ_INT(t.kind, TOK_IDENT);
+        ASSERT_STREQ(interner_cstr(&fx.interner, t.sym), expected_idents[i]);
+        if (i == 4) {
+            foo_sym = t.sym;
+        }
+    }
+
+    /* Second occurrence of `_foo` must share the exact same SymId. */
+    Token foo2 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(foo2.kind, TOK_IDENT);
+    ASSERT_EQ_UINT(foo2.sym, foo_sym);
+
+    Token eof = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(eof.kind, TOK_EOF);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+
+    fixture_free(&fx);
+}
+
+TEST(test_lex_operators_and_punctuation) {
+    LexFixture fx;
+    fixture_init(&fx, "(){},:;->+-*/! ==!=<<=>>=&&||");
+
+    const TokenKind expected[] = {
+        TOK_LPAREN,    TOK_RPAREN, TOK_LBRACE,  TOK_RBRACE, TOK_COMMA,
+        TOK_COLON,     TOK_SEMI,   TOK_ARROW,   TOK_PLUS,   TOK_MINUS,
+        TOK_STAR,      TOK_SLASH,  TOK_BANG,    TOK_EQ_EQ,  TOK_BANG_EQ,
+        TOK_LT,        TOK_LT_EQ,  TOK_GT,      TOK_GT_EQ,  TOK_AMP_AMP,
+        TOK_PIPE_PIPE, TOK_EOF,
+    };
+    size_t n = sizeof(expected) / sizeof(expected[0]);
+
+    for (size_t i = 0; i < n; i++) {
+        Token t = lexer_next(&fx.lexer);
+        ASSERT_EQ_INT(t.kind, expected[i]);
+    }
+
+    /* Separate `=` vs `==` and `-` vs `->`. */
+    fixture_free(&fx);
+    fixture_init(&fx, "x = 1 - 2 -> i32");
+
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_IDENT);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_EQ);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_INT_LIT);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_MINUS);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_INT_LIT);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_ARROW);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_IDENT);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_EOF);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+
+    fixture_free(&fx);
+}
+
+TEST(test_lex_integers_and_spans) {
+    LexFixture fx;
+    const char *src = "let x = 0;\nlet y = 42;\nlet z = 123456789;";
+    fixture_init(&fx, src);
+
+    Token t_let = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(t_let.kind, TOK_KW_LET);
+    ASSERT_EQ_UINT(t_let.span.file_id, fx.fid);
+    ASSERT_EQ_UINT(t_let.span.offset, 0);
+    ASSERT_EQ_UINT(t_let.span.len, 3);
+
+    Token t_x = lexer_next(&fx.lexer);
+    ASSERT_EQ_UINT(t_x.span.offset, 4);
+    ASSERT_EQ_UINT(t_x.span.len, 1);
+
+    (void)lexer_next(&fx.lexer); /* = */
+    Token t_0 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(t_0.kind, TOK_INT_LIT);
+    ASSERT_EQ_UINT(t_0.int_val, 0);
+    ASSERT_EQ_UINT(t_0.span.offset, 8);
+    ASSERT_EQ_UINT(t_0.span.len, 1);
+    (void)lexer_next(&fx.lexer); /* ; */
+
+    /* Line 2: "let y = 42;" starting at offset 11 */
+    (void)lexer_next(&fx.lexer); /* let */
+    (void)lexer_next(&fx.lexer); /* y */
+    (void)lexer_next(&fx.lexer); /* = */
+    Token t_42 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(t_42.kind, TOK_INT_LIT);
+    ASSERT_EQ_UINT(t_42.int_val, 42);
+    ASSERT_EQ_UINT(t_42.span.offset, 19);
+    ASSERT_EQ_UINT(t_42.span.len, 2);
+
+    SourceLoc loc;
+    ASSERT_TRUE(source_map_loc(&fx.sm, t_42.span.file_id, t_42.span.offset,
+                               &loc));
+    ASSERT_EQ_UINT(loc.line, 2);
+    ASSERT_EQ_UINT(loc.col, 9);
+
+    (void)lexer_next(&fx.lexer); /* ; */
+    (void)lexer_next(&fx.lexer); /* let */
+    (void)lexer_next(&fx.lexer); /* z */
+    (void)lexer_next(&fx.lexer); /* = */
+    Token t_big = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(t_big.kind, TOK_INT_LIT);
+    ASSERT_EQ_UINT(t_big.int_val, 123456789ULL);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_SEMI);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_EOF);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+
+    fixture_free(&fx);
+}
+
+TEST(test_lex_strings_and_escapes) {
+    LexFixture fx;
+    fixture_init(&fx, "\"Hello from Ward\" \"\" \"a\\nb\\tc\\rd\\\\e\\\"f\\0g\"");
+
+    Token s1 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(s1.kind, TOK_STR_LIT);
+    ASSERT_EQ_UINT(s1.span.offset, 0);
+    ASSERT_EQ_UINT(s1.span.len, 17);
+    size_t len = 0;
+    const char *p1 = interner_get(&fx.interner, s1.sym, &len);
+    ASSERT_EQ_SIZE(len, 15);
+    ASSERT_STREQ(p1, "Hello from Ward");
+
+    Token s2 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(s2.kind, TOK_STR_LIT);
+    const char *p2 = interner_get(&fx.interner, s2.sym, &len);
+    ASSERT_EQ_SIZE(len, 0);
+    ASSERT_STREQ(p2, "");
+
+    Token s3 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(s3.kind, TOK_STR_LIT);
+    const char *p3 = interner_get(&fx.interner, s3.sym, &len);
+    const char expected_bytes[] = {'a', '\n', 'b', '\t', 'c',  '\r', 'd',
+                                   '\\', 'e', '"', 'f',  '\0', 'g'};
+    ASSERT_EQ_SIZE(len, sizeof(expected_bytes));
+    ASSERT_MEMEQ(p3, expected_bytes, sizeof(expected_bytes));
+
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_EOF);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+
+    fixture_free(&fx);
+}
+
+TEST(test_lex_comments_and_whitespace) {
+    LexFixture fx;
+    fixture_init(&fx,
+                 "// leading comment\r\n"
+                 "let a = 10 / 2; // trailing division check\n"
+                 "return a // comment at EOF without newline");
+
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_KW_LET);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_IDENT);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_EQ);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_INT_LIT);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_SLASH);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_INT_LIT);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_SEMI);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_KW_RETURN);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_IDENT);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_EOF);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+
+    fixture_free(&fx);
+}
+
+TEST(test_lex_error_unterminated_string) {
+    LexFixture fx;
+    fixture_init(&fx, "let s = \"unterminated\nlet x = 1;");
+
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_KW_LET);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_IDENT);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_EQ);
+
+    Token err_tok = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(err_tok.kind, TOK_ERROR);
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_EQ_UINT(fx.diags.error_count, 1);
+    ASSERT_STREQ(fx.diags.items[0].code, "E0102");
+
+    /* Lexer should recover cleanly on the next line. */
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_KW_LET);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_IDENT);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_EQ);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_INT_LIT);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_SEMI);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_EOF);
+
+    fixture_free(&fx);
+
+    /* Unterminated string at EOF without newline. */
+    fixture_init(&fx, "\"eof_unterminated");
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_ERROR);
+    ASSERT_EQ_UINT(fx.diags.error_count, 1);
+    ASSERT_STREQ(fx.diags.items[0].code, "E0102");
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_EOF);
+    fixture_free(&fx);
+}
+
+TEST(test_lex_error_invalid_chars_escapes_and_overflow) {
+    LexFixture fx;
+    fixture_init(&fx, "@ $ | \"bad\\q\" 99999999999999999999999999 ok");
+
+    Token t1 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(t1.kind, TOK_ERROR);
+    ASSERT_EQ_UINT(t1.span.offset, 0);
+    ASSERT_EQ_UINT(t1.span.len, 1);
+
+    Token t2 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(t2.kind, TOK_ERROR);
+
+    Token t3 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(t3.kind, TOK_ERROR);
+
+    Token t4 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(t4.kind, TOK_ERROR);
+
+    Token t5 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(t5.kind, TOK_ERROR);
+
+    Token ok = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(ok.kind, TOK_IDENT);
+    ASSERT_STREQ(interner_cstr(&fx.interner, ok.sym), "ok");
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_EOF);
+
+    ASSERT_EQ_UINT(fx.diags.error_count, 5);
+    ASSERT_STREQ(fx.diags.items[0].code, "E0101");
+    ASSERT_STREQ(fx.diags.items[1].code, "E0101");
+    ASSERT_STREQ(fx.diags.items[2].code, "E0101");
+    ASSERT_STREQ(fx.diags.items[3].code, "E0103");
+    ASSERT_STREQ(fx.diags.items[4].code, "E0104");
+
+    fixture_free(&fx);
+}
+
+TEST(test_lex_m2_structs_enums_and_refs) {
+    LexFixture fx;
+    fixture_init(&fx, "struct enum impl & &mut && . : ::");
+
+    const TokenKind expected[] = {
+        TOK_KW_STRUCT, TOK_KW_ENUM, TOK_KW_IMPL,    TOK_AMP,
+        TOK_AMP,       TOK_KW_MUT,  TOK_AMP_AMP,    TOK_DOT,
+        TOK_COLON,     TOK_COLON_COLON, TOK_EOF,
+    };
+    size_t n = sizeof(expected) / sizeof(expected[0]);
+    for (size_t i = 0; i < n; i++) {
+        Token t = lexer_next(&fx.lexer);
+        ASSERT_EQ_INT(t.kind, expected[i]);
+    }
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+
+    fixture_free(&fx);
+}
+
+TEST(test_lex_m2_match_fat_arrow_and_question) {
+    LexFixture fx;
+    fixture_init(&fx, "match x => y? = == =>");
+
+    const TokenKind expected[] = {
+        TOK_KW_MATCH, TOK_IDENT,     TOK_FAT_ARROW, TOK_IDENT,
+        TOK_QUESTION, TOK_EQ,        TOK_EQ_EQ,     TOK_FAT_ARROW,
+        TOK_EOF,
+    };
+    size_t n = sizeof(expected) / sizeof(expected[0]);
+    for (size_t i = 0; i < n; i++) {
+        Token t = lexer_next(&fx.lexer);
+        ASSERT_EQ_INT(t.kind, expected[i]);
+    }
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+
+    fixture_free(&fx);
+}
+
+TEST(test_lex_m4_comptime_and_type_keywords) {
+    LexFixture fx;
+    fixture_init(&fx, "comptime type fn max(comptime T: type) -> type");
+
+    const TokenKind expected[] = {
+        TOK_KW_COMPTIME, TOK_KW_TYPE,   TOK_KW_FN,    TOK_IDENT,
+        TOK_LPAREN,      TOK_KW_COMPTIME, TOK_IDENT,  TOK_COLON,
+        TOK_KW_TYPE,     TOK_RPAREN,    TOK_ARROW,    TOK_KW_TYPE,
+        TOK_EOF,
+    };
+    size_t n = sizeof(expected) / sizeof(expected[0]);
+    for (size_t i = 0; i < n; i++) {
+        Token t = lexer_next(&fx.lexer);
+        ASSERT_EQ_INT(t.kind, expected[i]);
+    }
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+
+    fixture_free(&fx);
+}
+
+TEST(test_lex_m5_trait_for_dyn_keywords) {
+    LexFixture fx;
+    fixture_init(&fx, "trait Formatter impl Formatter for Counter &dyn Formatter &mut dyn Formatter");
+
+    const TokenKind expected[] = {
+        TOK_KW_TRAIT, TOK_IDENT,  TOK_KW_IMPL, TOK_IDENT,  TOK_KW_FOR,
+        TOK_IDENT,    TOK_AMP,    TOK_KW_DYN,  TOK_IDENT,  TOK_AMP,
+        TOK_KW_MUT,   TOK_KW_DYN, TOK_IDENT,   TOK_EOF,
+    };
+    size_t n = sizeof(expected) / sizeof(expected[0]);
+    for (size_t i = 0; i < n; i++) {
+        Token t = lexer_next(&fx.lexer);
+        ASSERT_EQ_INT(t.kind, expected[i]);
+    }
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+
+    fixture_free(&fx);
+}
+
+int main(void) {
+    RUN_TEST(test_lex_keywords_and_identifiers);
+    RUN_TEST(test_lex_operators_and_punctuation);
+    RUN_TEST(test_lex_integers_and_spans);
+    RUN_TEST(test_lex_strings_and_escapes);
+    RUN_TEST(test_lex_comments_and_whitespace);
+    RUN_TEST(test_lex_error_unterminated_string);
+    RUN_TEST(test_lex_error_invalid_chars_escapes_and_overflow);
+    RUN_TEST(test_lex_m2_structs_enums_and_refs);
+    RUN_TEST(test_lex_m2_match_fat_arrow_and_question);
+    RUN_TEST(test_lex_m4_comptime_and_type_keywords);
+    RUN_TEST(test_lex_m5_trait_for_dyn_keywords);
+    return TEST_REPORT("lexer");
+}

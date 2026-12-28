@@ -1,0 +1,6 @@
+// expect-code: E0305
+// expect-line: 5
+// expect-msg: cannot assign to immutable place
+fn bad(r: &i32) {
+    *r = 2;
+}

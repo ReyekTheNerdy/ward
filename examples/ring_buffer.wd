@@ -1,0 +1,104 @@
+// Generic RingBuffer(comptime T: type, comptime CAP: usize) -> type
+// Demonstrates comptime assertions, memoized anonymous struct generation with
+// inline methods, fixed-size arrays, Option::take(), and deterministic drops.
+
+extern "C" fn puts(s: *const u8) -> i32;
+
+struct Resource {
+    id: i32,
+}
+
+impl Resource {
+    fn drop(self: &mut Self) {
+        if self.id == 1 {
+            puts("drop Resource 1");
+        } else if self.id == 2 {
+            puts("drop Resource 2");
+        } else if self.id == 3 {
+            puts("drop Resource 3");
+        } else if self.id == 4 {
+            puts("drop Resource 4");
+        } else {
+            puts("drop Resource other");
+        }
+    }
+}
+
+fn RingBuffer(comptime T: type, comptime CAP: usize) -> type {
+    comptime assert(CAP > 0, "RingBuffer capacity must be > 0");
+    return struct {
+        data: [Option<T>; CAP],
+        head: usize,
+        tail: usize,
+        len: usize,
+
+        fn new() -> Self {
+            return Self {
+                data: [None; CAP],
+                head: 0,
+                tail: 0,
+                len: 0,
+            };
+        }
+
+        fn push(self: &mut Self, val: T) -> Result<(), i32> {
+            if self.len == CAP {
+                return Err(1);
+            }
+            self.data[self.tail] = Some(val);
+            self.tail = (self.tail + 1) % CAP;
+            self.len = self.len + 1;
+            return Ok(());
+        }
+
+        fn pop(self: &mut Self) -> Option<T> {
+            if self.len == 0 {
+                return None;
+            }
+            let item: Option<T> = self.data[self.head].take();
+            self.head = (self.head + 1) % CAP;
+            self.len = self.len - 1;
+            return item;
+        }
+    };
+}
+
+fn demo_i32_ring() -> i32 {
+    let IntRing = RingBuffer(i32, 3);
+    var rb: IntRing = IntRing::new();
+
+    if let Ok(_) = rb.push(10) {}
+    if let Ok(_) = rb.push(20) {}
+    if let Ok(_) = rb.push(30) {}
+
+    var sum: i32 = 0;
+    if let Some(v) = rb.pop() { sum = sum + v; }
+    if let Ok(_) = rb.push(12) {}
+    if let Some(v) = rb.pop() { sum = sum + v; }
+    if let Some(v) = rb.pop() { sum = sum + v; }
+    if let Some(v) = rb.pop() { sum = sum + v; }
+    return sum;
+}
+
+fn demo_resource_ring() {
+    let ResRing = RingBuffer(Resource, 2);
+    var rb: ResRing = ResRing::new();
+    if let Ok(_) = rb.push(Resource { id: 1 }) {}
+    if let Ok(_) = rb.push(Resource { id: 2 }) {}
+    if let Err(_) = rb.push(Resource { id: 3 }) {
+        puts("buffer full (Resource 3 dropped)");
+    }
+    if let Some(r) = rb.pop() {
+        if r.id == 1 {
+            puts("popped Resource 1");
+        }
+    }
+    if let Ok(_) = rb.push(Resource { id: 4 }) {}
+    puts("leaving resource ring scope");
+}
+
+fn main() -> i32 {
+    let total: i32 = demo_i32_ring();
+    demo_resource_ring();
+    return total - 30; // 72 - 30 = 42
+}

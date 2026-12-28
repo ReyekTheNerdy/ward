@@ -1,0 +1,372 @@
+#ifndef WARD_AST_H
+#define WARD_AST_H
+
+#include "ward/arena.h"
+#include "ward/diag.h"
+#include "ward/intern.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct AstType AstType;
+typedef struct AstExpr AstExpr;
+typedef struct AstStmt AstStmt;
+typedef struct AstBlock AstBlock;
+typedef struct AstParam AstParam;
+typedef struct AstItem AstItem;
+typedef struct AstModule AstModule;
+
+typedef struct AstFieldDef AstFieldDef;
+typedef struct AstVariantDef AstVariantDef;
+typedef struct AstFieldInit AstFieldInit;
+typedef struct AstPattern AstPattern;
+typedef struct AstMatchArm AstMatchArm;
+
+typedef enum AstTypeKind {
+    AST_TYPE_UNIT = 0,
+    AST_TYPE_NAMED,
+    AST_TYPE_PTR,
+    AST_TYPE_REF,
+    AST_TYPE_TYPE, /* `type` metatype */
+    AST_TYPE_CALL,  /* e.g. `Pair(i32)` in type position */
+    AST_TYPE_ARRAY, /* [T; N] */
+    AST_TYPE_DYN    /* dyn Trait */
+} AstTypeKind;
+
+struct AstType {
+    AstTypeKind kind;
+    Span span;
+    union {
+        struct {
+            SymId name;
+            SymId *lifetime_args;
+            Span *lifetime_arg_spans;
+            size_t lifetime_arg_count;
+            AstType **type_args;
+            size_t type_arg_count;
+        } named;
+        struct {
+            bool is_mut;
+            AstType *pointee;
+        } ptr;
+        struct {
+            bool is_mut;
+            SymId lifetime; /* SYM_INVALID when elided */
+            Span lifetime_span;
+            AstType *inner;
+        } ref;
+        struct {
+            SymId callee;
+            Span callee_span;
+            AstExpr **args;
+            size_t arg_count;
+        } type_call;
+        struct {
+            AstType *elem;
+            AstExpr *len_expr;
+        } array;
+        struct {
+            SymId trait_name;
+            Span trait_span;
+        } dyn;
+    } as;
+};
+
+typedef enum AstUnaryOp {
+    AST_UN_NEG = 0, /* - */
+    AST_UN_NOT,     /* ! */
+    AST_UN_REF,     /* & */
+    AST_UN_REF_MUT, /* &mut */
+    AST_UN_DEREF    /* * */
+} AstUnaryOp;
+
+typedef enum AstBinOp {
+    AST_BIN_ADD = 0, /* + */
+    AST_BIN_SUB,     /* - */
+    AST_BIN_MUL,     /* * */
+    AST_BIN_DIV,     /* / */
+    AST_BIN_MOD,     /* % */
+    AST_BIN_EQ,      /* == */
+    AST_BIN_NE,      /* != */
+    AST_BIN_LT,      /* < */
+    AST_BIN_LE,      /* <= */
+    AST_BIN_GT,      /* > */
+    AST_BIN_GE,      /* >= */
+    AST_BIN_AND,     /* && */
+    AST_BIN_OR       /* || */
+} AstBinOp;
+
+typedef enum AstPatKind {
+    AST_PAT_WILDCARD = 0,
+    AST_PAT_BOOL,
+    AST_PAT_INT,
+    AST_PAT_NONE,
+    AST_PAT_SOME,
+    AST_PAT_OK,
+    AST_PAT_ERR,
+    AST_PAT_VARIANT
+} AstPatKind;
+
+struct AstPattern {
+    AstPatKind kind;
+    Span span;
+    bool bool_val;
+    int64_t int_val;
+    SymId type_name;    /* AST_PAT_VARIANT */
+    Span type_span;
+    SymId member;       /* AST_PAT_VARIANT */
+    Span member_span;
+    SymId *bindings;    /* SYM_INVALID for `_` wildcard binding */
+    Span *binding_spans;
+    size_t binding_count;
+};
+
+struct AstMatchArm {
+    AstPattern *pat;
+    AstBlock *block_body;
+    AstExpr *expr_body;
+    Span span;
+};
+
+typedef enum AstExprKind {
+    AST_EXPR_INT_LIT = 0,
+    AST_EXPR_BOOL_LIT,
+    AST_EXPR_STR_LIT,
+    AST_EXPR_UNIT_LIT,
+    AST_EXPR_IDENT,
+    AST_EXPR_PATH,
+    AST_EXPR_UNARY,
+    AST_EXPR_BINARY,
+    AST_EXPR_CALL,
+    AST_EXPR_FIELD,
+    AST_EXPR_STRUCT_LIT,
+    AST_EXPR_MATCH,
+    AST_EXPR_TRY,
+    AST_EXPR_COMPTIME_BLOCK, /* comptime { ... } */
+    AST_EXPR_ANON_STRUCT,    /* struct { field: T, ... } */
+    AST_EXPR_TYPE_LIT,       /* Option<i32>, Result<T, E>, type in expr pos */
+    AST_EXPR_STATIC_REF,     /* Comptime-promoted &'static T in .rodata */
+    AST_EXPR_ARRAY_REPEAT,   /* [elem; len] */
+    AST_EXPR_INDEX           /* base[index] */
+} AstExprKind;
+
+struct AstFieldInit {
+    SymId name;
+    Span name_span;
+    AstExpr *value;
+    Span span;
+};
+
+struct AstExpr {
+    AstExprKind kind;
+    Span span;
+    union {
+        uint64_t int_val;
+        bool bool_val;
+        SymId str_sym;
+        SymId ident;
+        struct {
+            SymId type_name;
+            Span type_span;
+            SymId member;
+            Span member_span;
+        } path;
+        struct {
+            AstUnaryOp op;
+            AstExpr *operand;
+        } unary;
+        struct {
+            AstBinOp op;
+            AstExpr *lhs;
+            AstExpr *rhs;
+        } binary;
+        struct {
+            AstExpr *callee;
+            AstExpr **args;
+            size_t arg_count;
+        } call;
+        struct {
+            AstExpr *base;
+            SymId field;
+            Span field_span;
+        } field;
+        struct {
+            SymId type_name;
+            Span type_span;
+            AstFieldInit *fields;
+            size_t field_count;
+        } struct_lit;
+        struct {
+            AstExpr *scrutinee;
+            AstMatchArm *arms;
+            size_t arm_count;
+        } match_expr;
+        struct {
+            AstExpr *operand;
+        } try_expr;
+        AstBlock *comptime_block;
+        struct {
+            AstFieldDef *fields;
+            size_t field_count;
+            AstItem **methods;
+            size_t method_count;
+        } anon_struct;
+        AstType *type_lit;
+        struct {
+            AstExpr *value;
+            uint32_t rodata_id;
+        } static_ref;
+        struct {
+            AstExpr *elem;
+            AstExpr *len_expr;
+        } array_repeat;
+        struct {
+            AstExpr *base;
+            AstExpr *index;
+        } index;
+    } as;
+};
+
+struct AstBlock {
+    Span span;
+    AstStmt **stmts;
+    size_t stmt_count;
+    AstExpr *tail_expr; /* optional trailing expression without ';' */
+};
+
+typedef enum AstStmtKind {
+    AST_STMT_LET = 0,
+    AST_STMT_VAR,
+    AST_STMT_ASSIGN,
+    AST_STMT_IF,
+    AST_STMT_IF_LET,
+    AST_STMT_WHILE,
+    AST_STMT_RETURN,
+    AST_STMT_EXPR,
+    AST_STMT_BLOCK,
+    AST_STMT_COMPTIME_ASSERT
+} AstStmtKind;
+
+struct AstStmt {
+    AstStmtKind kind;
+    Span span;
+    union {
+        struct {
+            SymId name;
+            Span name_span;
+            AstType *type; /* optional (NULL if inferred) */
+            AstExpr *init;
+        } binding;
+        struct {
+            AstExpr *target;
+            AstExpr *value;
+        } assign;
+        struct {
+            bool is_comptime;
+            AstExpr *cond;
+            AstBlock *then_block;
+            AstStmt *else_if;     /* non-NULL for `else if ...` */
+            AstBlock *else_block; /* non-NULL for `else { ... }` */
+        } if_stmt;
+        struct {
+            AstPattern *pat;
+            AstExpr *expr;
+            AstBlock *then_block;
+            AstStmt *else_if;
+            AstBlock *else_block;
+        } if_let_stmt;
+        struct {
+            AstExpr *cond;
+            AstBlock *body;
+        } while_stmt;
+        struct {
+            AstExpr *value; /* optional (NULL for bare `return;`) */
+        } ret_stmt;
+        struct {
+            AstExpr *expr;
+        } expr_stmt;
+        AstBlock *block;
+        struct {
+            AstExpr *cond;
+            AstExpr *msg; /* optional */
+        } comptime_assert;
+    } as;
+};
+
+struct AstParam {
+    bool is_comptime;
+    SymId name;
+    Span name_span;
+    AstType *type;
+    Span span;
+};
+
+struct AstFieldDef {
+    SymId name;
+    Span name_span;
+    AstType *type;
+    Span span;
+};
+
+struct AstVariantDef {
+    SymId name;
+    Span name_span;
+    AstType **payload_types;
+    size_t payload_count;
+    Span span;
+};
+
+typedef enum AstItemKind {
+    AST_ITEM_FN = 0,
+    AST_ITEM_EXTERN_FN,
+    AST_ITEM_STRUCT,
+    AST_ITEM_EXTERN_STRUCT,
+    AST_ITEM_ENUM,
+    AST_ITEM_TRAIT,
+    AST_ITEM_IMPL
+} AstItemKind;
+
+struct AstItem {
+    AstItemKind kind;
+    Span span;
+    SymId name;
+    Span name_span;
+    SymId trait_name; /* Non-SYM_INVALID for `impl Trait for Type` */
+    Span trait_name_span;
+    SymId abi; /* For AST_ITEM_EXTERN_FN / AST_ITEM_EXTERN_STRUCT */
+    SymId *lifetime_params;
+    Span *lifetime_param_spans;
+    size_t lifetime_param_count;
+    SymId *target_lifetime_args; /* For impl<'a> View<'a> */
+    Span *target_lifetime_arg_spans;
+    size_t target_lifetime_arg_count;
+    AstParam *params;
+    size_t param_count;
+    AstType *ret_type; /* Always non-NULL for fn items (defaults to unit `()`) */
+    AstBlock *body;    /* Non-NULL for AST_ITEM_FN */
+    AstFieldDef *fields;
+    size_t field_count;
+    AstVariantDef *variants;
+    size_t variant_count;
+    AstItem **methods; /* For AST_ITEM_IMPL */
+    size_t method_count;
+};
+
+struct AstModule {
+    FileId file_id;
+    AstItem **items;
+    size_t item_count;
+};
+
+const char *ast_unary_op_str(AstUnaryOp op);
+const char *ast_bin_op_str(AstBinOp op);
+size_t ast_dump_module(const AstModule *mod, const Interner *interner,
+                       char *buf, size_t buf_size);
+
+/* Deep-clone a function AstItem on `arena`, optionally renaming it and
+ * stripping `comptime` parameters. */
+AstItem *ast_clone_fn_item(Arena *arena, const AstItem *fn, SymId new_name,
+                           bool strip_comptime_params);
+
+#endif /* WARD_AST_H */

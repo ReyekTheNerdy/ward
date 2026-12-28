@@ -1,0 +1,2662 @@
+#include "ward/comptime.h"
+
+#include <inttypes.h>
+#include <limits.h>
+#include <stdio.h>
+#include <string.h>
+
+#define CT_MAX_STEPS 100000u
+#define CT_MAX_CALL_DEPTH 64u
+
+typedef enum CtTypeKind {
+    CT_TY_ERROR = 0,
+    CT_TY_UNIT,
+    CT_TY_BOOL,
+    CT_TY_I32,
+    CT_TY_U8,
+    CT_TY_USIZE,
+    CT_TY_PTR,
+    CT_TY_REF,
+    CT_TY_OPTION,
+    CT_TY_RESULT,
+    CT_TY_ARRAY,
+    CT_TY_STRUCT,
+    CT_TY_ENUM
+} CtTypeKind;
+
+enum {
+    CT_TYID_ERROR = 0,
+    CT_TYID_UNIT = 1,
+    CT_TYID_BOOL = 2,
+    CT_TYID_I32 = 3,
+    CT_TYID_U8 = 4,
+    CT_TYID_USIZE = 5
+};
+
+typedef struct CtType {
+    CtTypeKind kind;
+    bool is_mut;
+    bool is_extern_c;
+    uint32_t inner;
+    uint32_t err_ty;
+    uint64_t array_len;
+    SymId name;
+    const AstItem *decl; /* For CT_TY_STRUCT / CT_TY_ENUM */
+} CtType;
+
+typedef enum CtValKind {
+    CT_ERR = 0,
+    CT_UNIT,
+    CT_BOOL,
+    CT_INT,
+    CT_STR,
+    CT_REF,
+    CT_TYPE
+} CtValKind;
+
+typedef struct CtSlot CtSlot;
+
+typedef struct CtVal {
+    CtValKind kind;
+    union {
+        bool bool_val;
+        int64_t int_val;
+        SymId str_sym;
+        struct {
+            bool is_mut;
+            CtSlot *slot;
+        } ref;
+        uint32_t type_id;
+    } as;
+} CtVal;
+
+struct CtSlot {
+    CtVal val;
+    bool is_mut;
+    bool initialized;
+};
+
+typedef struct CtBinding {
+    SymId name;
+    CtSlot *slot;
+} CtBinding;
+
+typedef struct CtScope {
+    struct CtScope *parent;
+    CtBinding *items;
+    size_t count;
+    size_t cap;
+} CtScope;
+
+typedef struct CtTypeMemo {
+    SymId fn_name;
+    CtVal *args;
+    size_t arg_count;
+    uint32_t result_type_id;
+} CtTypeMemo;
+
+typedef struct CtCtx {
+    Arena *arena;
+    Interner *interner;
+    DiagBag *diags;
+    const AstModule *mod;
+    const ComptimeConfig *config;
+    ComptimeSpecializeFn mono_cb;
+    void *mono_user;
+
+    SymId sym_i32;
+    SymId sym_u8;
+    SymId sym_usize;
+    SymId sym_bool;
+    SymId sym_option;
+    SymId sym_result;
+    SymId sym_config;
+    SymId sym_feature;
+
+    CtType *types;
+    size_t type_count;
+    size_t type_cap;
+
+    CtTypeMemo *memos;
+    size_t memo_count;
+    size_t memo_cap;
+
+    AstItem **gen_items;
+    size_t gen_item_count;
+    size_t gen_item_cap;
+
+    CtScope *scope;
+    uint32_t steps;
+    uint32_t call_depth;
+    uint32_t next_rodata_id;
+    uint32_t next_anon_struct_id;
+    SymId pending_struct_name;
+
+    bool returned;
+    CtVal ret_val;
+} CtCtx;
+
+static CtVal ct_err(void) {
+    CtVal v;
+    memset(&v, 0, sizeof(v));
+    v.kind = CT_ERR;
+    return v;
+}
+
+static CtVal ct_unit(void) {
+    CtVal v;
+    memset(&v, 0, sizeof(v));
+    v.kind = CT_UNIT;
+    return v;
+}
+
+static CtVal ct_bool(bool b) {
+    CtVal v;
+    memset(&v, 0, sizeof(v));
+    v.kind = CT_BOOL;
+    v.as.bool_val = b;
+    return v;
+}
+
+static CtVal ct_int(int64_t n) {
+    CtVal v;
+    memset(&v, 0, sizeof(v));
+    v.kind = CT_INT;
+    v.as.int_val = n;
+    return v;
+}
+
+static CtVal ct_str(SymId s) {
+    CtVal v;
+    memset(&v, 0, sizeof(v));
+    v.kind = CT_STR;
+    v.as.str_sym = s;
+    return v;
+}
+
+static CtVal ct_type_val(uint32_t tid) {
+    CtVal v;
+    memset(&v, 0, sizeof(v));
+    v.kind = CT_TYPE;
+    v.as.type_id = tid;
+    return v;
+}
+
+static bool ct_val_equal(CtVal a, CtVal b) {
+    if (a.kind != b.kind) {
+        return false;
+    }
+    switch (a.kind) {
+    case CT_UNIT:
+        return true;
+    case CT_BOOL:
+        return a.as.bool_val == b.as.bool_val;
+    case CT_INT:
+        return a.as.int_val == b.as.int_val;
+    case CT_STR:
+        return a.as.str_sym == b.as.str_sym;
+    case CT_TYPE:
+        return a.as.type_id == b.as.type_id;
+    default:
+        return false;
+    }
+}
+
+bool ct_val_arrays_equal(const CtVal *a, const CtVal *b, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (!ct_val_equal(a[i], b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+CtVal *ct_val_clone_array(Arena *arena, const CtVal *vals, size_t count) {
+    if (count == 0 || vals == NULL) {
+        return NULL;
+    }
+    CtVal *copy = ARENA_NEW_ARRAY(arena, CtVal, count);
+    if (copy == NULL) {
+        return NULL;
+    }
+    memcpy(copy, vals, count * sizeof(CtVal));
+    return copy;
+}
+
+static uint32_t ct_add_type(CtCtx *ctx, CtType t) {
+    if (ctx->type_count == ctx->type_cap) {
+        size_t ncap = ctx->type_cap == 0 ? 32 : ctx->type_cap * 2;
+        CtType *next = ARENA_NEW_ARRAY(ctx->arena, CtType, ncap);
+        if (next == NULL) {
+            return CT_TYID_ERROR;
+        }
+        if (ctx->type_count > 0) {
+            memcpy(next, ctx->types, ctx->type_count * sizeof(CtType));
+        }
+        ctx->types = next;
+        ctx->type_cap = ncap;
+    }
+    uint32_t id = (uint32_t)ctx->type_count++;
+    ctx->types[id] = t;
+    return id;
+}
+
+static const CtType *ct_get_type(const CtCtx *ctx, uint32_t id) {
+    if (id >= ctx->type_count) {
+        return NULL;
+    }
+    return &ctx->types[id];
+}
+
+static uint32_t ct_intern_ptr(CtCtx *ctx, bool is_mut, uint32_t inner) {
+    for (size_t i = 0; i < ctx->type_count; i++) {
+        if (ctx->types[i].kind == CT_TY_PTR &&
+            ctx->types[i].is_mut == is_mut && ctx->types[i].inner == inner) {
+            return (uint32_t)i;
+        }
+    }
+    CtType t;
+    memset(&t, 0, sizeof(t));
+    t.kind = CT_TY_PTR;
+    t.is_mut = is_mut;
+    t.inner = inner;
+    return ct_add_type(ctx, t);
+}
+
+static uint32_t ct_intern_ref(CtCtx *ctx, bool is_mut, uint32_t inner) {
+    for (size_t i = 0; i < ctx->type_count; i++) {
+        if (ctx->types[i].kind == CT_TY_REF &&
+            ctx->types[i].is_mut == is_mut && ctx->types[i].inner == inner) {
+            return (uint32_t)i;
+        }
+    }
+    CtType t;
+    memset(&t, 0, sizeof(t));
+    t.kind = CT_TY_REF;
+    t.is_mut = is_mut;
+    t.inner = inner;
+    return ct_add_type(ctx, t);
+}
+
+static uint32_t ct_intern_option(CtCtx *ctx, uint32_t inner) {
+    for (size_t i = 0; i < ctx->type_count; i++) {
+        if (ctx->types[i].kind == CT_TY_OPTION &&
+            ctx->types[i].inner == inner) {
+            return (uint32_t)i;
+        }
+    }
+    CtType t;
+    memset(&t, 0, sizeof(t));
+    t.kind = CT_TY_OPTION;
+    t.inner = inner;
+    return ct_add_type(ctx, t);
+}
+
+static uint32_t ct_intern_result(CtCtx *ctx, uint32_t ok, uint32_t err) {
+    for (size_t i = 0; i < ctx->type_count; i++) {
+        if (ctx->types[i].kind == CT_TY_RESULT && ctx->types[i].inner == ok &&
+            ctx->types[i].err_ty == err) {
+            return (uint32_t)i;
+        }
+    }
+    CtType t;
+    memset(&t, 0, sizeof(t));
+    t.kind = CT_TY_RESULT;
+    t.inner = ok;
+    t.err_ty = err;
+    return ct_add_type(ctx, t);
+}
+
+static uint32_t ct_intern_array(CtCtx *ctx, uint32_t elem, uint64_t len) {
+    for (size_t i = 0; i < ctx->type_count; i++) {
+        if (ctx->types[i].kind == CT_TY_ARRAY && ctx->types[i].inner == elem &&
+            ctx->types[i].array_len == len) {
+            return (uint32_t)i;
+        }
+    }
+    CtType t;
+    memset(&t, 0, sizeof(t));
+    t.kind = CT_TY_ARRAY;
+    t.inner = elem;
+    t.array_len = len;
+    return ct_add_type(ctx, t);
+}
+
+static uint32_t ct_find_named_type(const CtCtx *ctx, SymId name) {
+    if (name == ctx->sym_i32) {
+        return CT_TYID_I32;
+    }
+    if (name == ctx->sym_u8) {
+        return CT_TYID_U8;
+    }
+    if (name == ctx->sym_usize) {
+        return CT_TYID_USIZE;
+    }
+    if (name == ctx->sym_bool) {
+        return CT_TYID_BOOL;
+    }
+    for (size_t i = 0; i < ctx->type_count; i++) {
+        if ((ctx->types[i].kind == CT_TY_STRUCT ||
+             ctx->types[i].kind == CT_TY_ENUM) &&
+            ctx->types[i].name == name) {
+            return (uint32_t)i;
+        }
+    }
+    return CT_TYID_ERROR;
+}
+
+static void ct_init_builtin_types(CtCtx *ctx) {
+    CtType t;
+    memset(&t, 0, sizeof(t));
+    t.kind = CT_TY_ERROR;
+    (void)ct_add_type(ctx, t); /* 0 */
+    t.kind = CT_TY_UNIT;
+    (void)ct_add_type(ctx, t); /* 1 */
+    t.kind = CT_TY_BOOL;
+    (void)ct_add_type(ctx, t); /* 2 */
+    t.kind = CT_TY_I32;
+    (void)ct_add_type(ctx, t); /* 3 */
+    t.kind = CT_TY_U8;
+    (void)ct_add_type(ctx, t); /* 4 */
+    t.kind = CT_TY_USIZE;
+    (void)ct_add_type(ctx, t); /* 5 */
+
+    for (size_t i = 0; i < ctx->mod->item_count; i++) {
+        const AstItem *it = ctx->mod->items[i];
+        if (it->kind == AST_ITEM_STRUCT || it->kind == AST_ITEM_EXTERN_STRUCT) {
+            memset(&t, 0, sizeof(t));
+            t.kind = CT_TY_STRUCT;
+            t.name = it->name;
+            t.is_extern_c = (it->kind == AST_ITEM_EXTERN_STRUCT);
+            t.decl = it;
+            (void)ct_add_type(ctx, t);
+        } else if (it->kind == AST_ITEM_ENUM) {
+            memset(&t, 0, sizeof(t));
+            t.kind = CT_TY_ENUM;
+            t.name = it->name;
+            t.decl = it;
+            (void)ct_add_type(ctx, t);
+        }
+    }
+}
+
+static void ct_add_gen_item(CtCtx *ctx, AstItem *item) {
+    if (ctx->gen_item_count == ctx->gen_item_cap) {
+        size_t ncap = ctx->gen_item_cap == 0 ? 8 : ctx->gen_item_cap * 2;
+        AstItem **next = ARENA_NEW_ARRAY(ctx->arena, AstItem *, ncap);
+        if (next == NULL) {
+            return;
+        }
+        if (ctx->gen_item_count > 0) {
+            memcpy(next, ctx->gen_items,
+                   ctx->gen_item_count * sizeof(AstItem *));
+        }
+        ctx->gen_items = next;
+        ctx->gen_item_cap = ncap;
+    }
+    ctx->gen_items[ctx->gen_item_count++] = item;
+}
+
+static bool ct_tick(CtCtx *ctx, Span span) {
+    ctx->steps++;
+    if (ctx->steps > CT_MAX_STEPS) {
+        diag_error(ctx->diags, "E0504", span,
+                   "comptime evaluation exceeded maximum step limit");
+        return false;
+    }
+    return true;
+}
+
+static void ct_push_scope(CtCtx *ctx) {
+    CtScope *s = ARENA_NEW(ctx->arena, CtScope);
+    if (s == NULL) {
+        return;
+    }
+    s->parent = ctx->scope;
+    ctx->scope = s;
+}
+
+static void ct_pop_scope(CtCtx *ctx) {
+    if (ctx->scope != NULL) {
+        ctx->scope = ctx->scope->parent;
+    }
+}
+
+static CtSlot *ct_lookup(const CtCtx *ctx, SymId name) {
+    for (const CtScope *s = ctx->scope; s != NULL; s = s->parent) {
+        for (size_t i = s->count; i > 0; i--) {
+            if (s->items[i - 1].name == name) {
+                return s->items[i - 1].slot;
+            }
+        }
+    }
+    return NULL;
+}
+
+static CtSlot *ct_define(CtCtx *ctx, SymId name, bool is_mut, bool initialized,
+                         CtVal val) {
+    if (ctx->scope == NULL) {
+        return NULL;
+    }
+    CtSlot *slot = ARENA_NEW(ctx->arena, CtSlot);
+    if (slot == NULL) {
+        return NULL;
+    }
+    slot->val = val;
+    slot->is_mut = is_mut;
+    slot->initialized = initialized;
+
+    CtScope *s = ctx->scope;
+    if (s->count == s->cap) {
+        size_t ncap = s->cap == 0 ? 8 : s->cap * 2;
+        CtBinding *next = ARENA_NEW_ARRAY(ctx->arena, CtBinding, ncap);
+        if (next == NULL) {
+            return NULL;
+        }
+        if (s->count > 0) {
+            memcpy(next, s->items, s->count * sizeof(CtBinding));
+        }
+        s->items = next;
+        s->cap = ncap;
+    }
+    s->items[s->count].name = name;
+    s->items[s->count].slot = slot;
+    s->count++;
+    return slot;
+}
+
+static const AstItem *ct_find_trait(const CtCtx *ctx, SymId name) {
+    for (size_t i = 0; i < ctx->mod->item_count; i++) {
+        const AstItem *it = ctx->mod->items[i];
+        if (it->kind == AST_ITEM_TRAIT && it->name == name) {
+            return it;
+        }
+    }
+    return NULL;
+}
+
+static bool ct_type_implements_trait(const CtCtx *ctx, uint32_t tid,
+                                     SymId trait_name) {
+    const CtType *t = ct_get_type(ctx, tid);
+    if (t == NULL) {
+        return false;
+    }
+    SymId tname = SYM_INVALID;
+    if (t->kind == CT_TY_STRUCT || t->kind == CT_TY_ENUM) {
+        tname = t->name;
+    } else if (t->kind == CT_TY_I32) {
+        tname = ctx->sym_i32;
+    } else if (t->kind == CT_TY_U8) {
+        tname = ctx->sym_u8;
+    } else if (t->kind == CT_TY_USIZE) {
+        tname = ctx->sym_usize;
+    } else if (t->kind == CT_TY_BOOL) {
+        tname = ctx->sym_bool;
+    } else {
+        return false;
+    }
+
+    for (size_t i = 0; i < ctx->mod->item_count; i++) {
+        const AstItem *it = ctx->mod->items[i];
+        if (it->kind == AST_ITEM_IMPL && it->trait_name == trait_name &&
+            it->name == tname) {
+            return true;
+        }
+    }
+    for (size_t i = 0; i < ctx->gen_item_count; i++) {
+        const AstItem *it = ctx->gen_items[i];
+        if (it->kind == AST_ITEM_IMPL && it->trait_name == trait_name &&
+            it->name == tname) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const AstItem *ct_find_fn(const CtCtx *ctx, SymId name) {
+    for (size_t i = 0; i < ctx->mod->item_count; i++) {
+        const AstItem *it = ctx->mod->items[i];
+        if ((it->kind == AST_ITEM_FN || it->kind == AST_ITEM_EXTERN_FN) &&
+            it->name == name) {
+            return it;
+        }
+    }
+    return NULL;
+}
+
+static CtVal ct_eval_expr(CtCtx *ctx, const AstExpr *expr);
+static bool ct_eval_stmt(CtCtx *ctx, const AstStmt *stmt);
+static CtVal ct_eval_block(CtCtx *ctx, const AstBlock *block);
+static uint32_t ct_resolve_ast_type(CtCtx *ctx, const AstType *ty);
+static AstType *ct_type_to_ast(CtCtx *ctx, uint32_t tid, Span span);
+static AstType *expand_type(CtCtx *ctx, AstType *ty);
+static AstBlock *expand_block(CtCtx *ctx, AstBlock *block);
+
+static void ct_type_format(const CtCtx *ctx, uint32_t tid, char *buf,
+                           size_t buf_size, bool mangled) {
+    const CtType *t = ct_get_type(ctx, tid);
+    if (t == NULL) {
+        (void)snprintf(buf, buf_size, "err");
+        return;
+    }
+    switch (t->kind) {
+    case CT_TY_ERROR:
+        (void)snprintf(buf, buf_size, "err");
+        break;
+    case CT_TY_UNIT:
+        (void)snprintf(buf, buf_size, "%s", mangled ? "unit" : "()");
+        break;
+    case CT_TY_BOOL:
+        (void)snprintf(buf, buf_size, "bool");
+        break;
+    case CT_TY_I32:
+        (void)snprintf(buf, buf_size, "i32");
+        break;
+    case CT_TY_U8:
+        (void)snprintf(buf, buf_size, "u8");
+        break;
+    case CT_TY_USIZE:
+        (void)snprintf(buf, buf_size, "usize");
+        break;
+    case CT_TY_PTR: {
+        char sub[128];
+        ct_type_format(ctx, t->inner, sub, sizeof(sub), mangled);
+        if (mangled) {
+            (void)snprintf(buf, buf_size, "%s_%s", t->is_mut ? "pmut" : "pconst",
+                           sub);
+        } else {
+            (void)snprintf(buf, buf_size, "%s%s",
+                           t->is_mut ? "*mut " : "*const ", sub);
+        }
+        break;
+    }
+    case CT_TY_REF: {
+        char sub[128];
+        ct_type_format(ctx, t->inner, sub, sizeof(sub), mangled);
+        if (mangled) {
+            (void)snprintf(buf, buf_size, "%s_%s", t->is_mut ? "rmut" : "ref",
+                           sub);
+        } else {
+            (void)snprintf(buf, buf_size, "%s%s", t->is_mut ? "&mut " : "&",
+                           sub);
+        }
+        break;
+    }
+    case CT_TY_OPTION: {
+        char sub[128];
+        ct_type_format(ctx, t->inner, sub, sizeof(sub), mangled);
+        if (mangled) {
+            (void)snprintf(buf, buf_size, "opt_%s", sub);
+        } else {
+            (void)snprintf(buf, buf_size, "Option<%s>", sub);
+        }
+        break;
+    }
+    case CT_TY_RESULT: {
+        char okb[96];
+        char errb[96];
+        ct_type_format(ctx, t->inner, okb, sizeof(okb), mangled);
+        ct_type_format(ctx, t->err_ty, errb, sizeof(errb), mangled);
+        if (mangled) {
+            (void)snprintf(buf, buf_size, "res_%s_%s", okb, errb);
+        } else {
+            (void)snprintf(buf, buf_size, "Result<%s, %s>", okb, errb);
+        }
+        break;
+    }
+    case CT_TY_ARRAY: {
+        char sub[128];
+        ct_type_format(ctx, t->inner, sub, sizeof(sub), mangled);
+        if (mangled) {
+            (void)snprintf(buf, buf_size, "arr_%" PRIu64 "_%s", t->array_len,
+                           sub);
+        } else {
+            (void)snprintf(buf, buf_size, "[%s; %" PRIu64 "]", sub,
+                           t->array_len);
+        }
+        break;
+    }
+    case CT_TY_STRUCT:
+    case CT_TY_ENUM:
+        (void)snprintf(buf, buf_size, "%s",
+                       interner_cstr(ctx->interner, t->name));
+        break;
+    }
+}
+
+static bool ct_type_is_npo(const CtCtx *ctx, uint32_t tid) {
+    const CtType *t = ct_get_type(ctx, tid);
+    if (t == NULL || t->kind != CT_TY_OPTION) {
+        return false;
+    }
+    const CtType *in = ct_get_type(ctx, t->inner);
+    return in != NULL && in->kind == CT_TY_REF;
+}
+
+static void ct_type_layout(CtCtx *ctx, uint32_t tid, int depth,
+                           size_t *out_size, size_t *out_align) {
+    if (depth > 32) {
+        *out_size = 0;
+        *out_align = 1;
+        return;
+    }
+    const CtType *t = ct_get_type(ctx, tid);
+    if (t == NULL) {
+        *out_size = 0;
+        *out_align = 1;
+        return;
+    }
+    switch (t->kind) {
+    case CT_TY_ERROR:
+    case CT_TY_UNIT:
+        *out_size = 0;
+        *out_align = 1;
+        return;
+    case CT_TY_BOOL:
+    case CT_TY_U8:
+        *out_size = 1;
+        *out_align = 1;
+        return;
+    case CT_TY_I32:
+        *out_size = 4;
+        *out_align = 4;
+        return;
+    case CT_TY_USIZE:
+        *out_size = sizeof(size_t);
+        *out_align = sizeof(size_t);
+        return;
+    case CT_TY_PTR:
+    case CT_TY_REF:
+        *out_size = sizeof(void *);
+        *out_align = sizeof(void *);
+        return;
+    case CT_TY_OPTION: {
+        if (ct_type_is_npo(ctx, tid)) {
+            *out_size = sizeof(void *);
+            *out_align = sizeof(void *);
+            return;
+        }
+        size_t isz = 0;
+        size_t ial = 1;
+        ct_type_layout(ctx, t->inner, depth + 1, &isz, &ial);
+        if (isz == 0) {
+            *out_size = 1;
+            *out_align = 1;
+            return;
+        }
+        size_t off = (1 + ial - 1) & ~(ial - 1);
+        size_t total = off + isz;
+        total = (total + ial - 1) & ~(ial - 1);
+        *out_size = total;
+        *out_align = ial;
+        return;
+    }
+    case CT_TY_RESULT: {
+        size_t osz = 0, oal = 1, esz = 0, eal = 1;
+        ct_type_layout(ctx, t->inner, depth + 1, &osz, &oal);
+        ct_type_layout(ctx, t->err_ty, depth + 1, &esz, &eal);
+        size_t psz = osz > esz ? osz : esz;
+        size_t pal = oal > eal ? oal : eal;
+        if (psz == 0) {
+            *out_size = 1;
+            *out_align = 1;
+            return;
+        }
+        size_t off = (1 + pal - 1) & ~(pal - 1);
+        size_t total = (off + psz + pal - 1) & ~(pal - 1);
+        *out_size = total;
+        *out_align = pal;
+        return;
+    }
+    case CT_TY_ARRAY: {
+        size_t esz = 0, eal = 1;
+        ct_type_layout(ctx, t->inner, depth + 1, &esz, &eal);
+        *out_size = esz * (size_t)t->array_len;
+        *out_align = eal;
+        return;
+    }
+    case CT_TY_STRUCT: {
+        const AstItem *decl = t->decl;
+        if (decl == NULL || decl->field_count == 0) {
+            *out_size = 0;
+            *out_align = 1;
+            return;
+        }
+        size_t offset = 0;
+        size_t max_al = 1;
+        size_t non_zst = 0;
+        for (size_t i = 0; i < decl->field_count; i++) {
+            uint32_t ftid = ct_resolve_ast_type(ctx, decl->fields[i].type);
+            size_t fsz = 0, fal = 1;
+            ct_type_layout(ctx, ftid, depth + 1, &fsz, &fal);
+            if (!t->is_extern_c && fsz == 0) {
+                continue;
+            }
+            if (fal > max_al) {
+                max_al = fal;
+            }
+            offset = (offset + fal - 1) & ~(fal - 1);
+            offset += fsz;
+            non_zst++;
+        }
+        if (non_zst == 0) {
+            *out_size = 0;
+            *out_align = 1;
+            return;
+        }
+        *out_size = (offset + max_al - 1) & ~(max_al - 1);
+        *out_align = max_al;
+        return;
+    }
+    case CT_TY_ENUM: {
+        const AstItem *decl = t->decl;
+        size_t max_p = 0;
+        size_t max_al = 4;
+        if (decl != NULL) {
+            for (size_t v = 0; v < decl->variant_count; v++) {
+                size_t vo = 0;
+                size_t val = 1;
+                for (size_t p = 0; p < decl->variants[v].payload_count; p++) {
+                    uint32_t ptid = ct_resolve_ast_type(
+                        ctx, decl->variants[v].payload_types[p]);
+                    size_t psz = 0, pal = 1;
+                    ct_type_layout(ctx, ptid, depth + 1, &psz, &pal);
+                    if (psz == 0) {
+                        continue;
+                    }
+                    if (pal > val) {
+                        val = pal;
+                    }
+                    vo = (vo + pal - 1) & ~(pal - 1);
+                    vo += psz;
+                }
+                vo = (vo + val - 1) & ~(val - 1);
+                if (vo > max_p) {
+                    max_p = vo;
+                }
+                if (val > max_al) {
+                    max_al = val;
+                }
+            }
+        }
+        if (max_p == 0) {
+            *out_size = 4;
+            *out_align = 4;
+            return;
+        }
+        size_t off = (4 + max_al - 1) & ~(max_al - 1);
+        *out_size = (off + max_p + max_al - 1) & ~(max_al - 1);
+        *out_align = max_al;
+        return;
+    }
+    }
+}
+
+static bool ct_type_is_c_abi(const CtCtx *ctx, uint32_t tid) {
+    const CtType *t = ct_get_type(ctx, tid);
+    if (t == NULL) {
+        return false;
+    }
+    switch (t->kind) {
+    case CT_TY_BOOL:
+    case CT_TY_I32:
+    case CT_TY_U8:
+    case CT_TY_USIZE:
+    case CT_TY_PTR:
+    case CT_TY_REF:
+        return true;
+    case CT_TY_OPTION:
+        return ct_type_is_npo(ctx, tid);
+    case CT_TY_ARRAY:
+        return ct_type_is_c_abi(ctx, t->inner);
+    case CT_TY_STRUCT:
+        return t->is_extern_c;
+    default:
+        return false;
+    }
+}
+
+static uint32_t ct_eval_type_call_by_name(CtCtx *ctx, SymId fname,
+                                          AstExpr *const *arg_exprs,
+                                          size_t arg_count, Span span);
+
+static uint32_t ct_resolve_ast_type(CtCtx *ctx, const AstType *ty) {
+    if (ty == NULL) {
+        return CT_TYID_ERROR;
+    }
+    switch (ty->kind) {
+    case AST_TYPE_UNIT:
+        return CT_TYID_UNIT;
+    case AST_TYPE_TYPE:
+    case AST_TYPE_DYN:
+        return CT_TYID_ERROR;
+    case AST_TYPE_PTR: {
+        uint32_t in = ct_resolve_ast_type(ctx, ty->as.ptr.pointee);
+        return in != CT_TYID_ERROR ? ct_intern_ptr(ctx, ty->as.ptr.is_mut, in)
+                                   : CT_TYID_ERROR;
+    }
+    case AST_TYPE_REF: {
+        uint32_t in = ct_resolve_ast_type(ctx, ty->as.ref.inner);
+        return in != CT_TYID_ERROR ? ct_intern_ref(ctx, ty->as.ref.is_mut, in)
+                                   : CT_TYID_ERROR;
+    }
+    case AST_TYPE_CALL:
+        return ct_eval_type_call_by_name(ctx, ty->as.type_call.callee,
+                                         ty->as.type_call.args,
+                                         ty->as.type_call.arg_count, ty->span);
+    case AST_TYPE_ARRAY: {
+        uint32_t elem = ct_resolve_ast_type(ctx, ty->as.array.elem);
+        if (elem == CT_TYID_ERROR) {
+            return CT_TYID_ERROR;
+        }
+        CtVal lv = ct_eval_expr(ctx, ty->as.array.len_expr);
+        if (lv.kind != CT_INT || lv.as.int_val < 0) {
+            if (lv.kind != CT_ERR) {
+                diag_error(ctx->diags, "E0504", ty->as.array.len_expr->span,
+                           "array length must evaluate to a non-negative "
+                           "integer");
+            }
+            return CT_TYID_ERROR;
+        }
+        return ct_intern_array(ctx, elem, (uint64_t)lv.as.int_val);
+    }
+    case AST_TYPE_NAMED: {
+        SymId name = ty->as.named.name;
+        if (name == ctx->sym_option && ty->as.named.type_arg_count == 1) {
+            uint32_t in = ct_resolve_ast_type(ctx, ty->as.named.type_args[0]);
+            return in != CT_TYID_ERROR ? ct_intern_option(ctx, in)
+                                       : CT_TYID_ERROR;
+        }
+        if (name == ctx->sym_result && ty->as.named.type_arg_count == 2) {
+            uint32_t ok = ct_resolve_ast_type(ctx, ty->as.named.type_args[0]);
+            uint32_t err = ct_resolve_ast_type(ctx, ty->as.named.type_args[1]);
+            return (ok != CT_TYID_ERROR && err != CT_TYID_ERROR)
+                       ? ct_intern_result(ctx, ok, err)
+                       : CT_TYID_ERROR;
+        }
+        /* Check active comptime scope first (e.g. `T: type` or `let P = Pair(i32)`) */
+        CtSlot *slot = ct_lookup(ctx, name);
+        if (slot != NULL && slot->initialized && slot->val.kind == CT_TYPE) {
+            return slot->val.as.type_id;
+        }
+        return ct_find_named_type(ctx, name);
+    }
+    }
+    return CT_TYID_ERROR;
+}
+
+static AstType *ct_type_to_ast(CtCtx *ctx, uint32_t tid, Span span) {
+    const CtType *t = ct_get_type(ctx, tid);
+    if (t == NULL) {
+        return NULL;
+    }
+    AstType *out = ARENA_NEW(ctx->arena, AstType);
+    if (out == NULL) {
+        return NULL;
+    }
+    out->span = span;
+    switch (t->kind) {
+    case CT_TY_UNIT:
+        out->kind = AST_TYPE_UNIT;
+        return out;
+    case CT_TY_BOOL:
+        out->kind = AST_TYPE_NAMED;
+        out->as.named.name = ctx->sym_bool;
+        return out;
+    case CT_TY_I32:
+        out->kind = AST_TYPE_NAMED;
+        out->as.named.name = ctx->sym_i32;
+        return out;
+    case CT_TY_U8:
+        out->kind = AST_TYPE_NAMED;
+        out->as.named.name = ctx->sym_u8;
+        return out;
+    case CT_TY_USIZE:
+        out->kind = AST_TYPE_NAMED;
+        out->as.named.name = ctx->sym_usize;
+        return out;
+    case CT_TY_PTR:
+        out->kind = AST_TYPE_PTR;
+        out->as.ptr.is_mut = t->is_mut;
+        out->as.ptr.pointee = ct_type_to_ast(ctx, t->inner, span);
+        return out;
+    case CT_TY_REF:
+        out->kind = AST_TYPE_REF;
+        out->as.ref.is_mut = t->is_mut;
+        out->as.ref.lifetime = SYM_INVALID;
+        out->as.ref.inner = ct_type_to_ast(ctx, t->inner, span);
+        return out;
+    case CT_TY_OPTION: {
+        out->kind = AST_TYPE_NAMED;
+        out->as.named.name = ctx->sym_option;
+        out->as.named.type_args = ARENA_NEW_ARRAY(ctx->arena, AstType *, 1);
+        out->as.named.type_args[0] = ct_type_to_ast(ctx, t->inner, span);
+        out->as.named.type_arg_count = 1;
+        return out;
+    }
+    case CT_TY_RESULT: {
+        out->kind = AST_TYPE_NAMED;
+        out->as.named.name = ctx->sym_result;
+        out->as.named.type_args = ARENA_NEW_ARRAY(ctx->arena, AstType *, 2);
+        out->as.named.type_args[0] = ct_type_to_ast(ctx, t->inner, span);
+        out->as.named.type_args[1] = ct_type_to_ast(ctx, t->err_ty, span);
+        out->as.named.type_arg_count = 2;
+        return out;
+    }
+    case CT_TY_ARRAY: {
+        out->kind = AST_TYPE_ARRAY;
+        out->as.array.elem = ct_type_to_ast(ctx, t->inner, span);
+        AstExpr *le = ARENA_NEW(ctx->arena, AstExpr);
+        if (le != NULL) {
+            le->kind = AST_EXPR_INT_LIT;
+            le->span = span;
+            le->as.int_val = t->array_len;
+        }
+        out->as.array.len_expr = le;
+        return out;
+    }
+    case CT_TY_STRUCT:
+    case CT_TY_ENUM:
+        out->kind = AST_TYPE_NAMED;
+        out->as.named.name = t->name;
+        return out;
+    default:
+        return NULL;
+    }
+}
+
+static CtSlot *ct_eval_place(CtCtx *ctx, const AstExpr *expr,
+                             bool *out_is_mut) {
+    if (expr == NULL) {
+        return NULL;
+    }
+    if (expr->kind == AST_EXPR_IDENT) {
+        CtSlot *slot = ct_lookup(ctx, expr->as.ident);
+        if (slot == NULL) {
+            diag_error(ctx->diags, "E0504", expr->span,
+                       "undefined variable '%s' in comptime",
+                       interner_cstr(ctx->interner, expr->as.ident));
+            return NULL;
+        }
+        if (out_is_mut != NULL) {
+            *out_is_mut = slot->is_mut;
+        }
+        return slot;
+    }
+    if (expr->kind == AST_EXPR_UNARY && expr->as.unary.op == AST_UN_DEREF) {
+        CtVal rv = ct_eval_expr(ctx, expr->as.unary.operand);
+        if (rv.kind != CT_REF || rv.as.ref.slot == NULL) {
+            if (rv.kind != CT_ERR) {
+                diag_error(ctx->diags, "E0504", expr->span,
+                           "cannot dereference non-reference value in comptime");
+            }
+            return NULL;
+        }
+        if (out_is_mut != NULL) {
+            *out_is_mut = rv.as.ref.is_mut;
+        }
+        return rv.as.ref.slot;
+    }
+    diag_error(ctx->diags, "E0504", expr->span,
+               "invalid place expression in comptime");
+    return NULL;
+}
+
+static SymId ct_mangle_call(CtCtx *ctx, SymId fn_name, const CtVal *args,
+                            size_t arg_count) {
+    char buf[512];
+    size_t len = (size_t)snprintf(buf, sizeof(buf), "%s",
+                                  interner_cstr(ctx->interner, fn_name));
+    for (size_t i = 0; i < arg_count && len + 4 < sizeof(buf); i++) {
+        char part[128];
+        if (args[i].kind == CT_TYPE) {
+            ct_type_format(ctx, args[i].as.type_id, part, sizeof(part), true);
+        } else if (args[i].kind == CT_INT) {
+            if (args[i].as.int_val < 0) {
+                uint64_t mag = (uint64_t)(-(args[i].as.int_val + 1)) + 1ULL;
+                (void)snprintf(part, sizeof(part), "neg%" PRIu64, mag);
+            } else {
+                (void)snprintf(part, sizeof(part), "%" PRId64,
+                               args[i].as.int_val);
+            }
+        } else if (args[i].kind == CT_BOOL) {
+            (void)snprintf(part, sizeof(part), "%s",
+                           args[i].as.bool_val ? "true" : "false");
+        } else {
+            (void)snprintf(part, sizeof(part), "arg%zu", i);
+        }
+        int n = snprintf(buf + len, sizeof(buf) - len, "__%s", part);
+        if (n > 0) {
+            len += (size_t)n;
+        }
+    }
+    return interner_intern(ctx->interner, buf,
+                           len < sizeof(buf) ? len : sizeof(buf) - 1);
+}
+
+SymId ct_mangle_sym(CtCtx *ctx, SymId fn_name, const CtVal *args,
+                    size_t arg_count) {
+    return ct_mangle_call(ctx, fn_name, args, arg_count);
+}
+
+static CtVal ct_eval_type_intrinsic(CtCtx *ctx, uint32_t tid, SymId method,
+                                    AstExpr *const *args, size_t arg_count,
+                                    Span span) {
+    const char *mname = interner_cstr(ctx->interner, method);
+    if (mname == NULL) {
+        diag_error(ctx->diags, "E0504", span,
+                   "unknown type reflection intrinsic");
+        return ct_err();
+    }
+    if (strcmp(mname, "implements") == 0) {
+        if (arg_count != 1 || args == NULL || args[0] == NULL ||
+            args[0]->kind != AST_EXPR_IDENT) {
+            diag_error(ctx->diags, "E0504", span,
+                       "implements() expects 1 trait name argument");
+            return ct_err();
+        }
+        SymId trait_name = args[0]->as.ident;
+        if (ct_find_trait(ctx, trait_name) == NULL) {
+            diag_error(ctx->diags, "E0504", args[0]->span,
+                       "unknown trait '%s' in implements()",
+                       interner_cstr(ctx->interner, trait_name));
+            return ct_err();
+        }
+        return ct_bool(ct_type_implements_trait(ctx, tid, trait_name));
+    }
+    if (arg_count != 0) {
+        diag_error(ctx->diags, "E0504", span,
+                   "type reflection method '%s' expects 0 arguments", mname);
+        return ct_err();
+    }
+    if (strcmp(mname, "name") == 0) {
+        char nbuf[256];
+        ct_type_format(ctx, tid, nbuf, sizeof(nbuf), false);
+        return ct_str(interner_intern(ctx->interner, nbuf, strlen(nbuf)));
+    }
+    if (strcmp(mname, "size") == 0) {
+        size_t sz = 0, al = 1;
+        ct_type_layout(ctx, tid, 0, &sz, &al);
+        return ct_int((int64_t)sz);
+    }
+    if (strcmp(mname, "is_c_abi") == 0) {
+        return ct_bool(ct_type_is_c_abi(ctx, tid));
+    }
+    if (strcmp(mname, "is_option") == 0) {
+        const CtType *t = ct_get_type(ctx, tid);
+        return ct_bool(t != NULL && t->kind == CT_TY_OPTION);
+    }
+    if (strcmp(mname, "unwrap_type") == 0) {
+        const CtType *t = ct_get_type(ctx, tid);
+        if (t == NULL || t->kind != CT_TY_OPTION) {
+            char nbuf[128];
+            ct_type_format(ctx, tid, nbuf, sizeof(nbuf), false);
+            diag_error(ctx->diags, "E0504", span,
+                       "unwrap_type() requires an Option<T> type, found '%s'",
+                       nbuf);
+            return ct_err();
+        }
+        return ct_type_val(t->inner);
+    }
+    diag_error(ctx->diags, "E0504", span,
+               "unknown type reflection intrinsic '%s'", mname);
+    return ct_err();
+}
+
+static CtVal ct_eval_fn_invocation(CtCtx *ctx, const AstItem *fn,
+                                   const CtVal *arg_vals, size_t arg_count,
+                                   Span span) {
+    if (fn->kind == AST_ITEM_EXTERN_FN || fn->body == NULL) {
+        diag_error(ctx->diags, "E0504", span,
+                   "cannot call extern \"C\" function '%s' in comptime",
+                   interner_cstr(ctx->interner, fn->name));
+        return ct_err();
+    }
+    if (arg_count != fn->param_count) {
+        diag_error(ctx->diags, "E0504", span,
+                   "function '%s' expects %zu argument(s), found %zu in "
+                   "comptime",
+                   interner_cstr(ctx->interner, fn->name), fn->param_count,
+                   arg_count);
+        return ct_err();
+    }
+    if (ctx->call_depth >= CT_MAX_CALL_DEPTH) {
+        diag_error(ctx->diags, "E0504", span,
+                   "comptime call recursion depth exceeded");
+        return ct_err();
+    }
+
+    bool is_type_fn = (fn->ret_type != NULL && fn->ret_type->kind == AST_TYPE_TYPE);
+    if (is_type_fn) {
+        /* Memoize `(fn_name, arg_vals)` -> canonical TypeId */
+        for (size_t i = 0; i < ctx->memo_count; i++) {
+            const CtTypeMemo *m = &ctx->memos[i];
+            if (m->fn_name == fn->name && m->arg_count == arg_count) {
+                bool same = true;
+                for (size_t a = 0; a < arg_count; a++) {
+                    if (!ct_val_equal(m->args[a], arg_vals[a])) {
+                        same = false;
+                        break;
+                    }
+                }
+                if (same) {
+                    return ct_type_val(m->result_type_id);
+                }
+            }
+        }
+    }
+
+    CtScope *saved_scope = ctx->scope;
+    bool saved_returned = ctx->returned;
+    CtVal saved_ret_val = ctx->ret_val;
+    SymId saved_pending = ctx->pending_struct_name;
+
+    ctx->scope = NULL;
+    ctx->returned = false;
+    ctx->ret_val = ct_unit();
+    ctx->call_depth++;
+    if (is_type_fn) {
+        ctx->pending_struct_name =
+            ct_mangle_call(ctx, fn->name, arg_vals, arg_count);
+    }
+
+    ct_push_scope(ctx);
+    for (size_t i = 0; i < fn->param_count; i++) {
+        CtVal av = arg_vals[i];
+        if (fn->params[i].type != NULL &&
+            fn->params[i].type->kind == AST_TYPE_TYPE && av.kind == CT_UNIT) {
+            av = ct_type_val(CT_TYID_UNIT);
+        }
+        (void)ct_define(ctx, fn->params[i].name, false, true, av);
+    }
+    CtVal body_val = ct_eval_block(ctx, fn->body);
+    CtVal result = ctx->returned ? ctx->ret_val : body_val;
+    ct_pop_scope(ctx);
+
+    ctx->call_depth--;
+    ctx->scope = saved_scope;
+    ctx->returned = saved_returned;
+    ctx->ret_val = saved_ret_val;
+    ctx->pending_struct_name = saved_pending;
+
+    if (is_type_fn && result.kind == CT_TYPE) {
+        if (ctx->memo_count == ctx->memo_cap) {
+            size_t ncap = ctx->memo_cap == 0 ? 8 : ctx->memo_cap * 2;
+            CtTypeMemo *next = ARENA_NEW_ARRAY(ctx->arena, CtTypeMemo, ncap);
+            if (next != NULL) {
+                if (ctx->memo_count > 0) {
+                    memcpy(next, ctx->memos,
+                           ctx->memo_count * sizeof(CtTypeMemo));
+                }
+                ctx->memos = next;
+                ctx->memo_cap = ncap;
+            }
+        }
+        if (ctx->memo_count < ctx->memo_cap) {
+            CtVal *saved_args = NULL;
+            if (arg_count > 0) {
+                saved_args = ARENA_NEW_ARRAY(ctx->arena, CtVal, arg_count);
+                if (saved_args != NULL) {
+                    memcpy(saved_args, arg_vals, arg_count * sizeof(CtVal));
+                }
+            }
+            ctx->memos[ctx->memo_count].fn_name = fn->name;
+            ctx->memos[ctx->memo_count].args = saved_args;
+            ctx->memos[ctx->memo_count].arg_count = arg_count;
+            ctx->memos[ctx->memo_count].result_type_id = result.as.type_id;
+            ctx->memo_count++;
+        }
+    }
+
+    return result;
+}
+
+static uint32_t ct_eval_type_call_by_name(CtCtx *ctx, SymId fname,
+                                          AstExpr *const *arg_exprs,
+                                          size_t arg_count, Span span) {
+    const AstItem *fn = ct_find_fn(ctx, fname);
+    if (fn == NULL) {
+        diag_error(ctx->diags, "E0504", span,
+                   "unknown type-generating function '%s'",
+                   interner_cstr(ctx->interner, fname));
+        return CT_TYID_ERROR;
+    }
+    CtVal *arg_vals = NULL;
+    if (arg_count > 0) {
+        arg_vals = ARENA_NEW_ARRAY(ctx->arena, CtVal, arg_count);
+        if (arg_vals == NULL) {
+            return CT_TYID_ERROR;
+        }
+        for (size_t i = 0; i < arg_count; i++) {
+            arg_vals[i] = ct_eval_expr(ctx, arg_exprs[i]);
+            if (arg_vals[i].kind == CT_ERR) {
+                return CT_TYID_ERROR;
+            }
+        }
+    }
+    CtVal res = ct_eval_fn_invocation(ctx, fn, arg_vals, arg_count, span);
+    if (res.kind != CT_TYPE) {
+        if (res.kind != CT_ERR) {
+            diag_error(ctx->diags, "E0504", span,
+                       "function '%s' did not return a type value",
+                       interner_cstr(ctx->interner, fname));
+        }
+        return CT_TYID_ERROR;
+    }
+    return res.as.type_id;
+}
+
+static bool expr_is_config_feature_call(const CtCtx *ctx, const AstExpr *expr) {
+    if (expr == NULL || expr->kind != AST_EXPR_CALL ||
+        expr->as.call.callee == NULL ||
+        expr->as.call.callee->kind != AST_EXPR_FIELD) {
+        return false;
+    }
+    const AstExpr *base = expr->as.call.callee->as.field.base;
+    if (base == NULL || base->kind != AST_EXPR_IDENT) {
+        return false;
+    }
+    return base->as.ident == ctx->sym_config &&
+           expr->as.call.callee->as.field.field == ctx->sym_feature &&
+           ct_lookup(ctx, ctx->sym_config) == NULL;
+}
+
+static CtVal ct_eval_config_feature(CtCtx *ctx, const AstExpr *expr) {
+    if (expr->as.call.arg_count != 1) {
+        diag_error(ctx->diags, "E0504", expr->span,
+                   "config.feature() expects 1 string argument, found %zu",
+                   expr->as.call.arg_count);
+        return ct_err();
+    }
+    CtVal arg = ct_eval_expr(ctx, expr->as.call.args[0]);
+    if (arg.kind == CT_ERR) {
+        return ct_err();
+    }
+    if (arg.kind != CT_STR) {
+        diag_error(ctx->diags, "E0504", expr->as.call.args[0]->span,
+                   "config.feature() argument must be a string literal");
+        return ct_err();
+    }
+    const char *fname = interner_cstr(ctx->interner, arg.as.str_sym);
+    bool enabled = false;
+    if (ctx->config != NULL && fname != NULL) {
+        for (size_t i = 0; i < ctx->config->enabled_feature_count; i++) {
+            if (ctx->config->enabled_features[i] != NULL &&
+                strcmp(ctx->config->enabled_features[i], fname) == 0) {
+                enabled = true;
+                break;
+            }
+        }
+    }
+    return ct_bool(enabled);
+}
+
+static CtVal ct_eval_call(CtCtx *ctx, const AstExpr *expr) {
+    if (expr_is_config_feature_call(ctx, expr)) {
+        return ct_eval_config_feature(ctx, expr);
+    }
+    if (expr->as.call.callee->kind == AST_EXPR_FIELD) {
+        CtVal base = ct_eval_expr(ctx, expr->as.call.callee->as.field.base);
+        if (base.kind == CT_ERR) {
+            return ct_err();
+        }
+        if (base.kind == CT_TYPE) {
+            return ct_eval_type_intrinsic(
+                ctx, base.as.type_id, expr->as.call.callee->as.field.field,
+                expr->as.call.args, expr->as.call.arg_count, expr->span);
+        }
+        diag_error(ctx->diags, "E0504", expr->span,
+                   "unsupported method call in comptime");
+        return ct_err();
+    }
+
+    if (expr->as.call.callee->kind != AST_EXPR_IDENT) {
+        diag_error(ctx->diags, "E0504", expr->span,
+                   "unsupported callee in comptime call");
+        return ct_err();
+    }
+    SymId fname = expr->as.call.callee->as.ident;
+    const AstItem *fn = ct_find_fn(ctx, fname);
+    if (fn == NULL) {
+        diag_error(ctx->diags, "E0504", expr->span,
+                   "unknown function '%s' in comptime",
+                   interner_cstr(ctx->interner, fname));
+        return ct_err();
+    }
+
+    CtVal *arg_vals = NULL;
+    if (expr->as.call.arg_count > 0) {
+        arg_vals = ARENA_NEW_ARRAY(ctx->arena, CtVal, expr->as.call.arg_count);
+        if (arg_vals == NULL) {
+            return ct_err();
+        }
+        for (size_t i = 0; i < expr->as.call.arg_count; i++) {
+            arg_vals[i] = ct_eval_expr(ctx, expr->as.call.args[i]);
+            if (arg_vals[i].kind == CT_ERR) {
+                return ct_err();
+            }
+        }
+    }
+
+    return ct_eval_fn_invocation(ctx, fn, arg_vals, expr->as.call.arg_count,
+                                 expr->span);
+}
+
+static CtVal ct_eval_anon_struct(CtCtx *ctx, const AstExpr *expr) {
+    SymId sname = ctx->pending_struct_name;
+    if (sname == SYM_INVALID) {
+        char buf[64];
+        (void)snprintf(buf, sizeof(buf), "__anon_struct_%" PRIu32,
+                       ctx->next_anon_struct_id++);
+        sname = interner_intern(ctx->interner, buf, strlen(buf));
+    }
+
+    /* Check if struct with this exact name was already generated */
+    uint32_t existing = ct_find_named_type(ctx, sname);
+    if (existing != CT_TYID_ERROR) {
+        return ct_type_val(existing);
+    }
+
+    AstItem *sitem = ARENA_NEW(ctx->arena, AstItem);
+    if (sitem == NULL) {
+        return ct_err();
+    }
+    sitem->kind = AST_ITEM_STRUCT;
+    sitem->span = expr->span;
+    sitem->name = sname;
+    sitem->name_span = expr->span;
+    sitem->field_count = expr->as.anon_struct.field_count;
+    if (sitem->field_count > 0) {
+        sitem->fields =
+            ARENA_NEW_ARRAY(ctx->arena, AstFieldDef, sitem->field_count);
+        if (sitem->fields == NULL) {
+            return ct_err();
+        }
+        for (size_t i = 0; i < sitem->field_count; i++) {
+            const AstFieldDef *src = &expr->as.anon_struct.fields[i];
+            uint32_t ftid = ct_resolve_ast_type(ctx, src->type);
+            if (ftid == CT_TYID_ERROR) {
+                diag_error(ctx->diags, "E0504", src->type->span,
+                           "could not resolve type of field '%s' in generated "
+                           "struct",
+                           interner_cstr(ctx->interner, src->name));
+                return ct_err();
+            }
+            sitem->fields[i].name = src->name;
+            sitem->fields[i].name_span = src->name_span;
+            sitem->fields[i].type = ct_type_to_ast(ctx, ftid, src->type->span);
+            sitem->fields[i].span = src->span;
+        }
+    }
+
+    ct_add_gen_item(ctx, sitem);
+
+    CtType ct;
+    memset(&ct, 0, sizeof(ct));
+    ct.kind = CT_TY_STRUCT;
+    ct.name = sname;
+    ct.is_extern_c = false;
+    ct.decl = sitem;
+    uint32_t tid = ct_add_type(ctx, ct);
+
+    if (expr->as.anon_struct.method_count > 0) {
+        AstItem *impl_item = ARENA_NEW(ctx->arena, AstItem);
+        if (impl_item == NULL) {
+            return ct_err();
+        }
+        impl_item->kind = AST_ITEM_IMPL;
+        impl_item->span = expr->span;
+        impl_item->name = sname;
+        impl_item->name_span = expr->span;
+        impl_item->method_count = expr->as.anon_struct.method_count;
+        impl_item->methods =
+            ARENA_NEW_ARRAY(ctx->arena, AstItem *, impl_item->method_count);
+        if (impl_item->methods == NULL) {
+            return ct_err();
+        }
+        for (size_t i = 0; i < expr->as.anon_struct.method_count; i++) {
+            const AstItem *src_m = expr->as.anon_struct.methods[i];
+            AstItem *m = ast_clone_fn_item(ctx->arena, src_m, src_m->name, false);
+            if (m == NULL) {
+                return ct_err();
+            }
+            for (size_t p = 0; p < m->param_count; p++) {
+                m->params[p].type = expand_type(ctx, m->params[p].type);
+            }
+            m->ret_type = expand_type(ctx, m->ret_type);
+            ct_push_scope(ctx);
+            for (size_t p = 0; p < m->param_count; p++) {
+                (void)ct_define(ctx, m->params[p].name, false, false, ct_unit());
+            }
+            m->body = expand_block(ctx, m->body);
+            ct_pop_scope(ctx);
+            impl_item->methods[i] = m;
+        }
+        ct_add_gen_item(ctx, impl_item);
+    }
+
+    return ct_type_val(tid);
+}
+
+static CtVal ct_eval_expr(CtCtx *ctx, const AstExpr *expr) {
+    if (expr == NULL || !ct_tick(ctx, expr->span)) {
+        return ct_err();
+    }
+
+    switch (expr->kind) {
+    case AST_EXPR_UNIT_LIT:
+        return ct_unit();
+    case AST_EXPR_BOOL_LIT:
+        return ct_bool(expr->as.bool_val);
+    case AST_EXPR_INT_LIT:
+        return ct_int((int64_t)expr->as.int_val);
+    case AST_EXPR_STR_LIT:
+        return ct_str(expr->as.str_sym);
+    case AST_EXPR_TYPE_LIT: {
+        uint32_t tid = ct_resolve_ast_type(ctx, expr->as.type_lit);
+        if (tid == CT_TYID_ERROR) {
+            diag_error(ctx->diags, "E0504", expr->span,
+                       "could not resolve type expression in comptime");
+            return ct_err();
+        }
+        return ct_type_val(tid);
+    }
+    case AST_EXPR_ANON_STRUCT:
+        return ct_eval_anon_struct(ctx, expr);
+    case AST_EXPR_IDENT: {
+        CtSlot *slot = ct_lookup(ctx, expr->as.ident);
+        if (slot != NULL) {
+            if (!slot->initialized) {
+                diag_error(ctx->diags, "E0504", expr->span,
+                           "use of uninitialized variable '%s' in comptime",
+                           interner_cstr(ctx->interner, expr->as.ident));
+                return ct_err();
+            }
+            return slot->val;
+        }
+        uint32_t tid = ct_find_named_type(ctx, expr->as.ident);
+        if (tid != CT_TYID_ERROR) {
+            return ct_type_val(tid);
+        }
+        diag_error(ctx->diags, "E0504", expr->span,
+                   "undefined variable or type '%s' in comptime",
+                   interner_cstr(ctx->interner, expr->as.ident));
+        return ct_err();
+    }
+    case AST_EXPR_UNARY: {
+        AstUnaryOp op = expr->as.unary.op;
+        if (op == AST_UN_REF || op == AST_UN_REF_MUT) {
+            /* If operand is a type expression (e.g. `&i32`), build ref type */
+            if (expr->as.unary.operand->kind == AST_EXPR_IDENT &&
+                ct_lookup(ctx, expr->as.unary.operand->as.ident) == NULL) {
+                uint32_t inner =
+                    ct_find_named_type(ctx, expr->as.unary.operand->as.ident);
+                if (inner != CT_TYID_ERROR) {
+                    return ct_type_val(
+                        ct_intern_ref(ctx, op == AST_UN_REF_MUT, inner));
+                }
+            }
+            bool is_mut_place = false;
+            CtSlot *slot =
+                ct_eval_place(ctx, expr->as.unary.operand, &is_mut_place);
+            if (slot == NULL) {
+                return ct_err();
+            }
+            if (op == AST_UN_REF_MUT && !is_mut_place) {
+                diag_error(ctx->diags, "E0504", expr->span,
+                           "cannot take mutable reference to immutable value "
+                           "in comptime");
+                return ct_err();
+            }
+            CtVal v;
+            memset(&v, 0, sizeof(v));
+            v.kind = CT_REF;
+            v.as.ref.is_mut = (op == AST_UN_REF_MUT);
+            v.as.ref.slot = slot;
+            return v;
+        }
+        if (op == AST_UN_DEREF) {
+            CtVal rv = ct_eval_expr(ctx, expr->as.unary.operand);
+            if (rv.kind == CT_ERR) {
+                return ct_err();
+            }
+            if (rv.kind != CT_REF || rv.as.ref.slot == NULL) {
+                diag_error(ctx->diags, "E0504", expr->span,
+                           "cannot dereference non-reference value in comptime");
+                return ct_err();
+            }
+            return rv.as.ref.slot->val;
+        }
+        CtVal v = ct_eval_expr(ctx, expr->as.unary.operand);
+        if (v.kind == CT_ERR) {
+            return ct_err();
+        }
+        if (op == AST_UN_NEG) {
+            if (v.kind != CT_INT) {
+                diag_error(ctx->diags, "E0504", expr->span,
+                           "unary '-' requires integer operand in comptime");
+                return ct_err();
+            }
+            return ct_int((int64_t)(0ULL - (uint64_t)v.as.int_val));
+        }
+        if (op == AST_UN_NOT) {
+            if (v.kind != CT_BOOL) {
+                diag_error(ctx->diags, "E0504", expr->span,
+                           "unary '!' requires bool operand in comptime");
+                return ct_err();
+            }
+            return ct_bool(!v.as.bool_val);
+        }
+        return ct_err();
+    }
+    case AST_EXPR_BINARY: {
+        AstBinOp op = expr->as.binary.op;
+        if (op == AST_BIN_AND || op == AST_BIN_OR) {
+            CtVal lhs = ct_eval_expr(ctx, expr->as.binary.lhs);
+            if (lhs.kind == CT_ERR) {
+                return ct_err();
+            }
+            if (lhs.kind != CT_BOOL) {
+                diag_error(ctx->diags, "E0504", expr->as.binary.lhs->span,
+                           "logical operator requires bool operand in comptime");
+                return ct_err();
+            }
+            if (op == AST_BIN_AND && !lhs.as.bool_val) {
+                return ct_bool(false);
+            }
+            if (op == AST_BIN_OR && lhs.as.bool_val) {
+                return ct_bool(true);
+            }
+            CtVal rhs = ct_eval_expr(ctx, expr->as.binary.rhs);
+            if (rhs.kind == CT_ERR) {
+                return ct_err();
+            }
+            if (rhs.kind != CT_BOOL) {
+                diag_error(ctx->diags, "E0504", expr->as.binary.rhs->span,
+                           "logical operator requires bool operand in comptime");
+                return ct_err();
+            }
+            return ct_bool(rhs.as.bool_val);
+        }
+
+        CtVal lhs = ct_eval_expr(ctx, expr->as.binary.lhs);
+        if (lhs.kind == CT_ERR) {
+            return ct_err();
+        }
+        CtVal rhs = ct_eval_expr(ctx, expr->as.binary.rhs);
+        if (rhs.kind == CT_ERR) {
+            return ct_err();
+        }
+
+        if (op == AST_BIN_EQ || op == AST_BIN_NE) {
+            if (lhs.kind != rhs.kind) {
+                diag_error(ctx->diags, "E0504", expr->span,
+                           "mismatched operand types for equality in comptime");
+                return ct_err();
+            }
+            if (lhs.kind == CT_REF) {
+                diag_error(ctx->diags, "E0504", expr->span,
+                           "unsupported equality operand in comptime");
+                return ct_err();
+            }
+            bool eq = ct_val_equal(lhs, rhs);
+            return ct_bool(op == AST_BIN_EQ ? eq : !eq);
+        }
+
+        if (lhs.kind != CT_INT || rhs.kind != CT_INT) {
+            diag_error(ctx->diags, "E0504", expr->span,
+                       "arithmetic/comparison requires integer operands in "
+                       "comptime");
+            return ct_err();
+        }
+        uint64_t ua = (uint64_t)lhs.as.int_val;
+        uint64_t ub = (uint64_t)rhs.as.int_val;
+        switch (op) {
+        case AST_BIN_ADD:
+            return ct_int((int64_t)(ua + ub));
+        case AST_BIN_SUB:
+            return ct_int((int64_t)(ua - ub));
+        case AST_BIN_MUL:
+            return ct_int((int64_t)(ua * ub));
+        case AST_BIN_DIV:
+            if (rhs.as.int_val == 0) {
+                diag_error(ctx->diags, "E0503", expr->span,
+                           "division by zero in comptime evaluation");
+                return ct_err();
+            }
+            if (lhs.as.int_val == INT64_MIN && rhs.as.int_val == -1) {
+                return ct_int(INT64_MIN);
+            }
+            return ct_int(lhs.as.int_val / rhs.as.int_val);
+        case AST_BIN_MOD:
+            if (rhs.as.int_val == 0) {
+                diag_error(ctx->diags, "E0503", expr->span,
+                           "division by zero in comptime evaluation");
+                return ct_err();
+            }
+            if (lhs.as.int_val == INT64_MIN && rhs.as.int_val == -1) {
+                return ct_int(0);
+            }
+            return ct_int(lhs.as.int_val % rhs.as.int_val);
+        case AST_BIN_LT:
+            return ct_bool(lhs.as.int_val < rhs.as.int_val);
+        case AST_BIN_LE:
+            return ct_bool(lhs.as.int_val <= rhs.as.int_val);
+        case AST_BIN_GT:
+            return ct_bool(lhs.as.int_val > rhs.as.int_val);
+        case AST_BIN_GE:
+            return ct_bool(lhs.as.int_val >= rhs.as.int_val);
+        default:
+            return ct_err();
+        }
+    }
+    case AST_EXPR_CALL:
+        return ct_eval_call(ctx, expr);
+    case AST_EXPR_COMPTIME_BLOCK:
+        return ct_eval_block(ctx, expr->as.comptime_block);
+    default:
+        diag_error(ctx->diags, "E0504", expr->span,
+                   "unsupported expression in comptime evaluation");
+        return ct_err();
+    }
+}
+
+static bool ct_eval_stmt(CtCtx *ctx, const AstStmt *stmt) {
+    if (stmt == NULL || ctx->returned || !ct_tick(ctx, stmt->span)) {
+        return !diag_has_errors(ctx->diags);
+    }
+
+    switch (stmt->kind) {
+    case AST_STMT_LET:
+    case AST_STMT_VAR: {
+        bool is_mut = (stmt->kind == AST_STMT_VAR);
+        if (stmt->as.binding.init == NULL) {
+            (void)ct_define(ctx, stmt->as.binding.name, is_mut, false,
+                            ct_unit());
+            return true;
+        }
+        CtVal val = ct_eval_expr(ctx, stmt->as.binding.init);
+        if (val.kind == CT_ERR) {
+            return false;
+        }
+        (void)ct_define(ctx, stmt->as.binding.name, is_mut, true, val);
+        return true;
+    }
+    case AST_STMT_ASSIGN: {
+        bool is_mut = false;
+        CtSlot *slot = ct_eval_place(ctx, stmt->as.assign.target, &is_mut);
+        if (slot == NULL) {
+            return false;
+        }
+        if (!is_mut) {
+            diag_error(ctx->diags, "E0504", stmt->as.assign.target->span,
+                       "cannot assign to immutable place in comptime");
+            return false;
+        }
+        CtVal val = ct_eval_expr(ctx, stmt->as.assign.value);
+        if (val.kind == CT_ERR) {
+            return false;
+        }
+        slot->val = val;
+        slot->initialized = true;
+        return true;
+    }
+    case AST_STMT_IF: {
+        CtVal cond = ct_eval_expr(ctx, stmt->as.if_stmt.cond);
+        if (cond.kind == CT_ERR) {
+            return false;
+        }
+        if (cond.kind != CT_BOOL) {
+            diag_error(ctx->diags, "E0504", stmt->as.if_stmt.cond->span,
+                       "if condition must be bool in comptime");
+            return false;
+        }
+        if (cond.as.bool_val) {
+            CtVal v = ct_eval_block(ctx, stmt->as.if_stmt.then_block);
+            return v.kind != CT_ERR;
+        }
+        if (stmt->as.if_stmt.else_if != NULL) {
+            return ct_eval_stmt(ctx, stmt->as.if_stmt.else_if);
+        }
+        if (stmt->as.if_stmt.else_block != NULL) {
+            CtVal v = ct_eval_block(ctx, stmt->as.if_stmt.else_block);
+            return v.kind != CT_ERR;
+        }
+        return true;
+    }
+    case AST_STMT_WHILE: {
+        for (;;) {
+            if (!ct_tick(ctx, stmt->span)) {
+                return false;
+            }
+            CtVal cond = ct_eval_expr(ctx, stmt->as.while_stmt.cond);
+            if (cond.kind == CT_ERR) {
+                return false;
+            }
+            if (cond.kind != CT_BOOL) {
+                diag_error(ctx->diags, "E0504", stmt->as.while_stmt.cond->span,
+                           "while condition must be bool in comptime");
+                return false;
+            }
+            if (!cond.as.bool_val) {
+                break;
+            }
+            CtVal bv = ct_eval_block(ctx, stmt->as.while_stmt.body);
+            if (bv.kind == CT_ERR) {
+                return false;
+            }
+            if (ctx->returned) {
+                break;
+            }
+        }
+        return true;
+    }
+    case AST_STMT_RETURN: {
+        CtVal val = ct_unit();
+        if (stmt->as.ret_stmt.value != NULL) {
+            val = ct_eval_expr(ctx, stmt->as.ret_stmt.value);
+            if (val.kind == CT_ERR) {
+                return false;
+            }
+        }
+        ctx->returned = true;
+        ctx->ret_val = val;
+        return true;
+    }
+    case AST_STMT_EXPR: {
+        CtVal v = ct_eval_expr(ctx, stmt->as.expr_stmt.expr);
+        return v.kind != CT_ERR;
+    }
+    case AST_STMT_BLOCK: {
+        CtVal v = ct_eval_block(ctx, stmt->as.block);
+        return v.kind != CT_ERR;
+    }
+    case AST_STMT_COMPTIME_ASSERT: {
+        CtVal cond = ct_eval_expr(ctx, stmt->as.comptime_assert.cond);
+        if (cond.kind == CT_ERR) {
+            return false;
+        }
+        if (cond.kind != CT_BOOL) {
+            diag_error(ctx->diags, "E0504", stmt->as.comptime_assert.cond->span,
+                       "comptime assert condition must be bool");
+            return false;
+        }
+        if (!cond.as.bool_val) {
+            const char *msg = "assertion failed";
+            if (stmt->as.comptime_assert.msg != NULL) {
+                CtVal mv = ct_eval_expr(ctx, stmt->as.comptime_assert.msg);
+                if (mv.kind == CT_STR) {
+                    const char *s = interner_cstr(ctx->interner, mv.as.str_sym);
+                    if (s != NULL) {
+                        msg = s;
+                    }
+                }
+            }
+            diag_error(ctx->diags, "E0501", stmt->span,
+                       "comptime assertion failed: %s", msg);
+            return false;
+        }
+        return true;
+    }
+    default:
+        diag_error(ctx->diags, "E0504", stmt->span,
+                   "unsupported statement in comptime evaluation");
+        return false;
+    }
+}
+
+static CtVal ct_eval_block(CtCtx *ctx, const AstBlock *block) {
+    if (block == NULL) {
+        return ct_unit();
+    }
+    ct_push_scope(ctx);
+    for (size_t i = 0; i < block->stmt_count; i++) {
+        if (!ct_eval_stmt(ctx, block->stmts[i])) {
+            ct_pop_scope(ctx);
+            return ct_err();
+        }
+        if (ctx->returned) {
+            ct_pop_scope(ctx);
+            return ctx->ret_val;
+        }
+    }
+    CtVal res = ct_unit();
+    if (block->tail_expr != NULL) {
+        res = ct_eval_expr(ctx, block->tail_expr);
+    }
+    ct_pop_scope(ctx);
+    return res;
+}
+
+/* ---------- Boundary Promotion: CtVal -> Runtime AST Expression ---------- */
+
+static AstExpr *ct_promote_value(CtCtx *ctx, CtVal val, Span span) {
+    switch (val.kind) {
+    case CT_ERR:
+        return NULL;
+    case CT_UNIT: {
+        AstExpr *e = ARENA_NEW(ctx->arena, AstExpr);
+        if (e == NULL) {
+            return NULL;
+        }
+        e->kind = AST_EXPR_UNIT_LIT;
+        e->span = span;
+        return e;
+    }
+    case CT_BOOL: {
+        AstExpr *e = ARENA_NEW(ctx->arena, AstExpr);
+        if (e == NULL) {
+            return NULL;
+        }
+        e->kind = AST_EXPR_BOOL_LIT;
+        e->span = span;
+        e->as.bool_val = val.as.bool_val;
+        return e;
+    }
+    case CT_INT: {
+        if (val.as.int_val >= 0) {
+            AstExpr *e = ARENA_NEW(ctx->arena, AstExpr);
+            if (e == NULL) {
+                return NULL;
+            }
+            e->kind = AST_EXPR_INT_LIT;
+            e->span = span;
+            e->as.int_val = (uint64_t)val.as.int_val;
+            return e;
+        }
+        uint64_t mag = (uint64_t)(-(val.as.int_val + 1)) + 1ULL;
+        AstExpr *lit = ARENA_NEW(ctx->arena, AstExpr);
+        AstExpr *neg = ARENA_NEW(ctx->arena, AstExpr);
+        if (lit == NULL || neg == NULL) {
+            return NULL;
+        }
+        lit->kind = AST_EXPR_INT_LIT;
+        lit->span = span;
+        lit->as.int_val = mag;
+        neg->kind = AST_EXPR_UNARY;
+        neg->span = span;
+        neg->as.unary.op = AST_UN_NEG;
+        neg->as.unary.operand = lit;
+        return neg;
+    }
+    case CT_STR: {
+        AstExpr *e = ARENA_NEW(ctx->arena, AstExpr);
+        if (e == NULL) {
+            return NULL;
+        }
+        e->kind = AST_EXPR_STR_LIT;
+        e->span = span;
+        e->as.str_sym = val.as.str_sym;
+        return e;
+    }
+    case CT_REF: {
+        if (val.as.ref.is_mut) {
+            diag_error(ctx->diags, "E0502", span,
+                       "cannot return mutable reference (&mut) from comptime "
+                       "block to runtime");
+            return NULL;
+        }
+        if (val.as.ref.slot == NULL || !val.as.ref.slot->initialized) {
+            diag_error(ctx->diags, "E0502", span,
+                       "cannot promote dangling or uninitialized comptime "
+                       "reference");
+            return NULL;
+        }
+        AstExpr *inner = ct_promote_value(ctx, val.as.ref.slot->val, span);
+        if (inner == NULL) {
+            return NULL;
+        }
+        AstExpr *sref = ARENA_NEW(ctx->arena, AstExpr);
+        if (sref == NULL) {
+            return NULL;
+        }
+        sref->kind = AST_EXPR_STATIC_REF;
+        sref->span = span;
+        sref->as.static_ref.value = inner;
+        sref->as.static_ref.rodata_id = ctx->next_rodata_id++;
+        return sref;
+    }
+    case CT_TYPE:
+        diag_error(ctx->diags, "E0502", span,
+                   "cannot promote first-class 'type' value to runtime");
+        return NULL;
+    }
+    return NULL;
+}
+
+/* ---------- AST Rewriting (Folding, Dead-Branch Pruning & Type Calls) ---------- */
+
+static AstType *expand_type(CtCtx *ctx, AstType *ty) {
+    if (ty == NULL) {
+        return NULL;
+    }
+    switch (ty->kind) {
+    case AST_TYPE_UNIT:
+    case AST_TYPE_TYPE:
+    case AST_TYPE_DYN:
+        return ty;
+    case AST_TYPE_PTR:
+        ty->as.ptr.pointee = expand_type(ctx, ty->as.ptr.pointee);
+        return ty;
+    case AST_TYPE_REF:
+        ty->as.ref.inner = expand_type(ctx, ty->as.ref.inner);
+        return ty;
+    case AST_TYPE_CALL: {
+        uint32_t tid = ct_eval_type_call_by_name(
+            ctx, ty->as.type_call.callee, ty->as.type_call.args,
+            ty->as.type_call.arg_count, ty->span);
+        if (tid == CT_TYID_ERROR) {
+            return ty;
+        }
+        AstType *concrete = ct_type_to_ast(ctx, tid, ty->span);
+        return concrete != NULL ? concrete : ty;
+    }
+    case AST_TYPE_NAMED: {
+        CtSlot *slot = ct_lookup(ctx, ty->as.named.name);
+        if (slot != NULL && slot->initialized && slot->val.kind == CT_TYPE) {
+            AstType *concrete =
+                ct_type_to_ast(ctx, slot->val.as.type_id, ty->span);
+            return concrete != NULL ? concrete : ty;
+        }
+        for (size_t i = 0; i < ty->as.named.type_arg_count; i++) {
+            ty->as.named.type_args[i] =
+                expand_type(ctx, ty->as.named.type_args[i]);
+        }
+        return ty;
+    }
+    case AST_TYPE_ARRAY: {
+        ty->as.array.elem = expand_type(ctx, ty->as.array.elem);
+        CtVal lv = ct_eval_expr(ctx, ty->as.array.len_expr);
+        if (lv.kind == CT_INT && lv.as.int_val >= 0) {
+            AstExpr *lit = ct_promote_value(ctx, lv, ty->as.array.len_expr->span);
+            if (lit != NULL) {
+                ty->as.array.len_expr = lit;
+            }
+        } else if (lv.kind != CT_ERR) {
+            diag_error(ctx->diags, "E0504", ty->as.array.len_expr->span,
+                       "array length must evaluate to a non-negative integer");
+        }
+        return ty;
+    }
+    }
+    return ty;
+}
+
+static bool expr_is_type_call(const CtCtx *ctx, const AstExpr *expr) {
+    if (expr == NULL || expr->kind != AST_EXPR_CALL ||
+        expr->as.call.callee->kind != AST_EXPR_IDENT) {
+        return false;
+    }
+    const AstItem *fn = ct_find_fn(ctx, expr->as.call.callee->as.ident);
+    return fn != NULL && fn->ret_type != NULL &&
+           fn->ret_type->kind == AST_TYPE_TYPE;
+}
+
+static bool fn_is_generic_runtime(const AstItem *fn) {
+    if (fn == NULL || fn->kind != AST_ITEM_FN) {
+        return false;
+    }
+    if (fn->ret_type != NULL && fn->ret_type->kind == AST_TYPE_TYPE) {
+        return false;
+    }
+    for (size_t i = 0; i < fn->param_count; i++) {
+        if (fn->params[i].is_comptime) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool ct_validate_comptime_arg(CtCtx *ctx, const AstParam *param,
+                                     CtVal val, Span span) {
+    if (val.kind == CT_ERR) {
+        return false;
+    }
+    if (param->type == NULL) {
+        return true;
+    }
+    if (param->type->kind == AST_TYPE_TYPE) {
+        if (val.kind != CT_TYPE) {
+            diag_error(ctx->diags, "E0504", span,
+                       "expected type argument for comptime parameter '%s'",
+                       interner_cstr(ctx->interner, param->name));
+            return false;
+        }
+        return true;
+    }
+    if (param->type->kind == AST_TYPE_NAMED) {
+        SymId tname = param->type->as.named.name;
+        if (ct_find_trait(ctx, tname) != NULL) {
+            if (val.kind != CT_TYPE) {
+                diag_error(ctx->diags, "E0504", span,
+                           "expected type argument for trait-bounded comptime "
+                           "parameter '%s: %s'",
+                           interner_cstr(ctx->interner, param->name),
+                           interner_cstr(ctx->interner, tname));
+                return false;
+            }
+            if (!ct_type_implements_trait(ctx, val.as.type_id, tname)) {
+                char tbuf[128];
+                ct_type_format(ctx, val.as.type_id, tbuf, sizeof(tbuf), false);
+                diag_error(ctx->diags, "E0504", span,
+                           "type '%s' does not implement trait '%s'", tbuf,
+                           interner_cstr(ctx->interner, tname));
+                return false;
+            }
+            return true;
+        }
+        if (tname == ctx->sym_bool) {
+            if (val.kind != CT_BOOL) {
+                diag_error(ctx->diags, "E0504", span,
+                           "expected bool argument for comptime parameter '%s'",
+                           interner_cstr(ctx->interner, param->name));
+                return false;
+            }
+            return true;
+        }
+        if (tname == ctx->sym_i32 || tname == ctx->sym_u8 ||
+            tname == ctx->sym_usize) {
+            if (val.kind != CT_INT) {
+                diag_error(
+                    ctx->diags, "E0504", span,
+                    "expected integer argument for comptime parameter '%s'",
+                    interner_cstr(ctx->interner, param->name));
+                return false;
+            }
+            if (tname == ctx->sym_usize && val.as.int_val < 0) {
+                diag_error(
+                    ctx->diags, "E0504", span,
+                    "negative value for usize comptime parameter '%s'",
+                    interner_cstr(ctx->interner, param->name));
+                return false;
+            }
+            if (tname == ctx->sym_u8 &&
+                (val.as.int_val < 0 || val.as.int_val > 255)) {
+                diag_error(ctx->diags, "E0504", span,
+                           "value out of range for u8 comptime parameter '%s'",
+                           interner_cstr(ctx->interner, param->name));
+                return false;
+            }
+            return true;
+        }
+    }
+    return true;
+}
+
+static bool expr_is_type_reflection_base(const CtCtx *ctx,
+                                         const AstExpr *base) {
+    if (base == NULL) {
+        return false;
+    }
+    if (base->kind == AST_EXPR_TYPE_LIT) {
+        return true;
+    }
+    if (base->kind == AST_EXPR_IDENT) {
+        CtSlot *slot = ct_lookup(ctx, base->as.ident);
+        if (slot != NULL) {
+            return slot->initialized && slot->val.kind == CT_TYPE;
+        }
+        return ct_find_named_type(ctx, base->as.ident) != CT_TYID_ERROR;
+    }
+    return false;
+}
+
+static void expand_pattern(CtCtx *ctx, AstPattern *pat) {
+    if (pat == NULL) {
+        return;
+    }
+    if (pat->kind == AST_PAT_VARIANT) {
+        CtSlot *slot = ct_lookup(ctx, pat->type_name);
+        if (slot != NULL && slot->initialized && slot->val.kind == CT_TYPE) {
+            const CtType *ct = ct_get_type(ctx, slot->val.as.type_id);
+            if (ct != NULL && ct->kind == CT_TY_ENUM) {
+                pat->type_name = ct->name;
+            }
+        }
+    }
+}
+
+static void shadow_pattern_bindings(CtCtx *ctx, const AstPattern *pat) {
+    if (pat == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < pat->binding_count; i++) {
+        if (pat->bindings[i] != SYM_INVALID) {
+            (void)ct_define(ctx, pat->bindings[i], false, false, ct_unit());
+        }
+    }
+}
+
+static AstExpr *expand_expr(CtCtx *ctx, AstExpr *expr);
+static AstBlock *expand_block(CtCtx *ctx, AstBlock *block);
+static AstStmt *expand_stmt(CtCtx *ctx, AstStmt *stmt);
+
+static AstExpr *expand_expr(CtCtx *ctx, AstExpr *expr) {
+    if (expr == NULL) {
+        return NULL;
+    }
+    switch (expr->kind) {
+    case AST_EXPR_IDENT: {
+        CtSlot *slot = ct_lookup(ctx, expr->as.ident);
+        if (slot != NULL && slot->initialized && slot->val.kind != CT_TYPE &&
+            slot->val.kind != CT_ERR) {
+            AstExpr *promoted = ct_promote_value(ctx, slot->val, expr->span);
+            return promoted != NULL ? promoted : expr;
+        }
+        return expr;
+    }
+    case AST_EXPR_PATH: {
+        CtSlot *slot = ct_lookup(ctx, expr->as.path.type_name);
+        if (slot != NULL && slot->initialized && slot->val.kind == CT_TYPE) {
+            const CtType *ct = ct_get_type(ctx, slot->val.as.type_id);
+            if (ct != NULL &&
+                (ct->kind == CT_TY_ENUM || ct->kind == CT_TY_STRUCT)) {
+                expr->as.path.type_name = ct->name;
+            }
+        }
+        return expr;
+    }
+    case AST_EXPR_COMPTIME_BLOCK: {
+        bool saved_ret = ctx->returned;
+        CtVal saved_rv = ctx->ret_val;
+        ctx->returned = false;
+        ctx->ret_val = ct_unit();
+
+        CtVal v = ct_eval_block(ctx, expr->as.comptime_block);
+        CtVal out = ctx->returned ? ctx->ret_val : v;
+
+        ctx->returned = saved_ret;
+        ctx->ret_val = saved_rv;
+
+        if (out.kind == CT_ERR) {
+            return expr;
+        }
+        AstExpr *promoted = ct_promote_value(ctx, out, expr->span);
+        return promoted != NULL ? promoted : expr;
+    }
+    case AST_EXPR_UNARY:
+        expr->as.unary.operand = expand_expr(ctx, expr->as.unary.operand);
+        return expr;
+    case AST_EXPR_BINARY:
+        expr->as.binary.lhs = expand_expr(ctx, expr->as.binary.lhs);
+        expr->as.binary.rhs = expand_expr(ctx, expr->as.binary.rhs);
+        return expr;
+    case AST_EXPR_CALL: {
+        /* Direct config.feature("...") call in runtime expression */
+        if (expr_is_config_feature_call(ctx, expr)) {
+            CtVal v = ct_eval_config_feature(ctx, expr);
+            if (v.kind == CT_ERR) {
+                return expr;
+            }
+            AstExpr *promoted = ct_promote_value(ctx, v, expr->span);
+            return promoted != NULL ? promoted : expr;
+        }
+
+        /* Direct type reflection intrinsic call in runtime expr (e.g. T.size()) */
+        if (expr->as.call.callee != NULL &&
+            expr->as.call.callee->kind == AST_EXPR_FIELD &&
+            expr_is_type_reflection_base(ctx,
+                                         expr->as.call.callee->as.field.base)) {
+            CtVal v = ct_eval_expr(ctx, expr);
+            if (v.kind == CT_ERR) {
+                return expr;
+            }
+            AstExpr *promoted = ct_promote_value(ctx, v, expr->span);
+            return promoted != NULL ? promoted : expr;
+        }
+
+        /* Generic runtime function call -> on-demand monomorphization */
+        if (expr->as.call.callee != NULL &&
+            expr->as.call.callee->kind == AST_EXPR_IDENT) {
+            const AstItem *fn =
+                ct_find_fn(ctx, expr->as.call.callee->as.ident);
+            if (fn != NULL && fn_is_generic_runtime(fn)) {
+                if (expr->as.call.arg_count != fn->param_count) {
+                    diag_error(ctx->diags, "E0504", expr->span,
+                               "generic function '%s' expects %zu argument(s), "
+                               "found %zu",
+                               interner_cstr(ctx->interner, fn->name),
+                               fn->param_count, expr->as.call.arg_count);
+                    return expr;
+                }
+                if (ctx->mono_cb == NULL) {
+                    diag_error(ctx->diags, "E0504", expr->span,
+                               "monomorphization is not enabled for call to "
+                               "'%s'",
+                               interner_cstr(ctx->interner, fn->name));
+                    return expr;
+                }
+
+                size_t ct_count = 0;
+                size_t rt_count = 0;
+                for (size_t i = 0; i < fn->param_count; i++) {
+                    if (fn->params[i].is_comptime) {
+                        ct_count++;
+                    } else {
+                        rt_count++;
+                    }
+                }
+
+                CtVal *ct_args =
+                    ct_count > 0
+                        ? ARENA_NEW_ARRAY(ctx->arena, CtVal, ct_count)
+                        : NULL;
+                AstExpr **rt_args =
+                    rt_count > 0
+                        ? ARENA_NEW_ARRAY(ctx->arena, AstExpr *, rt_count)
+                        : NULL;
+
+                size_t ci = 0;
+                size_t ri = 0;
+                bool ok = true;
+                for (size_t i = 0; i < fn->param_count; i++) {
+                    if (fn->params[i].is_comptime) {
+                        CtVal v = ct_eval_expr(ctx, expr->as.call.args[i]);
+                        if (!ct_validate_comptime_arg(
+                                ctx, &fn->params[i], v,
+                                expr->as.call.args[i]->span)) {
+                            ok = false;
+                        }
+                        if (ct_args != NULL) {
+                            ct_args[ci] = v;
+                        }
+                        ci++;
+                    } else {
+                        AstExpr *ra = expand_expr(ctx, expr->as.call.args[i]);
+                        if (rt_args != NULL) {
+                            rt_args[ri] = ra;
+                        }
+                        ri++;
+                    }
+                }
+                if (!ok) {
+                    return expr;
+                }
+
+                SymId spec_sym =
+                    ctx->mono_cb(ctx->mono_user, ctx, fn, ct_args, ct_count,
+                                 expr->span);
+                if (spec_sym == SYM_INVALID) {
+                    return expr;
+                }
+                expr->as.call.callee->as.ident = spec_sym;
+                expr->as.call.args = rt_args;
+                expr->as.call.arg_count = rt_count;
+                return expr;
+            }
+        }
+
+        expr->as.call.callee = expand_expr(ctx, expr->as.call.callee);
+        for (size_t i = 0; i < expr->as.call.arg_count; i++) {
+            expr->as.call.args[i] = expand_expr(ctx, expr->as.call.args[i]);
+        }
+        return expr;
+    }
+    case AST_EXPR_FIELD:
+        expr->as.field.base = expand_expr(ctx, expr->as.field.base);
+        return expr;
+    case AST_EXPR_STRUCT_LIT: {
+        CtSlot *slot = ct_lookup(ctx, expr->as.struct_lit.type_name);
+        if (slot != NULL && slot->initialized && slot->val.kind == CT_TYPE) {
+            const CtType *ct = ct_get_type(ctx, slot->val.as.type_id);
+            if (ct != NULL && ct->kind == CT_TY_STRUCT) {
+                expr->as.struct_lit.type_name = ct->name;
+            }
+        }
+        for (size_t i = 0; i < expr->as.struct_lit.field_count; i++) {
+            expr->as.struct_lit.fields[i].value =
+                expand_expr(ctx, expr->as.struct_lit.fields[i].value);
+        }
+        return expr;
+    }
+    case AST_EXPR_MATCH:
+        expr->as.match_expr.scrutinee =
+            expand_expr(ctx, expr->as.match_expr.scrutinee);
+        for (size_t i = 0; i < expr->as.match_expr.arm_count; i++) {
+            AstMatchArm *arm = &expr->as.match_expr.arms[i];
+            expand_pattern(ctx, arm->pat);
+            ct_push_scope(ctx);
+            shadow_pattern_bindings(ctx, arm->pat);
+            if (arm->block_body != NULL) {
+                arm->block_body = expand_block(ctx, arm->block_body);
+            } else if (arm->expr_body != NULL) {
+                arm->expr_body = expand_expr(ctx, arm->expr_body);
+            }
+            ct_pop_scope(ctx);
+        }
+        return expr;
+    case AST_EXPR_TRY:
+        expr->as.try_expr.operand = expand_expr(ctx, expr->as.try_expr.operand);
+        return expr;
+    case AST_EXPR_ARRAY_REPEAT: {
+        expr->as.array_repeat.elem = expand_expr(ctx, expr->as.array_repeat.elem);
+        CtVal lv = ct_eval_expr(ctx, expr->as.array_repeat.len_expr);
+        if (lv.kind == CT_INT && lv.as.int_val >= 0) {
+            AstExpr *lit =
+                ct_promote_value(ctx, lv, expr->as.array_repeat.len_expr->span);
+            if (lit != NULL) {
+                expr->as.array_repeat.len_expr = lit;
+            }
+        } else if (lv.kind != CT_ERR) {
+            diag_error(ctx->diags, "E0504",
+                       expr->as.array_repeat.len_expr->span,
+                       "array repeat length must evaluate to a non-negative "
+                       "integer");
+        }
+        return expr;
+    }
+    case AST_EXPR_INDEX:
+        expr->as.index.base = expand_expr(ctx, expr->as.index.base);
+        expr->as.index.index = expand_expr(ctx, expr->as.index.index);
+        return expr;
+    default:
+        return expr;
+    }
+}
+
+static AstStmt *expand_stmt(CtCtx *ctx, AstStmt *stmt) {
+    if (stmt == NULL) {
+        return NULL;
+    }
+    switch (stmt->kind) {
+    case AST_STMT_LET:
+    case AST_STMT_VAR: {
+        bool is_type_alias =
+            (stmt->kind == AST_STMT_LET &&
+             ((stmt->as.binding.type != NULL &&
+               stmt->as.binding.type->kind == AST_TYPE_TYPE) ||
+              expr_is_type_call(ctx, stmt->as.binding.init) ||
+              (stmt->as.binding.init != NULL &&
+               stmt->as.binding.init->kind == AST_EXPR_ANON_STRUCT)));
+        if (is_type_alias) {
+            CtVal tv = ct_eval_expr(ctx, stmt->as.binding.init);
+            if (tv.kind == CT_TYPE) {
+                (void)ct_define(ctx, stmt->as.binding.name, false, true, tv);
+            }
+            return NULL; /* Compile-time type alias elided from runtime AST */
+        }
+        if (stmt->as.binding.type != NULL) {
+            stmt->as.binding.type = expand_type(ctx, stmt->as.binding.type);
+        }
+        stmt->as.binding.init = expand_expr(ctx, stmt->as.binding.init);
+        /* Shadow any outer comptime binding with this runtime local */
+        (void)ct_define(ctx, stmt->as.binding.name, false, false, ct_unit());
+        return stmt;
+    }
+    case AST_STMT_ASSIGN:
+        stmt->as.assign.target = expand_expr(ctx, stmt->as.assign.target);
+        stmt->as.assign.value = expand_expr(ctx, stmt->as.assign.value);
+        return stmt;
+    case AST_STMT_IF:
+        if (stmt->as.if_stmt.is_comptime) {
+            CtVal cond = ct_eval_expr(ctx, stmt->as.if_stmt.cond);
+            if (cond.kind == CT_ERR) {
+                return NULL;
+            }
+            if (cond.kind != CT_BOOL) {
+                diag_error(ctx->diags, "E0504", stmt->as.if_stmt.cond->span,
+                           "comptime if condition must evaluate to bool");
+                return NULL;
+            }
+            if (cond.as.bool_val) {
+                AstBlock *taken = expand_block(ctx, stmt->as.if_stmt.then_block);
+                AstStmt *blk_stmt = ARENA_NEW(ctx->arena, AstStmt);
+                if (blk_stmt == NULL) {
+                    return NULL;
+                }
+                blk_stmt->kind = AST_STMT_BLOCK;
+                blk_stmt->span = taken != NULL ? taken->span : stmt->span;
+                blk_stmt->as.block = taken;
+                return blk_stmt;
+            }
+            if (stmt->as.if_stmt.else_if != NULL) {
+                return expand_stmt(ctx, stmt->as.if_stmt.else_if);
+            }
+            if (stmt->as.if_stmt.else_block != NULL) {
+                AstBlock *taken = expand_block(ctx, stmt->as.if_stmt.else_block);
+                AstStmt *blk_stmt = ARENA_NEW(ctx->arena, AstStmt);
+                if (blk_stmt == NULL) {
+                    return NULL;
+                }
+                blk_stmt->kind = AST_STMT_BLOCK;
+                blk_stmt->span = taken != NULL ? taken->span : stmt->span;
+                blk_stmt->as.block = taken;
+                return blk_stmt;
+            }
+            return NULL;
+        }
+        stmt->as.if_stmt.cond = expand_expr(ctx, stmt->as.if_stmt.cond);
+        stmt->as.if_stmt.then_block =
+            expand_block(ctx, stmt->as.if_stmt.then_block);
+        if (stmt->as.if_stmt.else_if != NULL) {
+            stmt->as.if_stmt.else_if =
+                expand_stmt(ctx, stmt->as.if_stmt.else_if);
+        }
+        if (stmt->as.if_stmt.else_block != NULL) {
+            stmt->as.if_stmt.else_block =
+                expand_block(ctx, stmt->as.if_stmt.else_block);
+        }
+        return stmt;
+    case AST_STMT_IF_LET:
+        expand_pattern(ctx, stmt->as.if_let_stmt.pat);
+        stmt->as.if_let_stmt.expr = expand_expr(ctx, stmt->as.if_let_stmt.expr);
+        ct_push_scope(ctx);
+        shadow_pattern_bindings(ctx, stmt->as.if_let_stmt.pat);
+        stmt->as.if_let_stmt.then_block =
+            expand_block(ctx, stmt->as.if_let_stmt.then_block);
+        ct_pop_scope(ctx);
+        if (stmt->as.if_let_stmt.else_if != NULL) {
+            stmt->as.if_let_stmt.else_if =
+                expand_stmt(ctx, stmt->as.if_let_stmt.else_if);
+        }
+        if (stmt->as.if_let_stmt.else_block != NULL) {
+            stmt->as.if_let_stmt.else_block =
+                expand_block(ctx, stmt->as.if_let_stmt.else_block);
+        }
+        return stmt;
+    case AST_STMT_WHILE:
+        stmt->as.while_stmt.cond = expand_expr(ctx, stmt->as.while_stmt.cond);
+        stmt->as.while_stmt.body = expand_block(ctx, stmt->as.while_stmt.body);
+        return stmt;
+    case AST_STMT_RETURN:
+        stmt->as.ret_stmt.value = expand_expr(ctx, stmt->as.ret_stmt.value);
+        return stmt;
+    case AST_STMT_EXPR:
+        stmt->as.expr_stmt.expr = expand_expr(ctx, stmt->as.expr_stmt.expr);
+        return stmt;
+    case AST_STMT_BLOCK:
+        stmt->as.block = expand_block(ctx, stmt->as.block);
+        return stmt;
+    case AST_STMT_COMPTIME_ASSERT:
+        (void)ct_eval_stmt(ctx, stmt);
+        return NULL;
+    }
+    return stmt;
+}
+
+static AstBlock *expand_block(CtCtx *ctx, AstBlock *block) {
+    if (block == NULL) {
+        return NULL;
+    }
+    ct_push_scope(ctx);
+    size_t write_idx = 0;
+    for (size_t i = 0; i < block->stmt_count; i++) {
+        AstStmt *expanded = expand_stmt(ctx, block->stmts[i]);
+        if (expanded != NULL) {
+            block->stmts[write_idx++] = expanded;
+        }
+    }
+    block->stmt_count = write_idx;
+    if (block->tail_expr != NULL) {
+        block->tail_expr = expand_expr(ctx, block->tail_expr);
+    }
+    ct_pop_scope(ctx);
+    return block;
+}
+
+void ct_ctx_expand_specialized_fn(CtCtx *ctx, AstItem *spec_fn,
+                                  const AstItem *fn_template,
+                                  const CtVal *comptime_args,
+                                  size_t comptime_arg_count) {
+    if (ctx == NULL || spec_fn == NULL || fn_template == NULL) {
+        return;
+    }
+    CtScope *saved_scope = ctx->scope;
+    ctx->scope = NULL;
+    ct_push_scope(ctx);
+
+    size_t ci = 0;
+    for (size_t i = 0; i < fn_template->param_count; i++) {
+        if (fn_template->params[i].is_comptime && ci < comptime_arg_count) {
+            (void)ct_define(ctx, fn_template->params[i].name, false, true,
+                            comptime_args[ci]);
+            ci++;
+        }
+    }
+
+    for (size_t p = 0; p < spec_fn->param_count; p++) {
+        spec_fn->params[p].type = expand_type(ctx, spec_fn->params[p].type);
+    }
+    spec_fn->ret_type = expand_type(ctx, spec_fn->ret_type);
+
+    for (size_t p = 0; p < spec_fn->param_count; p++) {
+        (void)ct_define(ctx, spec_fn->params[p].name, false, false, ct_unit());
+    }
+
+    spec_fn->body = expand_block(ctx, spec_fn->body);
+
+    ct_pop_scope(ctx);
+    ctx->scope = saved_scope;
+
+    ct_add_gen_item(ctx, spec_fn);
+}
+
+static bool fn_is_comptime_template(const AstItem *item) {
+    if (item == NULL || item->kind != AST_ITEM_FN) {
+        return false;
+    }
+    if (item->ret_type != NULL && item->ret_type->kind == AST_TYPE_TYPE) {
+        return true;
+    }
+    for (size_t i = 0; i < item->param_count; i++) {
+        if (item->params[i].is_comptime) {
+            return true;
+        }
+    }
+    return false;
+}
+
+AstModule *comptime_eval_module_ex(AstModule *ast, Arena *arena,
+                                   Interner *interner, DiagBag *diags,
+                                   const ComptimeConfig *config,
+                                   ComptimeSpecializeFn mono_cb,
+                                   void *mono_user) {
+    if (ast == NULL || arena == NULL || interner == NULL || diags == NULL) {
+        return NULL;
+    }
+
+    CtCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.arena = arena;
+    ctx.interner = interner;
+    ctx.diags = diags;
+    ctx.mod = ast;
+    ctx.config = config;
+    ctx.mono_cb = mono_cb;
+    ctx.mono_user = mono_user;
+    ctx.sym_i32 = interner_intern_cstr(interner, "i32");
+    ctx.sym_u8 = interner_intern_cstr(interner, "u8");
+    ctx.sym_usize = interner_intern_cstr(interner, "usize");
+    ctx.sym_bool = interner_intern_cstr(interner, "bool");
+    ctx.sym_option = interner_intern_cstr(interner, "Option");
+    ctx.sym_result = interner_intern_cstr(interner, "Result");
+    ctx.sym_config = interner_intern_cstr(interner, "config");
+    ctx.sym_feature = interner_intern_cstr(interner, "feature");
+
+    ct_init_builtin_types(&ctx);
+
+    for (size_t i = 0; i < ast->item_count; i++) {
+        AstItem *item = ast->items[i];
+        if (item->kind == AST_ITEM_STRUCT ||
+            item->kind == AST_ITEM_EXTERN_STRUCT) {
+            for (size_t f = 0; f < item->field_count; f++) {
+                item->fields[f].type = expand_type(&ctx, item->fields[f].type);
+            }
+        } else if (item->kind == AST_ITEM_ENUM) {
+            for (size_t v = 0; v < item->variant_count; v++) {
+                for (size_t p = 0; p < item->variants[v].payload_count; p++) {
+                    item->variants[v].payload_types[p] =
+                        expand_type(&ctx, item->variants[v].payload_types[p]);
+                }
+            }
+        } else if (item->kind == AST_ITEM_FN && !fn_is_comptime_template(item)) {
+            for (size_t p = 0; p < item->param_count; p++) {
+                item->params[p].type = expand_type(&ctx, item->params[p].type);
+            }
+            item->ret_type = expand_type(&ctx, item->ret_type);
+            item->body = expand_block(&ctx, item->body);
+        } else if (item->kind == AST_ITEM_EXTERN_FN) {
+            for (size_t p = 0; p < item->param_count; p++) {
+                item->params[p].type = expand_type(&ctx, item->params[p].type);
+            }
+            item->ret_type = expand_type(&ctx, item->ret_type);
+        } else if (item->kind == AST_ITEM_IMPL) {
+            for (size_t m = 0; m < item->method_count; m++) {
+                AstItem *meth = item->methods[m];
+                if (!fn_is_comptime_template(meth)) {
+                    for (size_t p = 0; p < meth->param_count; p++) {
+                        meth->params[p].type =
+                            expand_type(&ctx, meth->params[p].type);
+                    }
+                    meth->ret_type = expand_type(&ctx, meth->ret_type);
+                    meth->body = expand_block(&ctx, meth->body);
+                }
+            }
+        }
+    }
+
+    /* Assemble concrete output module: non-template items + generated items */
+    size_t kept = 0;
+    for (size_t i = 0; i < ast->item_count; i++) {
+        if (!fn_is_comptime_template(ast->items[i])) {
+            kept++;
+        }
+    }
+    size_t total = kept + ctx.gen_item_count;
+    AstModule *out = ARENA_NEW(arena, AstModule);
+    if (out == NULL) {
+        return NULL;
+    }
+    out->file_id = ast->file_id;
+    out->item_count = total;
+    if (total > 0) {
+        out->items = ARENA_NEW_ARRAY(arena, AstItem *, total);
+        if (out->items == NULL) {
+            return NULL;
+        }
+        size_t idx = 0;
+        for (size_t i = 0; i < ctx.gen_item_count; i++) {
+            out->items[idx++] = ctx.gen_items[i];
+        }
+        for (size_t i = 0; i < ast->item_count; i++) {
+            if (!fn_is_comptime_template(ast->items[i])) {
+                out->items[idx++] = ast->items[i];
+            }
+        }
+    }
+    return out;
+}
+
+AstModule *comptime_eval_module_with_mono(AstModule *ast, Arena *arena,
+                                          Interner *interner, DiagBag *diags,
+                                          ComptimeSpecializeFn mono_cb,
+                                          void *mono_user) {
+    return comptime_eval_module_ex(ast, arena, interner, diags, NULL, mono_cb,
+                                   mono_user);
+}
+
+AstModule *comptime_eval_module(AstModule *ast, Arena *arena,
+                                Interner *interner, DiagBag *diags) {
+    return comptime_eval_module_with_mono(ast, arena, interner, diags, NULL,
+                                          NULL);
+}

@@ -1,0 +1,8 @@
+// expect-code: E0305
+// expect-line: 6
+// expect-msg: cannot take mutable reference to immutable value
+fn main() {
+    let x: i32 = 1;
+    let r = &mut x;
+    *r = 2;
+}

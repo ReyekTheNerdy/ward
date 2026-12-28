@@ -1,0 +1,10 @@
+// expect-code: E0401
+// expect-line: 9
+// expect-msg: use of possibly-uninitialized variable 'x'
+fn check(flag: bool) -> i32 {
+    var x: i32;
+    if flag {
+        x = 10;
+    }
+    return x;
+}

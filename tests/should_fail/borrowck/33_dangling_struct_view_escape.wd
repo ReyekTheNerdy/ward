@@ -1,0 +1,15 @@
+// expect-code: E0405
+// expect-line: 12
+// expect-msg: 'b' does not live long enough
+struct View<'a> {
+    data: &'a i32,
+}
+fn main() -> i32 {
+    let a: i32 = 1;
+    var v: View = View { data: &a };
+    {
+        let b: i32 = 2;
+        v = View { data: &b };
+    }
+    return *v.data;
+}

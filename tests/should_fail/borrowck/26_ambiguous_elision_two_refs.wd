@@ -1,0 +1,7 @@
+// expect-code: E0310
+// expect-line: 4
+// expect-msg: ambiguous lifetime elision
+fn longest(x: &i32, y: &i32) -> &i32 {
+    if *x > *y { return x; }
+    return y;
+}

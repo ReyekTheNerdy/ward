@@ -1,0 +1,72 @@
+// Demonstrates Milestone 3 lexical borrow checking, lifetimes (`<'a>`),
+// lifetime elision, `var` re-initialization after move, sequential `&mut`
+// lexical scopes, and pattern-match borrowing on `&Option<Resource>`.
+
+struct Resource {
+    val: i32,
+}
+
+impl Resource {
+    fn drop(self: &mut Self) {}
+}
+
+struct View<'a> {
+    data: &'a i32,
+}
+
+impl<'a> View<'a> {
+    fn value(&self, _ignored: &i32) -> &i32 {
+        return self.data;
+    }
+}
+
+fn longest<'a>(x: &'a i32, y: &'a i32) -> &'a i32 {
+    if *x > *y {
+        return x;
+    }
+    return y;
+}
+
+fn pass_ref(x: &i32) -> &i32 {
+    return x;
+}
+
+fn make_view<'a>(x: &'a i32) -> View<'a> {
+    return View { data: x };
+}
+
+fn consume(r: Resource) {}
+
+fn main() -> i32 {
+    var acc: i32 = 10;
+
+    // Sequential mutable borrows in nested lexical blocks
+    {
+        let m1: &mut i32 = &mut acc;
+        *m1 = *m1 + 5; // 15
+    }
+    {
+        let m2: &mut i32 = &mut acc;
+        *m2 = *m2 + 5; // 20
+    }
+
+    // Multiple shared borrows + explicit <'a> + elided single-ref + View<'a>
+    let other: i32 = 12;
+    let best: &i32 = longest(&acc, &other); // 20
+    let same: &i32 = pass_ref(&other);      // 12
+    let v: View = make_view(best);
+
+    // Re-initialize `var` after move
+    var r = Resource { val: 1 };
+    consume(r);
+    r = Resource { val: 10 };
+
+    // Pattern-match borrow on `&Option<Resource>` without moving `opt`
+    let opt: Option<Resource> = Some(r);
+    let from_opt: i32 = match &opt {
+        Some(borrowed) => borrowed.val, // 10
+        None => 0,
+    };
+
+    return *v.data + *same + from_opt; // 20 + 12 + 10 = 42
+}

@@ -1,0 +1,29 @@
+// Demonstrates forward function calls, `if` / `else if` / `else`,
+// mutable `var` locals, and function-body tail expression returns.
+
+fn main() -> i32 {
+    return fib(10);
+}
+
+fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+fn fib(n: i32) -> i32 {
+    if n <= 0 {
+        return 0;
+    } else if n == 1 {
+        return 1;
+    } else {
+        var a: i32 = 0;
+        var b: i32 = 1;
+        var i: i32 = 2;
+        while i <= n {
+            let next: i32 = add(a, b);
+            a = b;
+            b = next;
+            i = i + 1;
+        }
+        return b;
+    }
+}

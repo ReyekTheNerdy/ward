@@ -1,0 +1,27 @@
+# Build & compiler outputs
+build/
+.ward/
+*.o
+*.d
+*.a
+*.so
+*.dylib
+*.dll
+*.out
+*.exe
+*.dSYM/
+core
+core.*
+
+# Tooling & IDE
+.cache/
+compile_commands.json
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db

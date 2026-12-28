@@ -1,0 +1,359 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "test_harness.h"
+#include "ward/arena.h"
+#include "ward/ast.h"
+#include "ward/borrowck.h"
+#include "ward/codegen_c.h"
+#include "ward/comptime.h"
+#include "ward/diag.h"
+#include "ward/driver.h"
+#include "ward/intern.h"
+#include "ward/mir.h"
+#include "ward/mir_drop.h"
+#include "ward/parser.h"
+#include "ward/sema.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+typedef struct ComptimeFixture {
+    Arena arena;
+    Interner interner;
+    SourceMap sm;
+    DiagBag diags;
+    AstModule *ast;
+    SemaModule *sema;
+    MirModule *mir;
+    bool ok;
+} ComptimeFixture;
+
+static void fixture_run(ComptimeFixture *fx, const char *src) {
+    memset(fx, 0, sizeof(*fx));
+    arena_init(&fx->arena, 0);
+    interner_init(&fx->interner, &fx->arena, 64);
+    source_map_init(&fx->sm, &fx->arena);
+    diag_bag_init(&fx->diags, &fx->arena);
+
+    FileId fid = source_map_add(&fx->sm, "ct.wd", src, strlen(src));
+    Parser parser;
+    parser_init(&parser, fid, &fx->sm, &fx->arena, &fx->interner, &fx->diags);
+    AstModule *parsed = parser_parse_module(&parser);
+    if (diag_has_errors(&fx->diags) || parsed == NULL) {
+        fx->ok = false;
+        return;
+    }
+    fx->ast =
+        comptime_eval_module(parsed, &fx->arena, &fx->interner, &fx->diags);
+    if (diag_has_errors(&fx->diags) || fx->ast == NULL) {
+        fx->ok = false;
+        return;
+    }
+    fx->sema =
+        sema_check_module(fx->ast, &fx->arena, &fx->interner, &fx->diags);
+    if (diag_has_errors(&fx->diags) || fx->sema == NULL) {
+        fx->ok = false;
+        return;
+    }
+    fx->mir = mir_lower_module(fx->sema, &fx->arena, &fx->interner);
+    if (fx->mir == NULL) {
+        fx->ok = false;
+        return;
+    }
+    if (!borrowck_check_module(fx->mir, &fx->diags)) {
+        fx->ok = false;
+        return;
+    }
+    mir_drop_elaborate(fx->mir, &fx->interner);
+    fx->ok = !diag_has_errors(&fx->diags);
+}
+
+static void fixture_free(ComptimeFixture *fx) {
+    arena_free_all(&fx->arena);
+}
+
+static int compile_and_exec_mir(const MirModule *mir, char *c_out,
+                                size_t c_out_size) {
+    size_t n = codegen_c_module(mir, c_out, c_out_size);
+    if (n == 0) {
+        return -1;
+    }
+    char dir_tmpl[] = "/tmp/ward_ct_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    if (dir == NULL) {
+        return -1;
+    }
+    char c_path[256];
+    char bin_path[256];
+    snprintf(c_path, sizeof(c_path), "%s/out.c", dir);
+    snprintf(bin_path, sizeof(bin_path), "%s/prog", dir);
+    FILE *f = fopen(c_path, "wb");
+    if (f == NULL) {
+        rmdir(dir);
+        return -1;
+    }
+    fwrite(c_out, 1, n, f);
+    fclose(f);
+
+    char cc_err[1024];
+    int cc_rc =
+        ward_cc_compile_c11(NULL, c_path, bin_path, cc_err, sizeof(cc_err));
+    int exit_code = -1;
+    if (cc_rc == 0) {
+        (void)ward_exec_binary(bin_path, &exit_code);
+    }
+    unlink(c_path);
+    unlink(bin_path);
+    rmdir(dir);
+    return exit_code;
+}
+
+TEST(test_comptime_constant_folding_and_fn_calls) {
+    ComptimeFixture fx;
+    fixture_run(&fx,
+                "fn sum_to(n: i32) -> i32 {\n"
+                "    var i: i32 = 1;\n"
+                "    var acc: i32 = 0;\n"
+                "    while i <= n {\n"
+                "        acc = acc + i;\n"
+                "        i = i + 1;\n"
+                "    }\n"
+                "    return acc;\n"
+                "}\n"
+                "fn main() -> i32 {\n"
+                "    let x: i32 = comptime { sum_to(9) - 3 };\n"
+                "    return x;\n"
+                "}\n");
+
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_TRUE(fx.ok);
+
+    /* Verify constant folded directly into `const 42` in MIR (no runtime call to sum_to in main) */
+    char mir_buf[4096];
+    mir_dump_module(fx.mir, mir_buf, sizeof(mir_buf));
+    const char *main_mir = strstr(mir_buf, "fn main()");
+    ASSERT_NOT_NULL(main_mir);
+    ASSERT_STR_CONTAINS(main_mir, "const 42");
+    ASSERT_NULL(strstr(main_mir, "sum_to"));
+
+    char c_buf[8192];
+    ASSERT_EQ_INT(compile_and_exec_mir(fx.mir, c_buf, sizeof(c_buf)), 42);
+
+    fixture_free(&fx);
+}
+
+TEST(test_comptime_assert_pass_and_fail_with_exact_span) {
+    /* Passing assertion compiles cleanly */
+    ComptimeFixture fx_ok;
+    fixture_run(&fx_ok,
+                "fn main() -> i32 {\n"
+                "    comptime assert(2 + 2 == 4, \"math works\");\n"
+                "    return 0;\n"
+                "}\n");
+    ASSERT_FALSE(diag_has_errors(&fx_ok.diags));
+    ASSERT_TRUE(fx_ok.ok);
+    fixture_free(&fx_ok);
+
+    /* Failing assertion produces E0501 with message and exact line 2 span */
+    ComptimeFixture fx_bad;
+    fixture_run(&fx_bad,
+                "fn main() -> i32 {\n"
+                "    comptime assert(2 + 2 == 5, \"bad arithmetic\");\n"
+                "    return 0;\n"
+                "}\n");
+    ASSERT_FALSE(fx_bad.ok);
+    ASSERT_TRUE(diag_has_errors(&fx_bad.diags));
+    ASSERT_STREQ(fx_bad.diags.items[0].code, "E0501");
+
+    char fmt[1024];
+    diag_format_all(&fx_bad.sm, &fx_bad.diags, fmt, sizeof(fmt));
+    ASSERT_STR_CONTAINS(fmt, "ct.wd:2:");
+    ASSERT_STR_CONTAINS(fmt, "bad arithmetic");
+    fixture_free(&fx_bad);
+}
+
+TEST(test_comptime_if_dead_branch_pruning) {
+    ComptimeFixture fx;
+    fixture_run(&fx,
+                "fn main() -> i32 {\n"
+                "    var out: i32 = 0;\n"
+                "    comptime if 1 + 1 == 3 {\n"
+                "        // Invalid undefined identifiers & type errors MUST be pruned!\n"
+                "        let broken = completely_undefined + \"oops\";\n"
+                "        out = broken;\n"
+                "    } else comptime if true {\n"
+                "        out = 42;\n"
+                "    } else {\n"
+                "        // Also dead and pruned!\n"
+                "        nonexistent_fn(1, 2, 3);\n"
+                "    }\n"
+                "    return out;\n"
+                "}\n");
+
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_TRUE(fx.ok);
+
+    char c_buf[8192];
+    ASSERT_EQ_INT(compile_and_exec_mir(fx.mir, c_buf, sizeof(c_buf)), 42);
+
+    fixture_free(&fx);
+}
+
+TEST(test_comptime_boundary_shared_ref_rodata_promotion) {
+    ComptimeFixture fx;
+    fixture_run(&fx,
+                "fn get_magic() -> &'static i32 {\n"
+                "    return comptime {\n"
+                "        let v: i32 = 40 + 2;\n"
+                "        &v\n"
+                "    };\n"
+                "}\n"
+                "fn main() -> i32 {\n"
+                "    let p: &i32 = get_magic();\n"
+                "    return *p;\n"
+                "}\n");
+
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_TRUE(fx.ok);
+
+    char c_buf[8192];
+    int rc = compile_and_exec_mir(fx.mir, c_buf, sizeof(c_buf));
+    ASSERT_STR_CONTAINS(c_buf, "static const int32_t ward_rodata_0 = 42;");
+    ASSERT_EQ_INT(rc, 42);
+
+    fixture_free(&fx);
+}
+
+TEST(test_comptime_should_fail_escaping_mut_ref) {
+    ComptimeFixture fx;
+    fixture_run(&fx,
+                "fn main() -> i32 {\n"
+                "    let r: &mut i32 = comptime {\n"
+                "        var x: i32 = 10;\n"
+                "        &mut x\n"
+                "    };\n"
+                "    return *r;\n"
+                "}\n");
+
+    ASSERT_FALSE(fx.ok);
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0502");
+    fixture_free(&fx);
+}
+
+TEST(test_comptime_should_fail_div_by_zero) {
+    ComptimeFixture fx;
+    fixture_run(&fx,
+                "fn main() -> i32 {\n"
+                "    let x: i32 = comptime { 10 / (3 - 3) };\n"
+                "    return x;\n"
+                "}\n");
+
+    ASSERT_FALSE(fx.ok);
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0503");
+
+    char fmt[1024];
+    diag_format_all(&fx.sm, &fx.diags, fmt, sizeof(fmt));
+    ASSERT_STR_CONTAINS(fmt, "ct.wd:2:");
+    ASSERT_STR_CONTAINS(fmt, "division by zero");
+    fixture_free(&fx);
+}
+
+/* ---------- Step 3: First-Class `type` Values & Reflection ---------- */
+
+TEST(test_comptime_type_identity_memoization_and_anon_struct) {
+    ComptimeFixture fx;
+    fixture_run(&fx,
+                "fn Pair(comptime T: type) -> type {\n"
+                "    return struct {\n"
+                "        a: T,\n"
+                "        b: T,\n"
+                "    };\n"
+                "}\n"
+                "fn sum_pair(p: Pair(i32)) -> i32 {\n"
+                "    return p.a + p.b;\n"
+                "}\n"
+                "fn main() -> i32 {\n"
+                "    comptime assert(Pair(i32) == Pair(i32), \"same Pair(i32)\");\n"
+                "    comptime assert(Pair(i32) != Pair(u8), \"distinct Pair\");\n"
+                "    let P = Pair(i32);\n"
+                "    let p: P = P { a: 20, b: 22 };\n"
+                "    return sum_pair(p);\n"
+                "}\n");
+
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_TRUE(fx.ok);
+
+    char c_buf[8192];
+    int rc = compile_and_exec_mir(fx.mir, c_buf, sizeof(c_buf));
+    ASSERT_STR_CONTAINS(c_buf, "ward_struct_Pair__i32");
+    ASSERT_EQ_INT(rc, 42);
+
+    fixture_free(&fx);
+}
+
+TEST(test_comptime_reflection_intrinsics) {
+    ComptimeFixture fx;
+    fixture_run(
+        &fx,
+        "extern \"C\" struct CPoint { x: i32, y: i32 }\n"
+        "struct Native { a: i32, b: u8 }\n"
+        "fn main() -> i32 {\n"
+        "    comptime assert(i32.name() == \"i32\", \"i32 name\");\n"
+        "    comptime assert(u8.name() == \"u8\", \"u8 name\");\n"
+        "    comptime assert(CPoint.name() == \"CPoint\", \"CPoint name\");\n"
+        "    comptime assert(i32.size() == 4, \"i32 size\");\n"
+        "    comptime assert(u8.size() == 1, \"u8 size\");\n"
+        "    comptime assert(bool.size() == 1, \"bool size\");\n"
+        "    comptime assert(CPoint.size() == 8, \"CPoint size\");\n"
+        "    comptime assert(i32.is_c_abi(), \"i32 c_abi\");\n"
+        "    comptime assert(CPoint.is_c_abi(), \"CPoint c_abi\");\n"
+        "    comptime assert(!Native.is_c_abi(), \"Native not c_abi\");\n"
+        "    comptime assert(!i32.is_option(), \"i32 not option\");\n"
+        "    comptime assert(Option<i32>.is_option(), \"Option<i32> is option\");\n"
+        "    comptime assert(!Option<i32>.is_c_abi(), \"Option<i32> not c_abi\");\n"
+        "    comptime assert(Option<&i32>.is_option(), \"NPO option\");\n"
+        "    comptime assert(Option<&i32>.is_c_abi(), \"NPO is c_abi\");\n"
+        "    comptime assert(Option<i32>.unwrap_type() == i32, \"unwrap i32\");\n"
+        "    comptime assert(Option<CPoint>.unwrap_type() == CPoint, \"unwrap CPoint\");\n"
+        "    let sz: i32 = comptime { CPoint.size() + i32.size() * 8 + 2 };\n"
+        "    return sz;\n" /* 8 + 32 + 2 = 42 */
+        "}\n");
+
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_TRUE(fx.ok);
+
+    char c_buf[8192];
+    ASSERT_EQ_INT(compile_and_exec_mir(fx.mir, c_buf, sizeof(c_buf)), 42);
+
+    fixture_free(&fx);
+}
+
+TEST(test_comptime_should_fail_unwrap_non_option_type) {
+    ComptimeFixture fx;
+    fixture_run(&fx,
+                "fn main() -> i32 {\n"
+                "    comptime { let _t = i32.unwrap_type(); }\n"
+                "    return 0;\n"
+                "}\n");
+    ASSERT_FALSE(fx.ok);
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0504");
+    fixture_free(&fx);
+}
+
+int main(void) {
+    RUN_TEST(test_comptime_constant_folding_and_fn_calls);
+    RUN_TEST(test_comptime_assert_pass_and_fail_with_exact_span);
+    RUN_TEST(test_comptime_if_dead_branch_pruning);
+    RUN_TEST(test_comptime_boundary_shared_ref_rodata_promotion);
+    RUN_TEST(test_comptime_should_fail_escaping_mut_ref);
+    RUN_TEST(test_comptime_should_fail_div_by_zero);
+    RUN_TEST(test_comptime_type_identity_memoization_and_anon_struct);
+    RUN_TEST(test_comptime_reflection_intrinsics);
+    RUN_TEST(test_comptime_should_fail_unwrap_non_option_type);
+    return TEST_REPORT("comptime");
+}

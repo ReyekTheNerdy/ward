@@ -1,0 +1,48 @@
+// Demonstrates native structs, `extern "C" struct`, ZST field omission,
+// tagged enums, and non-null `&T` / `&mut T` references with auto-deref.
+
+struct Marker {}
+
+struct Point {
+    tag: (),
+    marker: Marker,
+    x: i32,
+    y: i32,
+}
+
+extern "C" struct CResult {
+    value: i32,
+}
+
+enum Mode {
+    Add,
+    Sub,
+}
+
+fn translate(p: &mut Point, dx: &i32, dy: &i32) {
+    p.x = p.x + *dx;
+    p.y = p.y + *dy;
+}
+
+fn combine(p: &Point, mode: Mode) -> i32 {
+    if mode == Mode::Add {
+        return p.x + p.y;
+    }
+    return p.x - p.y;
+}
+
+fn main() -> i32 {
+    var pt = Point {
+        x: 10,
+        y: 20,
+        tag: (),
+        marker: Marker {},
+    };
+    let dx: i32 = 5;
+    let dy: i32 = 7;
+    translate(&mut pt, &dx, &dy);
+
+    var out = CResult { value: 0 };
+    out.value = combine(&pt, Mode::Add);
+    return out.value; // 15 + 27 = 42
+}

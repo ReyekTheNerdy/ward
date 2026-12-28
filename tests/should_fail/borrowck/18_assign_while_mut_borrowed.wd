@@ -1,0 +1,9 @@
+// expect-code: E0404
+// expect-line: 7
+// expect-msg: cannot assign to 'x' because it is borrowed
+fn main() -> i32 {
+    var x: i32 = 1;
+    let r = &mut x;
+    x = 2;
+    return *r;
+}

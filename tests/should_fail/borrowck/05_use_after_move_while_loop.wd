@@ -1,0 +1,14 @@
+// expect-code: E0402
+// expect-line: 11
+// expect-msg: use of possibly-moved value 'r'
+struct Res { id: i32 }
+impl Res { fn drop(self: &mut Self) {} }
+fn take(r: Res) {}
+fn check(n: i32) {
+    let r = Res { id: 1 };
+    var i: i32 = 0;
+    while i < n {
+        take(r);
+        i = i + 1;
+    }
+}

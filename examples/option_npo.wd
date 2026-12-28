@@ -1,0 +1,23 @@
+// Demonstrates built-in `Option<T>` with Null Pointer Optimization (NPO)
+// for `extern "C" fn getenv`, plus ZST-safe `Option<()>` and `Result<(), i32>`.
+
+extern "C" fn getenv(name: *const u8) -> Option<&u8>;
+
+fn check_flag(ok: bool) -> Result<(), i32> {
+    if ok {
+        return Ok(());
+    }
+    return Err(1);
+}
+
+fn main() -> i32 {
+    let missing: Option<&u8> = getenv("WARD_DEFINITELY_UNSET_ENV_VAR_999");
+    let present: Option<&u8> = getenv("PATH");
+    let _u: Option<()> = Some(());
+    let _r: Result<(), i32> = check_flag(true);
+
+    if missing == None && present != None {
+        return 0;
+    }
+    return 1;
+}

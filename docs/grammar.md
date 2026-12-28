@@ -1,0 +1,184 @@
+# Ward Language Grammar (Ward v0.1)
+
+This document specifies the exact lexical and syntactic grammar implemented by the `ward` v0.1 C11 frontend (`lexer.c`, `parser.c`). For compile-time evaluation, traits, monomorphization, type checking, borrow checking, drop elaboration, and C11 lowering rules, see [semantics.md](semantics.md). For the `scroll.toml` package manifest and CLI toolchain, see [scroll.md](scroll.md).
+
+---
+
+## 1. Lexical Grammar
+
+### Whitespace & Comments
+- **Whitespace:** ASCII space (`' '`), horizontal tab (`'\t'`), carriage return (`'\r'`), newline (`'\n'`).
+- **Line comments:** `//` through the end of the line (`'\n'` or EOF). Block comments are not yet implemented.
+
+### Keywords
+Ward v0.1 reserves **21 keywords**:
+
+```text
+fn  extern  struct  enum  trait  impl  for  dyn  match  let  var  if  else
+while  return  true  false  const  mut  comptime  type
+```
+
+> **Note:** Ward has **no `null` keyword** (`null` lexes as a normal identifier). Primitive type names (`i32`, `u8`, `usize`, `bool`) and `assert` also lex as identifiers and are resolved by the parser, `comptime` evaluator, or type checker.
+
+### Identifiers & Lifetimes
+```ebnf
+IDENT    ::= [A-Za-z_] [A-Za-z0-9_]*
+LIFETIME ::= "'" IDENT
+```
+All identifiers, lifetimes (e.g. `'a`, `'static`), keywords, and unescaped string literals are interned into integer `SymId`s. A bare `'` not followed by an identifier start reports `E0101`.
+
+### Literals
+```ebnf
+INT_LIT  ::= [0-9]+
+BOOL_LIT ::= "true" | "false"
+STR_LIT  ::= '"' ( CHAR | ESCAPE )* '"'
+ESCAPE   ::= '\n' | '\t' | '\r' | '\\' | '\"' | '\0'
+```
+- Unescaped newlines inside `STR_LIT` are rejected (`E0102`).
+- Unknown escape sequences are rejected (`E0103`).
+- Integer literals exceeding 64-bit unsigned range fail lexing (`E0104`). Range checking against the target integer type (`i32`, `u8`) happens during semantic analysis (`E0304`).
+
+### Punctuation & Operators
+```text
+(  )  {  }  [  ]  ,  :  ::  .  ;  ->  =>  ?
++  -  *  /  %  !  &  =  ==  !=  <  <=  >  >=  &&  ||
+```
+Single `|` is not a valid operator and reports `E0101`.
+
+---
+
+## 2. Syntactic Grammar (EBNF)
+
+```ebnf
+Module             ::= Item* EOF
+
+Item               ::= FnDecl
+                     | ExternFnDecl
+                     | StructDecl
+                     | ExternStructDecl
+                     | EnumDecl
+                     | TraitDecl
+                     | ImplBlock
+
+FnDecl             ::= "fn" IDENT LifetimeParams? "(" ParamList? ")" ( "->" Type )? Block
+ExternFnDecl       ::= "extern" '"C"' "fn" IDENT LifetimeParams? "(" ParamList? ")" ( "->" Type )? ";"
+
+StructDecl         ::= "struct" IDENT LifetimeParams? "{" FieldDefList? "}"
+ExternStructDecl   ::= "extern" '"C"' "struct" IDENT LifetimeParams? "{" FieldDefList? "}"
+FieldDefList       ::= FieldDef ( "," FieldDef )* ","?
+FieldDef           ::= IDENT ":" Type
+
+EnumDecl           ::= "enum" IDENT "{" VariantList? "}"
+VariantList        ::= VariantDef ( "," VariantDef )* ","?
+VariantDef         ::= IDENT ( "(" TypeList? ")" )?
+TypeList           ::= Type ( "," Type )* ","?
+
+TraitDecl          ::= "trait" IDENT "{" TraitMethodSig* "}"
+TraitMethodSig     ::= "fn" IDENT LifetimeParams? "(" ParamList? ")" ( "->" Type )? ";"
+
+ImplBlock          ::= "impl" LifetimeParams? ( IDENT "for" )? IDENT LifetimeParams? "{" FnDecl* "}"
+
+LifetimeParams     ::= "<" ( LIFETIME ( "," LIFETIME )* ","? )? ">"
+GenericArgList     ::= GenericArg ( "," GenericArg )* ","?
+GenericArg         ::= LIFETIME | Type
+
+ParamList          ::= Param ( "," Param )* ","?
+Param              ::= "&" LIFETIME? "mut"? "self"
+                     | "comptime"? IDENT ":" Type
+
+Type               ::= "(" ")"
+                     | "type"
+                     | "dyn" IDENT
+                     | "[" Type ";" Expr "]"
+                     | "*" ( "const" | "mut" ) Type
+                     | "&" LIFETIME? "mut"? Type
+                     | IDENT "(" ArgList? ")"
+                     | IDENT ( "<" GenericArgList? ">" )?
+
+Block              ::= "{" Stmt* Expr? "}"
+
+Stmt               ::= LetStmt
+                     | VarStmt
+                     | AssignStmt
+                     | IfStmt
+                     | IfLetStmt
+                     | ComptimeAssertStmt
+                     | WhileStmt
+                     | ReturnStmt
+                     | ExprStmt
+                     | Block
+
+LetStmt            ::= "let" IDENT ( ":" Type )? "=" Expr ";"
+VarStmt            ::= "var" IDENT ":" Type ";"
+                     | "var" IDENT ( ":" Type )? "=" Expr ";"
+AssignStmt         ::= Expr "=" Expr ";"
+IfStmt             ::= "comptime"? "if" ExprNoStruct Block ( "else" ( IfStmt | IfLetStmt | Block ) )?
+IfLetStmt          ::= "if" "let" Pattern "=" ExprNoStruct Block ( "else" ( IfStmt | IfLetStmt | Block ) )?
+ComptimeAssertStmt ::= "comptime" "assert" "(" Expr ( "," Expr )? ","? ")" ";"
+WhileStmt          ::= "while" ExprNoStruct Block
+ReturnStmt         ::= "return" Expr? ";"
+ExprStmt           ::= Expr ";" | MatchExpr
+
+MatchExpr          ::= "match" ExprNoStruct "{" MatchArm* "}"
+MatchArm           ::= Pattern "=>" ( Block ","? | Expr ( "," | &"}" ) )
+
+Pattern            ::= "_"
+                     | "true" | "false"
+                     | "-"? INT_LIT
+                     | "None" | "Option" "::" "None"
+                     | ( "Some" | "Option" "::" "Some" ) "(" PatBinding ")"
+                     | ( "Ok" | "Result" "::" "Ok" | "Err" | "Result" "::" "Err" ) "(" PatBinding ")"
+                     | IDENT "::" IDENT ( "(" PatBindingList? ")" )?
+PatBindingList     ::= PatBinding ( "," PatBinding )* ","?
+PatBinding         ::= "_" | IDENT
+
+AnonStructExpr     ::= "struct" "{" ( FieldDef ","? | FnDecl )* "}"
+ComptimeBlock      ::= "comptime" Block
+ArrayRepeatExpr    ::= "[" Expr ";" Expr "]"
+```
+
+### Parsing Notes
+- Omitting `-> Type` on a function declaration defaults its return type to `()` (unit).
+- Only `"C"` is accepted as the `extern` ABI string (`E0203`), for both `extern "C" fn` and `extern "C" struct`.
+- `ExprNoStruct` disallows unparenthesized top-level struct literals (`IDENT { ... }`) in `if`, `if let`, `while`, and `match` headers so `if flag { ... }` parses unambiguously as a block. Struct literals inside parentheses `(...)`, call arguments, and `[...]` remain allowed anywhere.
+- A `Block` may end with an optional trailing expression (`tail_expr`) without a semicolon. In a function body, the tail expression acts as the function's return value.
+- `else if ...` and `else comptime if ...` chains are parsed directly as nested `IfStmt`s without requiring extra braces.
+- Generic `Option<T>` and `Result<T, E>` may appear in expression position as first-class `type` values (e.g., `Option<i32>.is_option()`, `unwrap_or(Option<i32>, Some(1))`).
+
+---
+
+## 3. Expression Grammar & Precedence (Pratt Parser)
+
+Expressions are parsed by a Pratt parser with the following precedence table, ordered from **highest** to **lowest** binding power:
+
+| Precedence | Binding Power | Form | Description | Associativity |
+| :---: | :---: | :--- | :--- | :---: |
+| 1 (highest) | atom | `INT_LIT`, `BOOL_LIT`, `STR_LIT`, `()`, `type`, `IDENT`, `IDENT "::" IDENT`, `IDENT "{" FieldInitList? "}"`, `ArrayRepeatExpr`, `AnonStructExpr`, `ComptimeBlock`, `Option<T>`, `Result<T, E>`, `MatchExpr`, `( Expr )` | Primary, type expressions, `comptime` blocks, array repeat, struct literals, `match`, grouping | — |
+| 2 | `lbp 80` | `Expr "(" ArgList? ")"`, `Expr "." IDENT`, `Expr "[" Expr "]"`, `Expr "?"` | Function / method / enum-variant call, field access, array indexing, `?` propagation | Left (postfix) |
+| 3 | `rbp 70` | `-Expr`, `!Expr`, `&Expr`, `&mut Expr`, `*Expr` | Unary neg, logical NOT, borrow, mut borrow, deref | Right (prefix) |
+| 4 | `60 / 61` | `*`, `/`, `%` | Multiplication, division, remainder | Left |
+| 5 | `50 / 51` | `+`, `-` | Addition, subtraction | Left |
+| 6 | `40 / 41` | `<`, `<=`, `>`, `>=` | Ordering comparisons | Left |
+| 7 | `30 / 31` | `==`, `!=` | Equality / inequality | Left |
+| 8 | `20 / 21` | `&&` | Logical AND (short-circuiting) | Left |
+| 9 (lowest) | `10 / 11` | `\|\|` | Logical OR (short-circuiting) | Left |
+
+```ebnf
+ArgList       ::= Expr ( "," Expr )* ","?
+FieldInitList ::= FieldInit ( "," FieldInit )* ","?
+FieldInit     ::= IDENT ":" Expr
+```
+
+---
+
+## 4. Lexer & Parser Diagnostics
+
+| Code | Stage | Meaning |
+| :--- | :--- | :--- |
+| `E0101` | Lexer | Unexpected / invalid character |
+| `E0102` | Lexer | Unterminated string literal |
+| `E0103` | Lexer | Invalid escape sequence in string literal |
+| `E0104` | Lexer | Integer literal overflow |
+| `E0201` | Parser | Unexpected token / syntax error |
+| `E0202` | Parser | Expected type expression or malformed pointer/reference/array type |
+| `E0203` | Parser | Unsupported `extern` ABI (only `"C"` is supported) |

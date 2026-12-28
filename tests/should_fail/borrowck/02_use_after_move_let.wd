@@ -1,0 +1,11 @@
+// expect-code: E0402
+// expect-line: 10
+// expect-msg: use of moved value 'r'
+struct Res { id: i32 }
+impl Res { fn drop(self: &mut Self) {} }
+fn take(r: Res) {}
+fn main() {
+    let r = Res { id: 1 };
+    let r2 = r;
+    take(r);
+}

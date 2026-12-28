@@ -1,0 +1,12 @@
+// Computes the sum 0 + 1 + ... + 9 = 45 using a `while` loop
+// and returns it as the process exit code.
+
+fn main() -> i32 {
+    var i: i32 = 0;
+    var sum: i32 = 0;
+    while i < 10 {
+        sum = sum + i;
+        i = i + 1;
+    }
+    return sum;
+}

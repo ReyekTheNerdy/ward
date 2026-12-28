@@ -1,0 +1,10 @@
+// expect-code: E0403
+// expect-line: 7
+// expect-msg: cannot borrow 'x' as immutable because it is also borrowed as mutable
+fn main() -> i32 {
+    var x: i32 = 1;
+    let r1: &mut i32 = &mut x;
+    let r2: &i32 = &x;
+    *r1 = 2;
+    return *r2;
+}

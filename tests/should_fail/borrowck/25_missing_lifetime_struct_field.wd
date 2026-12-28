@@ -1,0 +1,6 @@
+// expect-code: E0310
+// expect-line: 5
+// expect-msg: missing lifetime specifier on reference in struct
+struct Bad {
+    data: &i32,
+}

@@ -1,0 +1,16 @@
+// expect-code: E0404
+// expect-line: 12
+// expect-msg: cannot move out of 'opt' because it is borrowed
+struct Res { id: i32 }
+impl Res { fn drop(self: &mut Self) {} }
+fn take_opt(o: Option<Res>) {}
+fn main() {
+    let opt: Option<Res> = Some(Res { id: 1 });
+    match &opt {
+        Some(r) => {
+            let _id = r.id;
+            take_opt(opt);
+        }
+        None => {}
+    }
+}

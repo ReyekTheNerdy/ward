@@ -1,0 +1,15 @@
+// expect-code: E0402
+// expect-line: 14
+// expect-msg: use of moved value 'opt'
+struct Res { id: i32 }
+impl Res { fn drop(self: &mut Self) {} }
+fn take(r: Res) {}
+fn take_opt(o: Option<Res>) {}
+fn main() {
+    let opt: Option<Res> = Some(Res { id: 1 });
+    match opt {
+        Some(r) => { take(r); }
+        None => {}
+    }
+    take_opt(opt);
+}

@@ -1,0 +1,9 @@
+// Declares the C standard library `puts` function via `extern "C"`
+// and prints a greeting using a `*const u8` string literal.
+
+extern "C" fn puts(s: *const u8) -> i32;
+
+fn main() -> i32 {
+    puts("Hello from Ward");
+    return 0;
+}

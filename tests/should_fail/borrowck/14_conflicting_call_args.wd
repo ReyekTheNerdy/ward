@@ -1,0 +1,8 @@
+// expect-code: E0403
+// expect-line: 7
+// expect-msg: cannot borrow 'x' as immutable because it is also borrowed as mutable
+fn pair(a: &mut i32, b: &i32) { *a = *b; }
+fn main() {
+    var x: i32 = 1;
+    pair(&mut x, &x);
+}

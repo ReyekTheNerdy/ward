@@ -1,0 +1,7 @@
+// expect-code: E0401
+// expect-line: 6
+// expect-msg: use of uninitialized variable 'x'
+fn main() -> i32 {
+    var x: i32;
+    return x;
+}

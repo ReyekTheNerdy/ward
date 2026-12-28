@@ -1,0 +1,7 @@
+// expect-code: E0405
+// expect-line: 6
+// expect-msg: cannot return reference to local variable 'x'
+fn bad() -> &i32 {
+    let x: i32 = 42;
+    return &x;
+}

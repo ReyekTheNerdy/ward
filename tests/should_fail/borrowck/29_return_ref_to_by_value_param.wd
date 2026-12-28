@@ -1,0 +1,6 @@
+// expect-code: E0405
+// expect-line: 5
+// expect-msg: cannot return reference to function parameter 'x'
+fn bad(x: i32) -> &i32 {
+    return &x;
+}
