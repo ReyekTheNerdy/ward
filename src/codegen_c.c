@@ -1485,13 +1485,23 @@ size_t codegen_c_module(const MirModule *mir, char *buf, size_t buf_size) {
     bool any_extern = false;
     for (size_t i = 0; i < mir->fn_count; i++) {
         if (mir->fns[i].is_extern) {
+            if (!any_extern) {
+                cw_puts(&w, "#if defined(__GNUC__) && !defined(__clang__)\n");
+                cw_puts(&w, "#pragma GCC diagnostic push\n");
+                cw_puts(&w,
+                        "#pragma GCC diagnostic ignored "
+                        "\"-Wbuiltin-declaration-mismatch\"\n");
+                cw_puts(&w, "#endif\n");
+                any_extern = true;
+            }
             emit_fn_sig(&w, &mir->fns[i]);
             cw_puts(&w, ";\n");
-            any_extern = true;
         }
     }
     if (any_extern) {
-        cw_putc(&w, '\n');
+        cw_puts(&w, "#if defined(__GNUC__) && !defined(__clang__)\n");
+        cw_puts(&w, "#pragma GCC diagnostic pop\n");
+        cw_puts(&w, "#endif\n\n");
     }
 
     /* 2. Forward declarations for native Ward functions (mangled ward_*) */

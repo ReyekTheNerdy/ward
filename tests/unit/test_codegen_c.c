@@ -61,8 +61,17 @@ TEST(test_codegen_mangling_extern_and_cfg_labels) {
     ASSERT_TRUE(n > 0);
     ASSERT_EQ_SIZE(n, strlen(c_buf));
 
-    /* Extern prototype is unmangled; native functions are mangled ward_* */
-    ASSERT_STR_CONTAINS(c_buf, "extern int32_t puts(const uint8_t *_1);");
+    /* Extern prototype is unmangled and guarded against GCC builtin mismatch */
+    ASSERT_STR_CONTAINS(
+        c_buf,
+        "#if defined(__GNUC__) && !defined(__clang__)\n"
+        "#pragma GCC diagnostic push\n"
+        "#pragma GCC diagnostic ignored \"-Wbuiltin-declaration-mismatch\"\n"
+        "#endif\n"
+        "extern int32_t puts(const uint8_t *_1);\n"
+        "#if defined(__GNUC__) && !defined(__clang__)\n"
+        "#pragma GCC diagnostic pop\n"
+        "#endif\n");
     ASSERT_STR_CONTAINS(c_buf, "static int32_t ward_helper(int32_t _1);");
     ASSERT_STR_CONTAINS(c_buf, "static int32_t ward_main(void);");
     ASSERT_STR_CONTAINS(c_buf, "bb0:");

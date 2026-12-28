@@ -290,13 +290,16 @@ TEST(test_m4_e2e_generic_ring_buffer) {
     ASSERT_EQ_INT(emit_rc, 0);
     ASSERT_TRUE(write_file_str(c_path, c_out));
 
-    const char *cc_argv[] = {"cc",
+    const char *cc = getenv("CC");
+    if (cc == NULL || cc[0] == '\0') {
+        cc = "cc";
+    }
+    const char *cc_argv[] = {cc,
                              "-std=c11",
                              "-Wall",
                              "-Wextra",
                              "-Werror",
                              "-Wpedantic",
-                             "-Wno-builtin-declaration-mismatch",
                              "-fsanitize=address,undefined",
                              "-fno-sanitize-recover=all",
                              "-o",
