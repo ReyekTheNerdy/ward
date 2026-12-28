@@ -6,6 +6,12 @@ WARN_FLAGS  := -Wall -Wextra -Werror -Wpedantic
 INC_FLAGS   := -Iinclude
 DEP_FLAGS   := -MMD -MP
 
+UNAME_S     := $(shell uname -s)
+PLATFORM_FLAGS :=
+ifeq ($(UNAME_S),Darwin)
+PLATFORM_FLAGS += -D_DARWIN_C_SOURCE
+endif
+
 CFLAGS      ?= -O2
 SAN_FLAGS   := -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
 
@@ -41,7 +47,7 @@ DEPS := $(LIB_OBJS:.o=.d) $(MAIN_OBJ:.o=.d) \
         $(LIB_SAN_OBJS:.o=.d) $(MAIN_SAN_OBJ:.o=.d) \
         $(UNIT_BINS:=.d) $(E2E_BINS:=.d)
 
-BASE_CFLAGS  := $(STD_FLAGS) $(WARN_FLAGS) $(INC_FLAGS) $(DEP_FLAGS)
+BASE_CFLAGS  := $(STD_FLAGS) $(WARN_FLAGS) $(PLATFORM_FLAGS) $(INC_FLAGS) $(DEP_FLAGS)
 TEST_CFLAGS  := $(BASE_CFLAGS) $(SAN_FLAGS) -Itests
 
 .PHONY: all build test test-unit test-e2e clean
