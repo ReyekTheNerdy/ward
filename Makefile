@@ -141,8 +141,14 @@ dist: $(WARD_BIN)
 	@cp $(WARD_BIN) $(DIST_DIR)/$(DIST_NAME)/
 	@cp README.md LICENSE-MIT LICENSE-APACHE $(DIST_DIR)/$(DIST_NAME)/
 	@cp -r docs $(DIST_DIR)/$(DIST_NAME)/
+ifeq ($(EXE),.exe)
+	@rm -f $(DIST_DIR)/$(DIST_NAME).zip
+	@(cd $(DIST_DIR) && zip -rq $(DIST_NAME).zip $(DIST_NAME))
+	@echo "Packaged $(DIST_DIR)/$(DIST_NAME).zip"
+else
 	@tar -czf $(DIST_DIR)/$(DIST_NAME).tar.gz -C $(DIST_DIR) $(DIST_NAME)
 	@echo "Packaged $(DIST_DIR)/$(DIST_NAME).tar.gz"
+endif
 
 clean:
 	rm -rf $(ROOT_BUILD)
