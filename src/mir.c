@@ -18,6 +18,13 @@ typedef struct MirScope {
     size_t cap;
 } MirScope;
 
+typedef struct MirLoopTarget {
+    struct MirLoopTarget *parent;
+    MirBlockId break_bb;
+    MirBlockId continue_bb;
+    MirScope *outer_scope; /* scope just outside the loop body */
+} MirLoopTarget;
+
 typedef struct MirBuilder {
     Arena *arena;
     const SemaModule *sema;
@@ -27,6 +34,7 @@ typedef struct MirBuilder {
     MirBlockId cur_bb;
     MirScope *scope;
     uint32_t scope_depth;
+    MirLoopTarget *loop;
 } MirBuilder;
 
 static MirPlace make_local_place(MirLocalId local) {
@@ -260,6 +268,17 @@ static void emit_drops_all_scopes(MirBuilder *b, Span span) {
     }
 }
 
+static void emit_drops_until_scope(MirBuilder *b, const MirScope *stop_scope,
+                                   Span span) {
+    if (block_is_terminated(b, b->cur_bb)) {
+        return;
+    }
+    for (const MirScope *s = b->scope; s != NULL && s != stop_scope;
+         s = s->parent) {
+        emit_drops_for_scope(b, s, span);
+    }
+}
+
 static void drop_discarded_temp(MirBuilder *b, MirOperand op, Span span) {
     if (block_is_terminated(b, b->cur_bb)) {
         return;
@@ -399,11 +418,11 @@ static MirOperand make_int_const(int64_t v, TypeId ty) {
     return op;
 }
 
-static MirOperand make_str_const(SymId sym) {
+static MirOperand make_str_const(SymId sym, TypeId ty) {
     MirOperand op;
     op.kind = MIR_OP_CONST;
     op.as.constant.kind = MIR_CONST_STR;
-    op.as.constant.type = TYPE_PTR_CONST_U8;
+    op.as.constant.type = ty;
     op.as.constant.as.str_sym = sym;
     return op;
 }
@@ -428,6 +447,16 @@ static MirBinOp map_bin_op(AstBinOp op) {
         return MIR_BIN_DIV;
     case AST_BIN_MOD:
         return MIR_BIN_MOD;
+    case AST_BIN_BITAND:
+        return MIR_BIN_BITAND;
+    case AST_BIN_BITOR:
+        return MIR_BIN_BITOR;
+    case AST_BIN_BITXOR:
+        return MIR_BIN_BITXOR;
+    case AST_BIN_SHL:
+        return MIR_BIN_SHL;
+    case AST_BIN_SHR:
+        return MIR_BIN_SHR;
     case AST_BIN_EQ:
         return MIR_BIN_EQ;
     case AST_BIN_NE:
@@ -507,9 +536,51 @@ static int64_t pat_match_val(const SemaModule *sema, const AstPattern *pat) {
         return (int64_t)tag;
     }
     case AST_PAT_WILDCARD:
+    case AST_PAT_OR:
         return 0;
     }
     return 0;
+}
+
+static bool pat_is_irrefutable(const AstPattern *pat) {
+    if (pat == NULL) {
+        return false;
+    }
+    if (pat->kind == AST_PAT_WILDCARD) {
+        return true;
+    }
+    if (pat->kind == AST_PAT_OR) {
+        for (size_t i = 0; i < pat->alt_count; i++) {
+            if (pat_is_irrefutable(pat->alts[i])) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void lower_pat_test(MirBuilder *b, const AstPattern *pat,
+                           MirOperand discr, MirBlockId match_bb,
+                           MirBlockId fail_bb, Span span) {
+    if (pat == NULL || pat->kind == AST_PAT_WILDCARD) {
+        emit_goto_on(b, b->cur_bb, match_bb, pat != NULL ? pat->span : span);
+        return;
+    }
+    if (pat->kind == AST_PAT_OR) {
+        for (size_t i = 0; i < pat->alt_count; i++) {
+            if (i + 1 == pat->alt_count) {
+                lower_pat_test(b, pat->alts[i], discr, match_bb, fail_bb, span);
+            } else {
+                MirBlockId next_alt = mir_new_block(b);
+                lower_pat_test(b, pat->alts[i], discr, match_bb, next_alt,
+                               span);
+                b->cur_bb = next_alt;
+            }
+        }
+        return;
+    }
+    emit_switch_val(b, discr, pat_match_val(b->sema, pat), match_bb, fail_bb,
+                    pat->span);
 }
 
 static void lower_pat_bindings(MirBuilder *b, const AstPattern *pat,
@@ -626,13 +697,12 @@ static MirOperand lower_match_expr(MirBuilder *b, const AstExpr *expr) {
 
     for (size_t i = 0; i < arm_count; i++) {
         const AstMatchArm *arm = &expr->as.match_expr.arms[i];
-        if (arm->pat->kind == AST_PAT_WILDCARD || i + 1 == arm_count) {
+        if (pat_is_irrefutable(arm->pat) || i + 1 == arm_count) {
             emit_goto_on(b, b->cur_bb, arm_bbs[i], arm->span);
             break;
         }
         MirBlockId next_test = mir_new_block(b);
-        emit_switch_val(b, discr, pat_match_val(b->sema, arm->pat), arm_bbs[i],
-                        next_test, arm->span);
+        lower_pat_test(b, arm->pat, discr, arm_bbs[i], next_test, arm->span);
         b->cur_bb = next_test;
     }
 
@@ -913,7 +983,7 @@ static MirOperand lower_expr_inner(MirBuilder *b, const AstExpr *expr) {
     case AST_EXPR_BOOL_LIT:
         return make_bool_const(expr->as.bool_val);
     case AST_EXPR_STR_LIT:
-        return make_str_const(expr->as.str_sym);
+        return make_str_const(expr->as.str_sym, ty);
     case AST_EXPR_UNIT_LIT:
         return make_unit_const();
     case AST_EXPR_IDENT: {
@@ -924,6 +994,25 @@ static MirOperand lower_expr_inner(MirBuilder *b, const AstExpr *expr) {
         uint32_t var_id = 0;
         if (sema_expr_var(b->sema, expr, &var_id)) {
             return make_use_op(b, var_id + 1, ty);
+        }
+        uint32_t const_id = 0;
+        bool is_static = false;
+        if (sema_expr_const(b->sema, expr, &const_id, &is_static)) {
+            const SemaConst *sc = sema_get_const(b->sema, const_id);
+            if (sc != NULL) {
+                if (is_static) {
+                    MirOperand op;
+                    memset(&op, 0, sizeof(op));
+                    op.kind = MIR_OP_CONST;
+                    op.as.constant.kind = MIR_CONST_NAMED_STATIC_VAL;
+                    op.as.constant.type = ty;
+                    op.as.constant.as.str_sym = sc->name;
+                    return op;
+                }
+                if (sc->ast != NULL && sc->ast->init_expr != NULL) {
+                    return lower_expr(b, sc->ast->init_expr);
+                }
+            }
         }
         return make_unit_const();
     }
@@ -1009,12 +1098,91 @@ static MirOperand lower_expr_inner(MirBuilder *b, const AstExpr *expr) {
     }
     case AST_EXPR_UNARY: {
         if (expr->as.unary.op == AST_UN_NEG &&
-            expr->as.unary.operand->kind == AST_EXPR_INT_LIT &&
-            expr->as.unary.operand->as.int_val == 2147483648ULL) {
-            return make_int_const(-2147483648LL, TYPE_I32);
+            expr->as.unary.operand->kind == AST_EXPR_INT_LIT) {
+            if (ty == TYPE_I32 &&
+                expr->as.unary.operand->as.int_val == 2147483648ULL) {
+                return make_int_const(-2147483648LL, TYPE_I32);
+            }
+            if ((ty == TYPE_I64 || ty == TYPE_ISIZE) &&
+                expr->as.unary.operand->as.int_val == 9223372036854775808ULL) {
+                return make_int_const(INT64_MIN, ty);
+            }
+        }
+        if (expr->as.unary.op == AST_UN_REF &&
+            expr->as.unary.operand->kind == AST_EXPR_IDENT) {
+            uint32_t const_id = 0;
+            bool is_static = false;
+            if (sema_expr_const(b->sema, expr->as.unary.operand, &const_id,
+                                &is_static) &&
+                is_static) {
+                const SemaConst *sc = sema_get_const(b->sema, const_id);
+                if (sc != NULL) {
+                    MirOperand op;
+                    memset(&op, 0, sizeof(op));
+                    op.kind = MIR_OP_CONST;
+                    op.as.constant.kind = MIR_CONST_NAMED_STATIC_REF;
+                    op.as.constant.type = ty;
+                    op.as.constant.as.str_sym = sc->name;
+                    return op;
+                }
+            }
         }
         if (expr->as.unary.op == AST_UN_REF ||
             expr->as.unary.op == AST_UN_REF_MUT) {
+            if (expr->as.unary.operand->kind == AST_EXPR_SLICE) {
+                const AstExpr *se = expr->as.unary.operand;
+                bool dst_is_mut = false;
+                bool base_is_slice = false;
+                (void)sema_expr_subslice(b->sema, expr, &dst_is_mut,
+                                         &base_is_slice);
+                TypeId base_ty = sema_expr_type(b->sema, se->as.slice.base);
+                const Type *bt = sema_get_type(b->sema, base_ty);
+                MirPlace bp = lower_place(b, se->as.slice.base);
+                uint64_t arr_len = 0;
+                TypeId elem_ty = TYPE_ERROR;
+                if (base_is_slice) {
+                    const Type *sin =
+                        (bt != NULL && bt->kind == TY_REF)
+                            ? sema_get_type(b->sema, bt->ref_inner)
+                            : NULL;
+                    elem_ty = (sin != NULL) ? sin->slice_elem : TYPE_ERROR;
+                } else {
+                    const Type *at = bt;
+                    if (bt != NULL && bt->kind == TY_REF) {
+                        MirProj dp;
+                        memset(&dp, 0, sizeof(dp));
+                        dp.kind = MIR_PROJ_DEREF;
+                        dp.field_type = bt->ref_inner;
+                        bp = place_append_proj(b, bp, dp);
+                        at = sema_get_type(b->sema, bt->ref_inner);
+                    }
+                    if (at != NULL && at->kind == TY_ARRAY) {
+                        arr_len = at->array_len;
+                        elem_ty = at->array_elem;
+                    }
+                }
+                MirOperand start_op =
+                    (se->as.slice.start != NULL)
+                        ? lower_expr(b, se->as.slice.start)
+                        : make_int_const(0, TYPE_USIZE);
+                bool has_end = (se->as.slice.end != NULL);
+                MirOperand end_op = has_end ? lower_expr(b, se->as.slice.end)
+                                            : make_int_const(0, TYPE_USIZE);
+                MirLocalId tmp = mir_alloc_temp(b, ty);
+                MirRvalue srv;
+                memset(&srv, 0, sizeof(srv));
+                srv.kind = MIR_RVAL_SUBSLICE;
+                srv.as.subslice.base = bp;
+                srv.as.subslice.base_is_slice = base_is_slice;
+                srv.as.subslice.dst_is_mut = dst_is_mut;
+                srv.as.subslice.elem_type = elem_ty;
+                srv.as.subslice.array_len = arr_len;
+                srv.as.subslice.start = start_op;
+                srv.as.subslice.end = end_op;
+                srv.as.subslice.has_end = has_end;
+                emit_assign(b, tmp, srv, expr->span);
+                return make_use_op(b, tmp, ty);
+            }
             MirPlace target = lower_place(b, expr->as.unary.operand);
             MirLocalId tmp = mir_alloc_temp(b, ty);
             MirRvalue rval;
@@ -1033,8 +1201,13 @@ static MirOperand lower_expr_inner(MirBuilder *b, const AstExpr *expr) {
         MirLocalId tmp = mir_alloc_temp(b, ty);
         MirRvalue rval;
         rval.kind = MIR_RVAL_UNARY;
-        rval.as.unary.op =
-            (expr->as.unary.op == AST_UN_NEG) ? MIR_UN_NEG : MIR_UN_NOT;
+        if (expr->as.unary.op == AST_UN_NEG) {
+            rval.as.unary.op = MIR_UN_NEG;
+        } else if (expr->as.unary.op == AST_UN_BITNOT) {
+            rval.as.unary.op = MIR_UN_BITNOT;
+        } else {
+            rval.as.unary.op = MIR_UN_NOT;
+        }
         rval.as.unary.operand = operand;
         emit_assign(b, tmp, rval, expr->span);
         return make_copy_op(tmp);
@@ -1158,6 +1331,109 @@ static MirOperand lower_expr_inner(MirBuilder *b, const AstExpr *expr) {
             trv.as.opt_take.opt_type = ty;
             emit_assign(b, dest, trv, expr->span);
             return make_use_op(b, dest, ty);
+        }
+
+        uint32_t ptr_op = 0;
+        if (sema_expr_ptr_builtin(b->sema, expr, &ptr_op)) {
+            const AstExpr *base = expr->as.call.callee->as.field.base;
+            TypeId base_ty = sema_expr_type(b->sema, base);
+            const Type *bt = sema_get_type(b->sema, base_ty);
+            TypeId elem_ty =
+                (bt != NULL && bt->kind == TY_PTR) ? bt->ptr_pointee : TYPE_U8;
+            MirOperand ptr_val = lower_expr(b, base);
+            MirOperand arg_val = lower_expr(b, expr->as.call.args[0]);
+            MirLocalId tmp = mir_alloc_temp(b, ty);
+            MirRvalue rv;
+            memset(&rv, 0, sizeof(rv));
+            if (ptr_op == 0 || ptr_op == 1) {
+                rv.kind = MIR_RVAL_PTR_OFFSET;
+                rv.as.ptr_offset.ptr = ptr_val;
+                rv.as.ptr_offset.offset = arg_val;
+                rv.as.ptr_offset.elem_type = elem_ty;
+                rv.as.ptr_offset.is_sub = (ptr_op == 1);
+            } else {
+                rv.kind = MIR_RVAL_SLICE_FROM_RAW;
+                rv.as.slice_from_raw.ptr = ptr_val;
+                rv.as.slice_from_raw.len = arg_val;
+                rv.as.slice_from_raw.elem_type = elem_ty;
+                rv.as.slice_from_raw.dst_is_mut = (ptr_op == 3);
+            }
+            emit_assign(b, tmp, rv, expr->span);
+            return make_use_op(b, tmp, ty);
+        }
+
+        uint32_t slice_op = 0;
+        bool slice_is_slice = false;
+        if (sema_expr_slice_builtin(b->sema, expr, &slice_op,
+                                    &slice_is_slice)) {
+            const AstExpr *base = expr->as.call.callee->as.field.base;
+            TypeId base_ty = sema_expr_type(b->sema, base);
+            const Type *bt = sema_get_type(b->sema, base_ty);
+            if (slice_op == 0 || slice_op == 3) {
+                /* .len() or .is_empty() */
+                MirOperand len_op;
+                if (slice_is_slice) {
+                    MirPlace bp = lower_place(b, base);
+                    MirLocalId ltmp = mir_alloc_temp(b, TYPE_USIZE);
+                    MirRvalue lrv;
+                    memset(&lrv, 0, sizeof(lrv));
+                    lrv.kind = MIR_RVAL_SLICE_LEN;
+                    lrv.as.slice_len.operand = make_copy_place_op(bp);
+                    emit_assign(b, ltmp, lrv, expr->span);
+                    len_op = make_copy_op(ltmp);
+                } else {
+                    const Type *at = bt;
+                    if (bt != NULL && bt->kind == TY_REF) {
+                        at = sema_get_type(b->sema, bt->ref_inner);
+                    }
+                    uint64_t alen =
+                        (at != NULL && at->kind == TY_ARRAY) ? at->array_len : 0;
+                    len_op = make_int_const((int64_t)alen, TYPE_USIZE);
+                }
+                if (slice_op == 0) {
+                    return len_op;
+                }
+                MirLocalId btmp = mir_alloc_temp(b, TYPE_BOOL);
+                MirRvalue brv;
+                memset(&brv, 0, sizeof(brv));
+                brv.kind = MIR_RVAL_BINARY;
+                brv.as.binary.op = MIR_BIN_EQ;
+                brv.as.binary.lhs = len_op;
+                brv.as.binary.rhs = make_int_const(0, TYPE_USIZE);
+                emit_assign(b, btmp, brv, expr->span);
+                return make_copy_op(btmp);
+            }
+            /* .as_ptr() or .as_mut_ptr() */
+            MirPlace bp = lower_place(b, base);
+            TypeId elem_ty = TYPE_ERROR;
+            if (slice_is_slice) {
+                const Type *sin = (bt != NULL && bt->kind == TY_REF)
+                                      ? sema_get_type(b->sema, bt->ref_inner)
+                                      : NULL;
+                elem_ty = (sin != NULL) ? sin->slice_elem : TYPE_ERROR;
+            } else {
+                const Type *at = bt;
+                if (bt != NULL && bt->kind == TY_REF) {
+                    MirProj dp;
+                    memset(&dp, 0, sizeof(dp));
+                    dp.kind = MIR_PROJ_DEREF;
+                    dp.field_type = bt->ref_inner;
+                    bp = place_append_proj(b, bp, dp);
+                    at = sema_get_type(b->sema, bt->ref_inner);
+                }
+                elem_ty = (at != NULL && at->kind == TY_ARRAY) ? at->array_elem
+                                                               : TYPE_ERROR;
+            }
+            MirLocalId ptmp = mir_alloc_temp(b, ty);
+            MirRvalue prv;
+            memset(&prv, 0, sizeof(prv));
+            prv.kind = MIR_RVAL_SLICE_PTR;
+            prv.as.slice_ptr.place = bp;
+            prv.as.slice_ptr.is_slice = slice_is_slice;
+            prv.as.slice_ptr.is_mut = (slice_op == 2);
+            prv.as.slice_ptr.elem_type = elem_ty;
+            emit_assign(b, ptmp, prv, expr->span);
+            return make_copy_op(ptmp);
         }
 
         uint32_t dyn_trait_id = 0;
@@ -1344,6 +1620,7 @@ static MirOperand lower_expr_inner(MirBuilder *b, const AstExpr *expr) {
             }
             if (mod->static_count < mod->static_cap) {
                 mod->statics[mod->static_count].id = sid;
+                mod->statics[mod->static_count].name = SYM_INVALID;
                 mod->statics[mod->static_count].type = inner_ty;
                 mod->statics[mod->static_count].init = init_const;
                 mod->static_count++;
@@ -1357,6 +1634,102 @@ static MirOperand lower_expr_inner(MirBuilder *b, const AstExpr *expr) {
         op.as.constant.as.rodata_id = sid;
         return op;
     }
+    case AST_EXPR_SLICE: {
+        bool dst_is_mut = false;
+        bool base_is_slice = false;
+        (void)sema_expr_subslice(b->sema, expr, &dst_is_mut, &base_is_slice);
+        TypeId base_ty = sema_expr_type(b->sema, expr->as.slice.base);
+        const Type *bt = sema_get_type(b->sema, base_ty);
+        MirPlace bp = lower_place(b, expr->as.slice.base);
+        uint64_t arr_len = 0;
+        TypeId elem_ty = TYPE_ERROR;
+        if (base_is_slice) {
+            const Type *sin = (bt != NULL && bt->kind == TY_REF)
+                                  ? sema_get_type(b->sema, bt->ref_inner)
+                                  : NULL;
+            elem_ty = (sin != NULL) ? sin->slice_elem : TYPE_ERROR;
+        } else {
+            const Type *at = bt;
+            if (bt != NULL && bt->kind == TY_REF) {
+                MirProj dp;
+                memset(&dp, 0, sizeof(dp));
+                dp.kind = MIR_PROJ_DEREF;
+                dp.field_type = bt->ref_inner;
+                bp = place_append_proj(b, bp, dp);
+                at = sema_get_type(b->sema, bt->ref_inner);
+            }
+            if (at != NULL && at->kind == TY_ARRAY) {
+                arr_len = at->array_len;
+                elem_ty = at->array_elem;
+            }
+        }
+        MirOperand start_op =
+            (expr->as.slice.start != NULL)
+                ? lower_expr(b, expr->as.slice.start)
+                : make_int_const(0, TYPE_USIZE);
+        bool has_end = (expr->as.slice.end != NULL);
+        MirOperand end_op = has_end ? lower_expr(b, expr->as.slice.end)
+                                    : make_int_const(0, TYPE_USIZE);
+        MirLocalId tmp = mir_alloc_temp(b, ty);
+        MirRvalue srv;
+        memset(&srv, 0, sizeof(srv));
+        srv.kind = MIR_RVAL_SUBSLICE;
+        srv.as.subslice.base = bp;
+        srv.as.subslice.base_is_slice = base_is_slice;
+        srv.as.subslice.dst_is_mut = dst_is_mut;
+        srv.as.subslice.elem_type = elem_ty;
+        srv.as.subslice.array_len = arr_len;
+        srv.as.subslice.start = start_op;
+        srv.as.subslice.end = end_op;
+        srv.as.subslice.has_end = has_end;
+        emit_assign(b, tmp, srv, expr->span);
+        return make_use_op(b, tmp, ty);
+    }
+    case AST_EXPR_CAST: {
+        TypeId src_ty = sema_expr_type(b->sema, expr->as.cast.expr);
+        MirOperand src_op = lower_expr(b, expr->as.cast.expr);
+        MirLocalId tmp = mir_alloc_temp(b, ty);
+        MirRvalue rv;
+        memset(&rv, 0, sizeof(rv));
+        rv.kind = MIR_RVAL_CAST;
+        rv.as.cast.operand = src_op;
+        rv.as.cast.src_type = src_ty;
+        rv.as.cast.dst_type = ty;
+        emit_assign(b, tmp, rv, expr->span);
+        return make_use_op(b, tmp, ty);
+    }
+    case AST_EXPR_UNSAFE_BLOCK: {
+        const AstBlock *blk = expr->as.unsafe_block;
+        if (blk == NULL) {
+            return make_unit_const();
+        }
+        bool has_val = (ty != TYPE_UNIT && ty != TYPE_ERROR);
+        MirLocalId res_local = 0;
+        scope_push(b);
+        for (size_t s = 0; s < blk->stmt_count; s++) {
+            if (block_is_terminated(b, b->cur_bb)) {
+                break;
+            }
+            lower_stmt(b, blk->stmts[s]);
+        }
+        if (!block_is_terminated(b, b->cur_bb) && blk->tail_expr != NULL) {
+            MirOperand v = lower_expr(b, blk->tail_expr);
+            if (!block_is_terminated(b, b->cur_bb)) {
+                if (has_val) {
+                    res_local = mir_alloc_temp(b, ty);
+                    emit_assign_op(b, res_local, v, blk->tail_expr->span);
+                } else {
+                    drop_discarded_temp(b, v, blk->tail_expr->span);
+                }
+            }
+        }
+        if (!block_is_terminated(b, b->cur_bb)) {
+            emit_drops_for_scope(b, b->scope, blk->span);
+        }
+        scope_pop(b);
+        return (has_val && res_local != 0) ? make_use_op(b, res_local, ty)
+                                           : make_unit_const();
+    }
     }
     return make_unit_const();
 }
@@ -1369,7 +1742,29 @@ static MirOperand lower_expr(MirBuilder *b, const AstExpr *expr) {
     if (sema_expr_unsize(b->sema, expr, &dst_ty, &trait_id, &src_inner)) {
         const Type *dt = sema_get_type(b->sema, dst_ty);
         bool dst_is_mut = (dt != NULL && dt->kind == TY_REF && dt->ref_is_mut);
+        const Type *din = (dt != NULL && dt->kind == TY_REF)
+                              ? sema_get_type(b->sema, dt->ref_inner)
+                              : NULL;
         MirLocalId fat = mir_alloc_temp(b, dst_ty);
+        if (din != NULL && din->kind == TY_SLICE) {
+            const Type *sin = sema_get_type(b->sema, src_inner);
+            MirRvalue srv;
+            memset(&srv, 0, sizeof(srv));
+            srv.kind = MIR_RVAL_SLICE_FROM_ARRAY;
+            srv.as.slice_unsize.src = op;
+            srv.as.slice_unsize.elem_type = din->slice_elem;
+            srv.as.slice_unsize.dst_is_mut = dst_is_mut;
+            if (sin != NULL && sin->kind == TY_SLICE) {
+                srv.as.slice_unsize.from_slice = true;
+                srv.as.slice_unsize.array_len = 0;
+            } else {
+                srv.as.slice_unsize.from_slice = false;
+                srv.as.slice_unsize.array_len =
+                    (sin != NULL && sin->kind == TY_ARRAY) ? sin->array_len : 0;
+            }
+            emit_assign(b, fat, srv, expr->span);
+            return make_use_op(b, fat, dst_ty);
+        }
         MirRvalue urv;
         memset(&urv, 0, sizeof(urv));
         urv.kind = MIR_RVAL_UNSIZE;
@@ -1495,14 +1890,13 @@ static void lower_stmt(MirBuilder *b, const AstStmt *stmt) {
 
         if (has_else) {
             MirBlockId else_bb = mir_new_block(b);
-            if (stmt->as.if_let_stmt.pat->kind == AST_PAT_WILDCARD) {
+            if (pat_is_irrefutable(stmt->as.if_let_stmt.pat)) {
                 emit_goto_on(b, b->cur_bb, then_bb, stmt->span);
             } else {
                 MirOperand discr =
                     lower_discriminant(b, scrut_local, scrut_ty, stmt->span);
-                emit_switch_val(
-                    b, discr, pat_match_val(b->sema, stmt->as.if_let_stmt.pat),
-                    then_bb, else_bb, stmt->span);
+                lower_pat_test(b, stmt->as.if_let_stmt.pat, discr, then_bb,
+                               else_bb, stmt->span);
             }
 
             b->cur_bb = then_bb;
@@ -1547,14 +1941,13 @@ static void lower_stmt(MirBuilder *b, const AstStmt *stmt) {
         } else {
             MirBlockId join_bb = mir_new_block(b);
             MirBlockId false_bb = scrut_cleanup ? mir_new_block(b) : join_bb;
-            if (stmt->as.if_let_stmt.pat->kind == AST_PAT_WILDCARD) {
+            if (pat_is_irrefutable(stmt->as.if_let_stmt.pat)) {
                 emit_goto_on(b, b->cur_bb, then_bb, stmt->span);
             } else {
                 MirOperand discr =
                     lower_discriminant(b, scrut_local, scrut_ty, stmt->span);
-                emit_switch_val(
-                    b, discr, pat_match_val(b->sema, stmt->as.if_let_stmt.pat),
-                    then_bb, false_bb, stmt->span);
+                lower_pat_test(b, stmt->as.if_let_stmt.pat, discr, then_bb,
+                               false_bb, stmt->span);
             }
 
             b->cur_bb = then_bb;
@@ -1594,7 +1987,16 @@ static void lower_stmt(MirBuilder *b, const AstStmt *stmt) {
         emit_switch(b, cond, body_bb, exit_bb, stmt->span);
 
         b->cur_bb = body_bb;
+        MirLoopTarget lt;
+        lt.parent = b->loop;
+        lt.break_bb = exit_bb;
+        lt.continue_bb = header_bb;
+        lt.outer_scope = b->scope;
+        b->loop = &lt;
+
         lower_block(b, stmt->as.while_stmt.body, false);
+
+        b->loop = lt.parent;
         if (!block_is_terminated(b, b->cur_bb)) {
             emit_goto_on(b, b->cur_bb, header_bb, stmt->span);
         }
@@ -1602,6 +2004,236 @@ static void lower_stmt(MirBuilder *b, const AstStmt *stmt) {
         b->cur_bb = exit_bb;
         break;
     }
+    case AST_STMT_FOR: {
+        uint32_t var_id = 0;
+        (void)sema_stmt_var(b->sema, stmt, &var_id);
+        MirLocalId var_local = var_id + 1;
+
+        if (stmt->as.for_stmt.is_range) {
+            TypeId elem_ty =
+                sema_expr_type(b->sema, stmt->as.for_stmt.start_expr);
+            MirOperand start_op = lower_expr(b, stmt->as.for_stmt.start_expr);
+            MirOperand end_op = lower_expr(b, stmt->as.for_stmt.end_expr);
+            if (block_is_terminated(b, b->cur_bb)) {
+                break;
+            }
+
+            MirLocalId idx_local = mir_alloc_temp(b, elem_ty);
+            MirLocalId end_local = mir_alloc_temp(b, elem_ty);
+            emit_assign_op(b, idx_local, start_op,
+                           stmt->as.for_stmt.start_expr->span);
+            emit_assign_op(b, end_local, end_op,
+                           stmt->as.for_stmt.end_expr->span);
+
+            MirBlockId header_bb = mir_new_block(b);
+            MirBlockId body_bb = mir_new_block(b);
+            MirBlockId step_bb = mir_new_block(b);
+            MirBlockId exit_bb = mir_new_block(b);
+
+            emit_goto_on(b, b->cur_bb, header_bb, stmt->span);
+
+            b->cur_bb = header_bb;
+            MirLocalId cond_local = mir_alloc_temp(b, TYPE_BOOL);
+            MirRvalue cmp_rv;
+            memset(&cmp_rv, 0, sizeof(cmp_rv));
+            cmp_rv.kind = MIR_RVAL_BINARY;
+            cmp_rv.as.binary.op = MIR_BIN_LT;
+            cmp_rv.as.binary.lhs = make_copy_op(idx_local);
+            cmp_rv.as.binary.rhs = make_copy_op(end_local);
+            emit_assign(b, cond_local, cmp_rv, stmt->span);
+            emit_switch(b, make_copy_op(cond_local), body_bb, exit_bb,
+                        stmt->span);
+
+            b->cur_bb = body_bb;
+            MirLoopTarget lt;
+            lt.parent = b->loop;
+            lt.break_bb = exit_bb;
+            lt.continue_bb = step_bb;
+            lt.outer_scope = b->scope;
+            b->loop = &lt;
+
+            scope_push(b);
+            scope_register_local(b, var_local, stmt->as.for_stmt.var_span);
+            emit_assign_op(b, var_local, make_copy_op(idx_local),
+                           stmt->as.for_stmt.var_span);
+            lower_block(b, stmt->as.for_stmt.body, false);
+            if (!block_is_terminated(b, b->cur_bb)) {
+                emit_drops_for_scope(b, b->scope, stmt->span);
+            }
+            scope_pop(b);
+
+            b->loop = lt.parent;
+            if (!block_is_terminated(b, b->cur_bb)) {
+                emit_goto_on(b, b->cur_bb, step_bb, stmt->span);
+            }
+
+            b->cur_bb = step_bb;
+            MirRvalue inc_rv;
+            memset(&inc_rv, 0, sizeof(inc_rv));
+            inc_rv.kind = MIR_RVAL_BINARY;
+            inc_rv.as.binary.op = MIR_BIN_ADD;
+            inc_rv.as.binary.lhs = make_copy_op(idx_local);
+            inc_rv.as.binary.rhs = make_int_const(1, elem_ty);
+            emit_assign(b, idx_local, inc_rv, stmt->span);
+            emit_goto_on(b, b->cur_bb, header_bb, stmt->span);
+
+            b->cur_bb = exit_bb;
+        } else {
+            TypeId iter_ty =
+                sema_expr_type(b->sema, stmt->as.for_stmt.start_expr);
+            const Type *it = sema_get_type(b->sema, iter_ty);
+            bool iter_is_ref = (it != NULL && it->kind == TY_REF);
+            bool iter_is_mut = iter_is_ref && it->ref_is_mut;
+            const Type *inner_t =
+                iter_is_ref ? sema_get_type(b->sema, it->ref_inner) : it;
+            bool iter_is_slice = (inner_t != NULL && inner_t->kind == TY_SLICE);
+            uint64_t arr_len =
+                (inner_t != NULL && inner_t->kind == TY_ARRAY)
+                    ? inner_t->array_len
+                    : 0;
+            TypeId elem_ty = TYPE_ERROR;
+            if (iter_is_slice) {
+                elem_ty = inner_t->slice_elem;
+            } else if (inner_t != NULL && inner_t->kind == TY_ARRAY) {
+                elem_ty = inner_t->array_elem;
+            }
+            bool bind_as_ref =
+                iter_is_slice
+                    ? (iter_is_mut || !sema_type_is_copy(b->sema, elem_ty))
+                    : iter_is_ref;
+
+            MirOperand iter_op = lower_expr(b, stmt->as.for_stmt.start_expr);
+            if (block_is_terminated(b, b->cur_bb)) {
+                break;
+            }
+            MirLocalId iter_local = mir_alloc_temp(b, iter_ty);
+
+            scope_push(b);
+            if (iter_is_ref) {
+                scope_register_local(b, iter_local,
+                                     stmt->as.for_stmt.start_expr->span);
+                emit_assign_op(b, iter_local, iter_op,
+                               stmt->as.for_stmt.start_expr->span);
+            } else {
+                emit_assign_op(b, iter_local, iter_op,
+                               stmt->as.for_stmt.start_expr->span);
+                scope_register_droppable(b, iter_local,
+                                         stmt->as.for_stmt.start_expr->span);
+            }
+
+            MirOperand len_op;
+            if (iter_is_slice) {
+                MirLocalId len_local = mir_alloc_temp(b, TYPE_USIZE);
+                MirRvalue lrv;
+                memset(&lrv, 0, sizeof(lrv));
+                lrv.kind = MIR_RVAL_SLICE_LEN;
+                lrv.as.slice_len.operand = make_copy_op(iter_local);
+                emit_assign(b, len_local, lrv, stmt->span);
+                len_op = make_copy_op(len_local);
+            } else {
+                len_op = make_int_const((int64_t)arr_len, TYPE_USIZE);
+            }
+
+            MirLocalId idx_local = mir_alloc_temp(b, TYPE_USIZE);
+            emit_assign_op(b, idx_local, make_int_const(0, TYPE_USIZE),
+                           stmt->span);
+
+            MirBlockId header_bb = mir_new_block(b);
+            MirBlockId body_bb = mir_new_block(b);
+            MirBlockId step_bb = mir_new_block(b);
+            MirBlockId exit_bb = mir_new_block(b);
+
+            emit_goto_on(b, b->cur_bb, header_bb, stmt->span);
+
+            b->cur_bb = header_bb;
+            MirLocalId cond_local = mir_alloc_temp(b, TYPE_BOOL);
+            MirRvalue cmp_rv;
+            memset(&cmp_rv, 0, sizeof(cmp_rv));
+            cmp_rv.kind = MIR_RVAL_BINARY;
+            cmp_rv.as.binary.op = MIR_BIN_LT;
+            cmp_rv.as.binary.lhs = make_copy_op(idx_local);
+            cmp_rv.as.binary.rhs = len_op;
+            emit_assign(b, cond_local, cmp_rv, stmt->span);
+            emit_switch(b, make_copy_op(cond_local), body_bb, exit_bb,
+                        stmt->span);
+
+            b->cur_bb = body_bb;
+            MirLoopTarget lt;
+            lt.parent = b->loop;
+            lt.break_bb = exit_bb;
+            lt.continue_bb = step_bb;
+            lt.outer_scope = b->scope;
+            b->loop = &lt;
+
+            scope_push(b);
+            scope_register_local(b, var_local, stmt->as.for_stmt.var_span);
+            MirPlace elem_place = make_local_place(iter_local);
+            if (iter_is_ref) {
+                MirProj dp;
+                memset(&dp, 0, sizeof(dp));
+                dp.kind = MIR_PROJ_DEREF;
+                dp.field_type = it->ref_inner;
+                elem_place = place_append_proj(b, elem_place, dp);
+            }
+            MirProj ip;
+            memset(&ip, 0, sizeof(ip));
+            ip.kind = MIR_PROJ_INDEX;
+            ip.index_local = idx_local;
+            ip.field_type = elem_ty;
+            elem_place = place_append_proj(b, elem_place, ip);
+
+            if (bind_as_ref) {
+                MirRvalue rrv;
+                memset(&rrv, 0, sizeof(rrv));
+                rrv.kind = MIR_RVAL_REF;
+                rrv.as.ref.is_mut = iter_is_mut;
+                rrv.as.ref.place = elem_place;
+                emit_assign(b, var_local, rrv, stmt->as.for_stmt.var_span);
+            } else {
+                emit_assign_op(b, var_local,
+                               make_use_place_op(b, elem_place, elem_ty),
+                               stmt->as.for_stmt.var_span);
+            }
+
+            lower_block(b, stmt->as.for_stmt.body, false);
+            if (!block_is_terminated(b, b->cur_bb)) {
+                emit_drops_for_scope(b, b->scope, stmt->span);
+            }
+            scope_pop(b);
+
+            b->loop = lt.parent;
+            if (!block_is_terminated(b, b->cur_bb)) {
+                emit_goto_on(b, b->cur_bb, step_bb, stmt->span);
+            }
+
+            b->cur_bb = step_bb;
+            MirRvalue inc_rv;
+            memset(&inc_rv, 0, sizeof(inc_rv));
+            inc_rv.kind = MIR_RVAL_BINARY;
+            inc_rv.as.binary.op = MIR_BIN_ADD;
+            inc_rv.as.binary.lhs = make_copy_op(idx_local);
+            inc_rv.as.binary.rhs = make_int_const(1, TYPE_USIZE);
+            emit_assign(b, idx_local, inc_rv, stmt->span);
+            emit_goto_on(b, b->cur_bb, header_bb, stmt->span);
+
+            b->cur_bb = exit_bb;
+            emit_drops_for_scope(b, b->scope, stmt->span);
+            scope_pop(b);
+        }
+        break;
+    }
+    case AST_STMT_BREAK:
+        if (b->loop != NULL) {
+            emit_drops_until_scope(b, b->loop->outer_scope, stmt->span);
+            emit_goto_on(b, b->cur_bb, b->loop->break_bb, stmt->span);
+        }
+        break;
+    case AST_STMT_CONTINUE:
+        if (b->loop != NULL) {
+            emit_drops_until_scope(b, b->loop->outer_scope, stmt->span);
+            emit_goto_on(b, b->cur_bb, b->loop->continue_bb, stmt->span);
+        }
+        break;
     case AST_STMT_RETURN: {
         if (stmt->as.ret_stmt.value != NULL) {
             MirOperand val = lower_expr(b, stmt->as.ret_stmt.value);
@@ -1678,6 +2310,56 @@ MirModule *mir_lower_module(const SemaModule *sema, Arena *arena,
         mod->fns = ARENA_NEW_ARRAY(arena, MirFn, sema->fn_count);
         if (mod->fns == NULL) {
             return NULL;
+        }
+    }
+
+    /* Emit named top-level `static` declarations into mod->statics. */
+    for (size_t i = 0; i < sema->const_count; i++) {
+        const SemaConst *sc = &sema->consts[i];
+        if (!sc->is_static || sc->ast == NULL || sc->ast->init_expr == NULL) {
+            continue;
+        }
+        MirConst init_c;
+        memset(&init_c, 0, sizeof(init_c));
+        init_c.type = sc->type;
+        const AstExpr *ie = sc->ast->init_expr;
+        if (ie->kind == AST_EXPR_INT_LIT) {
+            init_c.kind = MIR_CONST_INT;
+            init_c.as.int_val = (int64_t)ie->as.int_val;
+        } else if (ie->kind == AST_EXPR_UNARY &&
+                   ie->as.unary.op == AST_UN_NEG &&
+                   ie->as.unary.operand != NULL &&
+                   ie->as.unary.operand->kind == AST_EXPR_INT_LIT) {
+            init_c.kind = MIR_CONST_INT;
+            init_c.as.int_val =
+                (int64_t)(0ULL - ie->as.unary.operand->as.int_val);
+        } else if (ie->kind == AST_EXPR_BOOL_LIT) {
+            init_c.kind = MIR_CONST_BOOL;
+            init_c.as.bool_val = ie->as.bool_val;
+        } else if (ie->kind == AST_EXPR_STR_LIT) {
+            init_c.kind = MIR_CONST_STR;
+            init_c.as.str_sym = ie->as.str_sym;
+        } else {
+            init_c.kind = MIR_CONST_UNIT;
+        }
+        if (mod->static_count == mod->static_cap) {
+            size_t ncap = mod->static_cap == 0 ? 8 : mod->static_cap * 2;
+            MirStatic *next = ARENA_NEW_ARRAY(arena, MirStatic, ncap);
+            if (next != NULL) {
+                if (mod->static_count > 0) {
+                    memcpy(next, mod->statics,
+                           mod->static_count * sizeof(MirStatic));
+                }
+                mod->statics = next;
+                mod->static_cap = ncap;
+            }
+        }
+        if (mod->static_count < mod->static_cap) {
+            mod->statics[mod->static_count].id = sc->id;
+            mod->statics[mod->static_count].name = sc->name;
+            mod->statics[mod->static_count].type = sc->type;
+            mod->statics[mod->static_count].init = init_c;
+            mod->static_count++;
         }
     }
 
@@ -1835,6 +2517,8 @@ static const char *mir_un_op_name(MirUnaryOp op) {
         return "Neg";
     case MIR_UN_NOT:
         return "Not";
+    case MIR_UN_BITNOT:
+        return "BitNot";
     }
     return "?";
 }
@@ -1851,6 +2535,16 @@ static const char *mir_bin_op_name(MirBinOp op) {
         return "Div";
     case MIR_BIN_MOD:
         return "Mod";
+    case MIR_BIN_BITAND:
+        return "BitAnd";
+    case MIR_BIN_BITOR:
+        return "BitOr";
+    case MIR_BIN_BITXOR:
+        return "BitXor";
+    case MIR_BIN_SHL:
+        return "Shl";
+    case MIR_BIN_SHR:
+        return "Shr";
     case MIR_BIN_EQ:
         return "Eq";
     case MIR_BIN_NE:
@@ -1926,6 +2620,16 @@ static void dump_operand(MirWriter *w, const MirOperand *op) {
             break;
         case MIR_CONST_STATIC_REF:
             mw_printf(w, "&rodata_%" PRIu32, op->as.constant.as.rodata_id);
+            break;
+        case MIR_CONST_NAMED_STATIC_VAL:
+            mw_printf(w, "static_%s",
+                      interner_cstr(w->mod->interner,
+                                    op->as.constant.as.str_sym));
+            break;
+        case MIR_CONST_NAMED_STATIC_REF:
+            mw_printf(w, "&static_%s",
+                      interner_cstr(w->mod->interner,
+                                    op->as.constant.as.str_sym));
             break;
         }
         break;
@@ -2038,6 +2742,52 @@ static void dump_rvalue(MirWriter *w, const MirRvalue *rval) {
                              : "<trait>");
         break;
     }
+    case MIR_RVAL_CAST:
+        dump_operand(w, &rval->as.cast.operand);
+        mw_puts(w, " as ");
+        mw_type(w, rval->as.cast.dst_type);
+        break;
+    case MIR_RVAL_SLICE_FROM_ARRAY:
+        mw_puts(w, "slice(");
+        dump_operand(w, &rval->as.slice_unsize.src);
+        mw_putc(w, ')');
+        break;
+    case MIR_RVAL_SUBSLICE:
+        mw_puts(w, rval->as.subslice.dst_is_mut ? "&mut " : "&");
+        dump_place(w, &rval->as.subslice.base);
+        mw_putc(w, '[');
+        dump_operand(w, &rval->as.subslice.start);
+        mw_puts(w, "..");
+        if (rval->as.subslice.has_end) {
+            dump_operand(w, &rval->as.subslice.end);
+        }
+        mw_putc(w, ']');
+        break;
+    case MIR_RVAL_SLICE_LEN:
+        mw_puts(w, "len(");
+        dump_operand(w, &rval->as.slice_len.operand);
+        mw_putc(w, ')');
+        break;
+    case MIR_RVAL_SLICE_PTR:
+        mw_puts(w, rval->as.slice_ptr.is_mut ? "as_mut_ptr(" : "as_ptr(");
+        dump_place(w, &rval->as.slice_ptr.place);
+        mw_putc(w, ')');
+        break;
+    case MIR_RVAL_PTR_OFFSET:
+        mw_puts(w, rval->as.ptr_offset.is_sub ? "ptr_sub(" : "ptr_add(");
+        dump_operand(w, &rval->as.ptr_offset.ptr);
+        mw_puts(w, ", ");
+        dump_operand(w, &rval->as.ptr_offset.offset);
+        mw_putc(w, ')');
+        break;
+    case MIR_RVAL_SLICE_FROM_RAW:
+        mw_puts(w, rval->as.slice_from_raw.dst_is_mut ? "slice_from_raw_mut("
+                                                      : "slice_from_raw(");
+        dump_operand(w, &rval->as.slice_from_raw.ptr);
+        mw_puts(w, ", ");
+        dump_operand(w, &rval->as.slice_from_raw.len);
+        mw_putc(w, ')');
+        break;
     }
 }
 

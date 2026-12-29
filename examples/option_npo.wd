@@ -11,8 +11,8 @@ fn check_flag(ok: bool) -> Result<(), i32> {
 }
 
 fn main() -> i32 {
-    let missing: Option<&u8> = getenv("WARD_DEFINITELY_UNSET_ENV_VAR_999");
-    let present: Option<&u8> = getenv("PATH");
+    let missing: Option<&u8> = unsafe { getenv("WARD_DEFINITELY_UNSET_ENV_VAR_999") };
+    let present: Option<&u8> = unsafe { getenv("PATH") };
     let _u: Option<()> = Some(());
     let _r: Result<(), i32> = check_flag(true);
 

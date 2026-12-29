@@ -34,6 +34,12 @@ static TokenKind classify_keyword(const char *s, size_t len) {
         if (memcmp(s, "if", 2) == 0) {
             return TOK_KW_IF;
         }
+        if (memcmp(s, "as", 2) == 0) {
+            return TOK_KW_AS;
+        }
+        if (memcmp(s, "in", 2) == 0) {
+            return TOK_KW_IN;
+        }
         break;
     case 3:
         if (memcmp(s, "let", 3) == 0) {
@@ -50,6 +56,15 @@ static TokenKind classify_keyword(const char *s, size_t len) {
         }
         if (memcmp(s, "dyn", 3) == 0) {
             return TOK_KW_DYN;
+        }
+        if (memcmp(s, "mod", 3) == 0) {
+            return TOK_KW_MOD;
+        }
+        if (memcmp(s, "pub", 3) == 0) {
+            return TOK_KW_PUB;
+        }
+        if (memcmp(s, "use", 3) == 0) {
+            return TOK_KW_USE;
         }
         break;
     case 4:
@@ -85,6 +100,9 @@ static TokenKind classify_keyword(const char *s, size_t len) {
         if (memcmp(s, "trait", 5) == 0) {
             return TOK_KW_TRAIT;
         }
+        if (memcmp(s, "break", 5) == 0) {
+            return TOK_KW_BREAK;
+        }
         break;
     case 6:
         if (memcmp(s, "extern", 6) == 0) {
@@ -96,10 +114,19 @@ static TokenKind classify_keyword(const char *s, size_t len) {
         if (memcmp(s, "struct", 6) == 0) {
             return TOK_KW_STRUCT;
         }
+        if (memcmp(s, "static", 6) == 0) {
+            return TOK_KW_STATIC;
+        }
+        if (memcmp(s, "unsafe", 6) == 0) {
+            return TOK_KW_UNSAFE;
+        }
         break;
     case 8:
         if (memcmp(s, "comptime", 8) == 0) {
             return TOK_KW_COMPTIME;
+        }
+        if (memcmp(s, "continue", 8) == 0) {
+            return TOK_KW_CONTINUE;
         }
         break;
     default:
@@ -146,18 +173,57 @@ static Token lex_ident_or_keyword(Lexer *lexer) {
 static Token lex_int(Lexer *lexer) {
     size_t start = lexer->pos;
     uint64_t val = 0;
+    uint64_t base = 10;
     bool overflow = false;
 
-    while (lexer->pos < lexer->len && is_digit(lexer->src[lexer->pos])) {
-        uint64_t digit = (uint64_t)(lexer->src[lexer->pos] - '0');
+    if (lexer->src[lexer->pos] == '0' && lexer->pos + 1 < lexer->len) {
+        char p = lexer->src[lexer->pos + 1];
+        if (p == 'x' || p == 'X') {
+            base = 16;
+            lexer->pos += 2;
+        } else if (p == 'b' || p == 'B') {
+            base = 2;
+            lexer->pos += 2;
+        }
+    }
+
+    size_t digits = 0;
+    while (lexer->pos < lexer->len) {
+        char c = lexer->src[lexer->pos];
+        if (c == '_' && (digits > 0 || base != 10)) {
+            lexer->pos++;
+            continue;
+        }
+        uint64_t digit = 0;
+        if (c >= '0' && c <= '9') {
+            digit = (uint64_t)(c - '0');
+        } else if (base == 16 && c >= 'a' && c <= 'f') {
+            digit = (uint64_t)(10 + (c - 'a'));
+        } else if (base == 16 && c >= 'A' && c <= 'F') {
+            digit = (uint64_t)(10 + (c - 'A'));
+        } else {
+            break;
+        }
+        if (digit >= base) {
+            break;
+        }
+        digits++;
         if (!overflow) {
-            if (val > (UINT64_MAX - digit) / 10ULL) {
+            if (val > (UINT64_MAX - digit) / base) {
                 overflow = true;
             } else {
-                val = val * 10ULL + digit;
+                val = val * base + digit;
             }
         }
         lexer->pos++;
+    }
+
+    if (base != 10 && digits == 0) {
+        Span span = span_make(lexer->file_id, (uint32_t)start,
+                              (uint32_t)(lexer->pos - start));
+        diag_error(lexer->diags, "E0104", span,
+                   "expected digits after integer base prefix");
+        return make_token(TOK_ERROR, lexer->file_id, start, lexer->pos);
     }
 
     if (overflow) {
@@ -357,6 +423,10 @@ Token lexer_next(Lexer *lexer) {
     case ',':
         return make_token(TOK_COMMA, lexer->file_id, start, lexer->pos);
     case '.':
+        if (next == '.') {
+            lexer->pos++;
+            return make_token(TOK_DOT_DOT, lexer->file_id, start, lexer->pos);
+        }
         return make_token(TOK_DOT, lexer->file_id, start, lexer->pos);
     case ':':
         if (next == ':') {
@@ -404,11 +474,19 @@ Token lexer_next(Lexer *lexer) {
             lexer->pos++;
             return make_token(TOK_LT_EQ, lexer->file_id, start, lexer->pos);
         }
+        if (next == '<') {
+            lexer->pos++;
+            return make_token(TOK_SHL, lexer->file_id, start, lexer->pos);
+        }
         return make_token(TOK_LT, lexer->file_id, start, lexer->pos);
     case '>':
         if (next == '=') {
             lexer->pos++;
             return make_token(TOK_GT_EQ, lexer->file_id, start, lexer->pos);
+        }
+        if (next == '>') {
+            lexer->pos++;
+            return make_token(TOK_SHR, lexer->file_id, start, lexer->pos);
         }
         return make_token(TOK_GT, lexer->file_id, start, lexer->pos);
     case '&':
@@ -422,7 +500,11 @@ Token lexer_next(Lexer *lexer) {
             lexer->pos++;
             return make_token(TOK_PIPE_PIPE, lexer->file_id, start, lexer->pos);
         }
-        break;
+        return make_token(TOK_PIPE, lexer->file_id, start, lexer->pos);
+    case '^':
+        return make_token(TOK_CARET, lexer->file_id, start, lexer->pos);
+    case '~':
+        return make_token(TOK_TILDE, lexer->file_id, start, lexer->pos);
     default:
         break;
     }
@@ -466,6 +548,12 @@ const char *token_kind_name(TokenKind kind) {
         return "'else'";
     case TOK_KW_WHILE:
         return "'while'";
+    case TOK_KW_BREAK:
+        return "'break'";
+    case TOK_KW_CONTINUE:
+        return "'continue'";
+    case TOK_KW_IN:
+        return "'in'";
     case TOK_KW_RETURN:
         return "'return'";
     case TOK_KW_TRUE:
@@ -474,6 +562,10 @@ const char *token_kind_name(TokenKind kind) {
         return "'false'";
     case TOK_KW_CONST:
         return "'const'";
+    case TOK_KW_STATIC:
+        return "'static'";
+    case TOK_KW_AS:
+        return "'as'";
     case TOK_KW_MUT:
         return "'mut'";
     case TOK_KW_STRUCT:
@@ -492,6 +584,8 @@ const char *token_kind_name(TokenKind kind) {
         return "'::'";
     case TOK_DOT:
         return "'.'";
+    case TOK_DOT_DOT:
+        return "'..'";
     case TOK_AMP:
         return "'&'";
     case TOK_KW_MATCH:
@@ -500,6 +594,14 @@ const char *token_kind_name(TokenKind kind) {
         return "'comptime'";
     case TOK_KW_TYPE:
         return "'type'";
+    case TOK_KW_UNSAFE:
+        return "'unsafe'";
+    case TOK_KW_MOD:
+        return "'mod'";
+    case TOK_KW_PUB:
+        return "'pub'";
+    case TOK_KW_USE:
+        return "'use'";
     case TOK_FAT_ARROW:
         return "'=>'";
     case TOK_QUESTION:
@@ -536,6 +638,16 @@ const char *token_kind_name(TokenKind kind) {
         return "'%'";
     case TOK_BANG:
         return "'!'";
+    case TOK_TILDE:
+        return "'~'";
+    case TOK_PIPE:
+        return "'|'";
+    case TOK_CARET:
+        return "'^'";
+    case TOK_SHL:
+        return "'<<'";
+    case TOK_SHR:
+        return "'>>'";
     case TOK_EQ:
         return "'='";
     case TOK_EQ_EQ:

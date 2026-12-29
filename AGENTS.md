@@ -47,6 +47,7 @@ Changes must respect this pipeline order:
 ```text
 Source (.wd)
   → Lexer & Pratt Parser           (lexer.c, parser.c, ast.c)
+  → File-Based Module Loader       (module.c)
   → Comptime & Monomorphization    (comptime.c, mono.c)
   → Name Resolution & Type Check   (sema.c)
   → MIR Lowering                   (mir.c)
@@ -63,6 +64,7 @@ Source (.wd)
 | `diag` | Source map, `Span { file_id, offset, len }`, line/column lookup, buffered diagnostic formatting. |
 | `lexer` | Tokenizer with exact spans, interned identifiers/keywords/lifetimes/strings. |
 | `ast`, `parser` | Recursive-descent items/statements + Pratt expression parser; AST printing & cloning. |
+| `module` | File-based module loader (`mod`, `pub`, `use`), cycle detection, visibility resolution, and module-qualified mangling. |
 | `comptime` | Arena-backed tree-walking `comptime` evaluator, reflection, `.rodata` promotion, `config.feature(...)`. |
 | `mono` | On-demand specialization of generic functions and memoized `-> type` structs. |
 | `sema` | Scoped name resolution, type checking, trait/impl validation, lifetime/elision checking. |
@@ -92,7 +94,7 @@ When adding or updating diagnostics, follow the existing code ranges:
 - `E0000`: Driver, I/O, or `cc` invocation errors
 - `E0101`–`E0104`: Lexer errors
 - `E0201`–`E0203`: Parser errors
-- `E0301`–`E0310`: Semantic analysis, trait validation, and lifetime/elision errors
+- `E0301`–`E0312`: Semantic analysis, trait validation, lifetime/elision, visibility (`E0311`), and module resolution (`E0312`) errors
 - `E0401`–`E0405`: Borrow checker errors (uninit, use-after-move, aliasing, mutate/move-while-borrowed, dangling/lifetime escape)
 - `E0501`–`E0504`: `comptime` and monomorphization errors (assert, boundary escape, div/mod-by-zero, eval/bounds/reflection)
 - `E0601`–`E0602`: TOML parser (`E0601`) and `scroll.toml` manifest/dependency errors (`E0602`)

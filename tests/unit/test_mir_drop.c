@@ -55,7 +55,7 @@ TEST(test_drop_reverse_order_and_move_semantics_mir_and_c) {
                 "struct Res { id: i32 }\n"
                 "impl Res {\n"
                 "    fn drop(self: &mut Self) {\n"
-                "        puts(\"drop\");\n"
+                "        unsafe { puts(\"drop\"); }\n"
                 "    }\n"
                 "}\n"
                 "fn consume(r: Res) {}\n"
@@ -235,11 +235,57 @@ TEST(test_drop_should_fail_invalid_drop_signatures) {
     fixture_free(&fx2);
 }
 
+TEST(test_drop_loop_break_and_continue_cleanup_golden) {
+    DropFixture fx;
+    fixture_run(
+        &fx,
+        "struct Res { id: i32 }\n"
+        "impl Res {\n"
+        "    fn drop(self: &mut Self) {}\n"
+        "}\n"
+        "fn loop_drops() -> i32 {\n"
+        "    let outer = Res { id: 99 };\n"
+        "    for i in 0..5 {\n"
+        "        let r1 = Res { id: i };\n"
+        "        if i == 1 {\n"
+        "            let r2 = Res { id: 100 };\n"
+        "            continue;\n"
+        "        }\n"
+        "        if i == 3 {\n"
+        "            let r3 = Res { id: 200 };\n"
+        "            break;\n"
+        "        }\n"
+        "    }\n"
+        "    return 0;\n"
+        "}\n");
+
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_NOT_NULL(fx.mir);
+
+    char mir_buf[16384];
+    mir_dump_module(fx.mir, mir_buf, sizeof(mir_buf));
+    const char *fn_mir = strstr(mir_buf, "fn loop_drops()");
+    ASSERT_NOT_NULL(fn_mir);
+    /* outer (_1), i (_2), r1 (_3), r2 (_4), r3 (_5) */
+    /* r2 (_4) and r1 (_3) must be dropped on continue; r3 (_5) and r1 (_3) on break; outer (_1) at return */
+    ASSERT_STR_CONTAINS(fn_mir, "drop(_4)");
+    ASSERT_STR_CONTAINS(fn_mir, "drop(_5)");
+    ASSERT_STR_CONTAINS(fn_mir, "drop(_3)");
+    ASSERT_STR_CONTAINS(fn_mir, "drop(_1)");
+    ASSERT_STR_CONTAINS(fn_mir, "StorageDead(_4)");
+    ASSERT_STR_CONTAINS(fn_mir, "StorageDead(_5)");
+    ASSERT_STR_CONTAINS(fn_mir, "StorageDead(_3)");
+    ASSERT_STR_CONTAINS(fn_mir, "StorageDead(_2)");
+
+    fixture_free(&fx);
+}
+
 int main(void) {
     RUN_TEST(test_drop_reverse_order_and_move_semantics_mir_and_c);
     RUN_TEST(test_drop_conditional_move_emits_drop_flag_golden);
     RUN_TEST(test_drop_early_try_return_and_option_result_payloads);
     RUN_TEST(test_drop_result_payloads_and_nested_struct_fields);
     RUN_TEST(test_drop_should_fail_invalid_drop_signatures);
+    RUN_TEST(test_drop_loop_break_and_continue_cleanup_golden);
     return TEST_REPORT("mir_drop");
 }

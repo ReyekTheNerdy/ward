@@ -345,6 +345,51 @@ TEST(test_comptime_should_fail_unwrap_non_option_type) {
     fixture_free(&fx);
 }
 
+TEST(test_comptime_v02_bitwise_casts_const_static_and_codegen_exec) {
+    ComptimeFixture fx;
+    fixture_run(
+        &fx,
+        "const ALIGN: usize = 1 << 3;\n"
+        "const MASK: usize = ALIGN - 1;\n"
+        "const ALL_U8: u8 = ~0;\n"
+        "static BASE: u64 = (0x10 | 0x0A) as u64;\n"
+        "fn align_up(addr: usize) -> usize {\n"
+        "    return (addr + MASK) & ~MASK;\n"
+        "}\n"
+        "fn get_base() -> &u64 {\n"
+        "    return &BASE;\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    comptime assert(ALIGN == 8, \"align must be 8\");\n"
+        "    comptime assert(u32.size() == 4, \"u32 size\");\n"
+        "    comptime assert(u64.size() == 8, \"u64 size\");\n"
+        "    comptime assert(i64.size() == 8, \"i64 size\");\n"
+        "    comptime assert(u64.is_c_abi(), \"u64 c abi\");\n"
+        "    comptime assert(isize.is_c_abi(), \"isize c abi\");\n"
+        "    let arr: [u32; ALIGN] = [1; ALIGN];\n"
+        "    let aligned: usize = align_up(13);\n" /* 16 */
+        "    let b: &u64 = get_base();\n"          /* 26 */
+        "    let delta: isize = -1;\n"
+        "    let mask_ok: i64 = (ALL_U8 == 0xFF) as i64;\n" /* 1 */
+        "    let wide: i64 = (aligned as i64) + (*b as i64) + (delta as i64) + (arr[0] as i64) + mask_ok - 1;\n"
+        "    return wide as i32;\n" /* 16 + 26 - 1 + 1 + 1 - 1 = 42 */
+        "}\n");
+
+    ASSERT_TRUE(fx.ok);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_NOT_NULL(fx.mir);
+
+    char c_buf[16384];
+    ASSERT_EQ_INT(compile_and_exec_mir(fx.mir, c_buf, sizeof(c_buf)), 42);
+    ASSERT_STR_CONTAINS(c_buf, "uint32_t");
+    ASSERT_STR_CONTAINS(c_buf, "uint64_t");
+    ASSERT_STR_CONTAINS(c_buf, "int64_t");
+    ASSERT_STR_CONTAINS(c_buf, "ptrdiff_t");
+    ASSERT_STR_CONTAINS(c_buf, "static const uint64_t ward_static_BASE = ");
+
+    fixture_free(&fx);
+}
+
 int main(void) {
     RUN_TEST(test_comptime_constant_folding_and_fn_calls);
     RUN_TEST(test_comptime_assert_pass_and_fail_with_exact_span);
@@ -355,5 +400,6 @@ int main(void) {
     RUN_TEST(test_comptime_type_identity_memoization_and_anon_struct);
     RUN_TEST(test_comptime_reflection_intrinsics);
     RUN_TEST(test_comptime_should_fail_unwrap_non_option_type);
+    RUN_TEST(test_comptime_v02_bitwise_casts_const_static_and_codegen_exec);
     return TEST_REPORT("comptime");
 }

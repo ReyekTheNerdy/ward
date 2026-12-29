@@ -151,6 +151,48 @@ static void move_transfer_rvalue(const MirModule *mir, const MirFn *fn,
         move_transfer_operand(mir, fn, st, local_count, &rv->as.unsize.src,
                               span, diags);
         break;
+    case MIR_RVAL_CAST:
+        move_transfer_operand(mir, fn, st, local_count, &rv->as.cast.operand,
+                              span, diags);
+        break;
+    case MIR_RVAL_SLICE_FROM_ARRAY:
+        move_transfer_operand(mir, fn, st, local_count,
+                              &rv->as.slice_unsize.src, span, diags);
+        break;
+    case MIR_RVAL_SUBSLICE:
+        if (diags != NULL) {
+            check_local_readable(mir, fn, st, rv->as.subslice.base.local, span,
+                                 diags);
+        }
+        move_transfer_operand(mir, fn, st, local_count, &rv->as.subslice.start,
+                              span, diags);
+        if (rv->as.subslice.has_end) {
+            move_transfer_operand(mir, fn, st, local_count,
+                                  &rv->as.subslice.end, span, diags);
+        }
+        break;
+    case MIR_RVAL_SLICE_LEN:
+        move_transfer_operand(mir, fn, st, local_count,
+                              &rv->as.slice_len.operand, span, diags);
+        break;
+    case MIR_RVAL_SLICE_PTR:
+        if (diags != NULL) {
+            check_local_readable(mir, fn, st, rv->as.slice_ptr.place.local,
+                                 span, diags);
+        }
+        break;
+    case MIR_RVAL_PTR_OFFSET:
+        move_transfer_operand(mir, fn, st, local_count, &rv->as.ptr_offset.ptr,
+                              span, diags);
+        move_transfer_operand(mir, fn, st, local_count,
+                              &rv->as.ptr_offset.offset, span, diags);
+        break;
+    case MIR_RVAL_SLICE_FROM_RAW:
+        move_transfer_operand(mir, fn, st, local_count,
+                              &rv->as.slice_from_raw.ptr, span, diags);
+        move_transfer_operand(mir, fn, st, local_count,
+                              &rv->as.slice_from_raw.len, span, diags);
+        break;
     }
 }
 
@@ -522,6 +564,134 @@ static void loan_transfer_stmt(const MirModule *mir, const MirFn *fn,
             memcpy(row_tmp, &loans[src * L], L);
         }
         break;
+    case MIR_RVAL_CAST:
+        check_operand_loans(mir, fn, loans, L, &rv->as.cast.operand, stmt->span,
+                            diags);
+        break;
+    case MIR_RVAL_SLICE_FROM_ARRAY:
+        check_operand_loans(mir, fn, loans, L, &rv->as.slice_unsize.src,
+                            stmt->span, diags);
+        if ((rv->as.slice_unsize.src.kind == MIR_OP_COPY ||
+             rv->as.slice_unsize.src.kind == MIR_OP_MOVE) &&
+            !place_has_deref(&rv->as.slice_unsize.src.as.place) &&
+            rv->as.slice_unsize.src.as.place.local < L) {
+            MirLocalId src = rv->as.slice_unsize.src.as.place.local;
+            memcpy(row_tmp, &loans[src * L], L);
+        }
+        break;
+    case MIR_RVAL_SUBSLICE: {
+        check_operand_loans(mir, fn, loans, L, &rv->as.subslice.start,
+                            stmt->span, diags);
+        if (rv->as.subslice.has_end) {
+            check_operand_loans(mir, fn, loans, L, &rv->as.subslice.end,
+                                stmt->span, diags);
+        }
+        bool is_mut = rv->as.subslice.dst_is_mut;
+        uint8_t kind = is_mut ? LOAN_MUT : LOAN_SHARED;
+        MirLocalId base = rv->as.subslice.base.local;
+        if (base < L) {
+            bool is_reborrow =
+                rv->as.subslice.base_is_slice ||
+                place_has_deref(&rv->as.subslice.base);
+            if (!is_reborrow) {
+                if (diags != NULL) {
+                    uint8_t active =
+                        target_loan_state(loans, L, base, (MirLocalId)L);
+                    char fb[32];
+                    const char *name =
+                        local_display_name(mir, fn, base, fb, sizeof(fb));
+                    if (is_mut) {
+                        if (active == LOAN_MUT) {
+                            diag_error(
+                                diags, "E0403", stmt->span,
+                                "cannot borrow '%s' as mutable more than once "
+                                "at a time",
+                                name);
+                        } else if (active == LOAN_SHARED) {
+                            diag_error(
+                                diags, "E0403", stmt->span,
+                                "cannot borrow '%s' as mutable because it is "
+                                "also borrowed as immutable",
+                                name);
+                        }
+                    } else if (active == LOAN_MUT) {
+                        diag_error(
+                            diags, "E0403", stmt->span,
+                            "cannot borrow '%s' as immutable because it is "
+                            "also borrowed as mutable",
+                            name);
+                    }
+                }
+                row_tmp[base] = kind;
+            } else {
+                /* Reborrow through slice/ref `base`: check conflict on `base`
+                 * AND inherit/check any targets `base` borrows. */
+                if (diags != NULL) {
+                    uint8_t active =
+                        target_loan_state(loans, L, base, (MirLocalId)L);
+                    char fb[32];
+                    const char *name =
+                        local_display_name(mir, fn, base, fb, sizeof(fb));
+                    if (is_mut && active != LOAN_NONE) {
+                        diag_error(diags, "E0403", stmt->span,
+                                   "cannot borrow '%s' as mutable because it "
+                                   "is already borrowed",
+                                   name);
+                    } else if (!is_mut && active == LOAN_MUT) {
+                        diag_error(diags, "E0403", stmt->span,
+                                   "cannot borrow '%s' as immutable because it "
+                                   "is also borrowed as mutable",
+                                   name);
+                    }
+                }
+                row_tmp[base] = kind;
+                for (size_t t = 0; t < L; t++) {
+                    if (loans[base * L + t] != LOAN_NONE) {
+                        if (diags != NULL) {
+                            uint8_t active = target_loan_state(
+                                loans, L, (MirLocalId)t, base);
+                            char fb[32];
+                            const char *name = local_display_name(
+                                mir, fn, (MirLocalId)t, fb, sizeof(fb));
+                            if (is_mut && active != LOAN_NONE) {
+                                diag_error(
+                                    diags, "E0403", stmt->span,
+                                    "cannot borrow '%s' as mutable because it "
+                                    "is already borrowed",
+                                    name);
+                            } else if (!is_mut && active == LOAN_MUT) {
+                                diag_error(
+                                    diags, "E0403", stmt->span,
+                                    "cannot borrow '%s' as immutable because "
+                                    "it is also borrowed as mutable",
+                                    name);
+                            }
+                        }
+                        row_tmp[t] = kind;
+                    }
+                }
+            }
+        }
+        break;
+    }
+    case MIR_RVAL_SLICE_LEN:
+        check_operand_loans(mir, fn, loans, L, &rv->as.slice_len.operand,
+                            stmt->span, diags);
+        break;
+    case MIR_RVAL_SLICE_PTR:
+        break;
+    case MIR_RVAL_PTR_OFFSET:
+        check_operand_loans(mir, fn, loans, L, &rv->as.ptr_offset.ptr,
+                            stmt->span, diags);
+        check_operand_loans(mir, fn, loans, L, &rv->as.ptr_offset.offset,
+                            stmt->span, diags);
+        break;
+    case MIR_RVAL_SLICE_FROM_RAW:
+        check_operand_loans(mir, fn, loans, L, &rv->as.slice_from_raw.ptr,
+                            stmt->span, diags);
+        check_operand_loans(mir, fn, loans, L, &rv->as.slice_from_raw.len,
+                            stmt->span, diags);
+        break;
     case MIR_RVAL_AGGREGATE:
         for (size_t i = 0; i < rv->as.aggregate.field_count; i++) {
             const MirOperand *fop = &rv->as.aggregate.fields[i];
@@ -604,8 +774,7 @@ static void loan_transfer_stmt(const MirModule *mir, const MirFn *fn,
     }
 
     /* 2. Check LHS mutation against active loans on the target local. */
-    if (diags != NULL && !place_has_deref(&stmt->lhs) && stmt->lhs.local >= 1 &&
-        stmt->lhs.local < L) {
+    if (diags != NULL && stmt->lhs.local >= 1 && stmt->lhs.local < L) {
         uint8_t active =
             target_loan_state(loans, L, stmt->lhs.local, (MirLocalId)L);
         if (active != LOAN_NONE) {
@@ -653,6 +822,52 @@ static void loan_transfer_stmt(const MirModule *mir, const MirFn *fn,
     case MIR_RVAL_UNSIZE:
         release_consumed_operand(loans, L, has_storage_dead, &rv->as.unsize.src,
                                  keep);
+        break;
+    case MIR_RVAL_CAST:
+        release_consumed_operand(loans, L, has_storage_dead,
+                                 &rv->as.cast.operand, keep);
+        break;
+    case MIR_RVAL_SLICE_FROM_ARRAY:
+        release_consumed_operand(loans, L, has_storage_dead,
+                                 &rv->as.slice_unsize.src, keep);
+        break;
+    case MIR_RVAL_SUBSLICE:
+        release_consumed_operand(loans, L, has_storage_dead,
+                                 &rv->as.subslice.start, keep);
+        if (rv->as.subslice.has_end) {
+            release_consumed_operand(loans, L, has_storage_dead,
+                                     &rv->as.subslice.end, keep);
+        }
+        if ((rv->as.subslice.base_is_slice ||
+             place_has_deref(&rv->as.subslice.base)) &&
+            rv->as.subslice.base.local < L &&
+            !has_storage_dead[rv->as.subslice.base.local] &&
+            rv->as.subslice.base.local != keep) {
+            memset(&loans[rv->as.subslice.base.local * L], LOAN_NONE, L);
+        }
+        break;
+    case MIR_RVAL_SLICE_LEN:
+        release_consumed_operand(loans, L, has_storage_dead,
+                                 &rv->as.slice_len.operand, keep);
+        break;
+    case MIR_RVAL_SLICE_PTR:
+        if (rv->as.slice_ptr.place.local < L &&
+            !has_storage_dead[rv->as.slice_ptr.place.local] &&
+            rv->as.slice_ptr.place.local != keep) {
+            memset(&loans[rv->as.slice_ptr.place.local * L], LOAN_NONE, L);
+        }
+        break;
+    case MIR_RVAL_PTR_OFFSET:
+        release_consumed_operand(loans, L, has_storage_dead,
+                                 &rv->as.ptr_offset.ptr, keep);
+        release_consumed_operand(loans, L, has_storage_dead,
+                                 &rv->as.ptr_offset.offset, keep);
+        break;
+    case MIR_RVAL_SLICE_FROM_RAW:
+        release_consumed_operand(loans, L, has_storage_dead,
+                                 &rv->as.slice_from_raw.ptr, keep);
+        release_consumed_operand(loans, L, has_storage_dead,
+                                 &rv->as.slice_from_raw.len, keep);
         break;
     case MIR_RVAL_AGGREGATE:
         for (size_t i = 0; i < rv->as.aggregate.field_count; i++) {
@@ -985,6 +1200,26 @@ static void lt_transfer_stmt(const MirModule *mir, const MirFn *fn,
             memcpy(row_tmp, &origins[src * L], L);
         }
         break;
+    case MIR_RVAL_SLICE_FROM_ARRAY:
+        if ((rv->as.slice_unsize.src.kind == MIR_OP_COPY ||
+             rv->as.slice_unsize.src.kind == MIR_OP_MOVE) &&
+            rv->as.slice_unsize.src.as.place.local < L) {
+            MirLocalId src = rv->as.slice_unsize.src.as.place.local;
+            memcpy(row_tmp, &origins[src * L], L);
+        }
+        break;
+    case MIR_RVAL_SUBSLICE: {
+        MirLocalId base = rv->as.subslice.base.local;
+        if (base < L) {
+            if (!rv->as.subslice.base_is_slice &&
+                !place_has_deref(&rv->as.subslice.base)) {
+                row_tmp[base] |= ORIG_STACK_ADDR;
+            } else {
+                memcpy(row_tmp, &origins[base * L], L);
+            }
+        }
+        break;
+    }
     case MIR_RVAL_AGGREGATE:
         for (size_t i = 0; i < rv->as.aggregate.field_count; i++) {
             const MirOperand *fop = &rv->as.aggregate.fields[i];

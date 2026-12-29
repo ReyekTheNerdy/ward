@@ -10,7 +10,7 @@ fn max(comptime T: type, a: T, b: T) -> T {
 }
 
 fn extract_or_add_size(comptime T: type, val: T, fallback: i32) -> i32 {
-    puts(T.name());
+    unsafe { puts(T.name()); }
     comptime if T.is_option() {
         comptime assert(T.unwrap_type() == i32, "expected Option<i32>");
         return match val {

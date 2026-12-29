@@ -51,7 +51,9 @@ typedef enum MirConstKind {
     MIR_CONST_INT,
     MIR_CONST_STR,
     MIR_CONST_NONE,
-    MIR_CONST_STATIC_REF
+    MIR_CONST_STATIC_REF,
+    MIR_CONST_NAMED_STATIC_VAL,
+    MIR_CONST_NAMED_STATIC_REF
 } MirConstKind;
 
 typedef struct MirConst {
@@ -81,7 +83,8 @@ typedef struct MirOperand {
 
 typedef enum MirUnaryOp {
     MIR_UN_NEG = 0,
-    MIR_UN_NOT
+    MIR_UN_NOT,
+    MIR_UN_BITNOT
 } MirUnaryOp;
 
 typedef enum MirBinOp {
@@ -90,6 +93,11 @@ typedef enum MirBinOp {
     MIR_BIN_MUL,
     MIR_BIN_DIV,
     MIR_BIN_MOD,
+    MIR_BIN_BITAND,
+    MIR_BIN_BITOR,
+    MIR_BIN_BITXOR,
+    MIR_BIN_SHL,
+    MIR_BIN_SHR,
     MIR_BIN_EQ,
     MIR_BIN_NE,
     MIR_BIN_LT,
@@ -114,7 +122,14 @@ typedef enum MirRvalueKind {
     MIR_RVAL_DISCRIMINANT,
     MIR_RVAL_ARRAY_REPEAT,
     MIR_RVAL_OPTION_TAKE,
-    MIR_RVAL_UNSIZE
+    MIR_RVAL_UNSIZE,
+    MIR_RVAL_CAST,
+    MIR_RVAL_SLICE_FROM_ARRAY,
+    MIR_RVAL_SUBSLICE,
+    MIR_RVAL_SLICE_LEN,
+    MIR_RVAL_SLICE_PTR,
+    MIR_RVAL_PTR_OFFSET,
+    MIR_RVAL_SLICE_FROM_RAW
 } MirRvalueKind;
 
 typedef struct MirRvalue {
@@ -160,6 +175,49 @@ typedef struct MirRvalue {
             uint32_t trait_id;
             bool dst_is_mut;
         } unsize;
+        struct {
+            MirOperand operand;
+            TypeId src_type;
+            TypeId dst_type;
+        } cast;
+        struct {
+            MirOperand src;
+            TypeId elem_type;
+            uint64_t array_len;
+            bool from_slice;
+            bool dst_is_mut;
+        } slice_unsize;
+        struct {
+            MirPlace base;
+            bool base_is_slice;
+            bool dst_is_mut;
+            TypeId elem_type;
+            uint64_t array_len;
+            MirOperand start;
+            MirOperand end;
+            bool has_end;
+        } subslice;
+        struct {
+            MirOperand operand;
+        } slice_len;
+        struct {
+            MirPlace place;
+            bool is_slice;
+            bool is_mut;
+            TypeId elem_type;
+        } slice_ptr;
+        struct {
+            MirOperand ptr;
+            MirOperand offset;
+            TypeId elem_type;
+            bool is_sub;
+        } ptr_offset;
+        struct {
+            MirOperand ptr;
+            MirOperand len;
+            TypeId elem_type;
+            bool dst_is_mut;
+        } slice_from_raw;
     } as;
 } MirRvalue;
 
@@ -254,6 +312,7 @@ typedef struct MirFn {
 
 typedef struct MirStatic {
     uint32_t id;
+    SymId name; /* SYM_INVALID for comptime .rodata, non-invalid for `static` */
     TypeId type;
     MirConst init;
 } MirStatic;

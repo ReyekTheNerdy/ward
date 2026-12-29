@@ -15,11 +15,16 @@ typedef enum CtTypeKind {
     CT_TY_I32,
     CT_TY_U8,
     CT_TY_USIZE,
+    CT_TY_ISIZE,
+    CT_TY_U32,
+    CT_TY_U64,
+    CT_TY_I64,
     CT_TY_PTR,
     CT_TY_REF,
     CT_TY_OPTION,
     CT_TY_RESULT,
     CT_TY_ARRAY,
+    CT_TY_SLICE,
     CT_TY_STRUCT,
     CT_TY_ENUM
 } CtTypeKind;
@@ -30,7 +35,11 @@ enum {
     CT_TYID_BOOL = 2,
     CT_TYID_I32 = 3,
     CT_TYID_U8 = 4,
-    CT_TYID_USIZE = 5
+    CT_TYID_USIZE = 5,
+    CT_TYID_ISIZE = 6,
+    CT_TYID_U32 = 7,
+    CT_TYID_U64 = 8,
+    CT_TYID_I64 = 9
 };
 
 typedef struct CtType {
@@ -95,6 +104,11 @@ typedef struct CtTypeMemo {
     uint32_t result_type_id;
 } CtTypeMemo;
 
+typedef struct CtConstEntry {
+    SymId name;
+    CtVal val;
+} CtConstEntry;
+
 typedef struct CtCtx {
     Arena *arena;
     Interner *interner;
@@ -107,11 +121,20 @@ typedef struct CtCtx {
     SymId sym_i32;
     SymId sym_u8;
     SymId sym_usize;
+    SymId sym_isize;
+    SymId sym_u32;
+    SymId sym_u64;
+    SymId sym_i64;
     SymId sym_bool;
+    SymId sym_str;
     SymId sym_option;
     SymId sym_result;
     SymId sym_config;
     SymId sym_feature;
+
+    CtConstEntry *consts;
+    size_t const_count;
+    size_t const_cap;
 
     CtType *types;
     size_t type_count;
@@ -130,9 +153,13 @@ typedef struct CtCtx {
     uint32_t call_depth;
     uint32_t next_rodata_id;
     uint32_t next_anon_struct_id;
+    uint32_t cur_mod_id;
     SymId pending_struct_name;
 
     bool returned;
+    bool broke;
+    bool continued;
+    uint32_t loop_depth;
     CtVal ret_val;
 } CtCtx;
 
@@ -322,6 +349,19 @@ static uint32_t ct_intern_array(CtCtx *ctx, uint32_t elem, uint64_t len) {
     return ct_add_type(ctx, t);
 }
 
+static uint32_t ct_intern_slice(CtCtx *ctx, uint32_t elem) {
+    for (size_t i = 0; i < ctx->type_count; i++) {
+        if (ctx->types[i].kind == CT_TY_SLICE && ctx->types[i].inner == elem) {
+            return (uint32_t)i;
+        }
+    }
+    CtType t;
+    memset(&t, 0, sizeof(t));
+    t.kind = CT_TY_SLICE;
+    t.inner = elem;
+    return ct_add_type(ctx, t);
+}
+
 static uint32_t ct_find_named_type(const CtCtx *ctx, SymId name) {
     if (name == ctx->sym_i32) {
         return CT_TYID_I32;
@@ -331,6 +371,18 @@ static uint32_t ct_find_named_type(const CtCtx *ctx, SymId name) {
     }
     if (name == ctx->sym_usize) {
         return CT_TYID_USIZE;
+    }
+    if (name == ctx->sym_isize) {
+        return CT_TYID_ISIZE;
+    }
+    if (name == ctx->sym_u32) {
+        return CT_TYID_U32;
+    }
+    if (name == ctx->sym_u64) {
+        return CT_TYID_U64;
+    }
+    if (name == ctx->sym_i64) {
+        return CT_TYID_I64;
     }
     if (name == ctx->sym_bool) {
         return CT_TYID_BOOL;
@@ -360,6 +412,14 @@ static void ct_init_builtin_types(CtCtx *ctx) {
     (void)ct_add_type(ctx, t); /* 4 */
     t.kind = CT_TY_USIZE;
     (void)ct_add_type(ctx, t); /* 5 */
+    t.kind = CT_TY_ISIZE;
+    (void)ct_add_type(ctx, t); /* 6 */
+    t.kind = CT_TY_U32;
+    (void)ct_add_type(ctx, t); /* 7 */
+    t.kind = CT_TY_U64;
+    (void)ct_add_type(ctx, t); /* 8 */
+    t.kind = CT_TY_I64;
+    (void)ct_add_type(ctx, t); /* 9 */
 
     for (size_t i = 0; i < ctx->mod->item_count; i++) {
         const AstItem *it = ctx->mod->items[i];
@@ -490,6 +550,14 @@ static bool ct_type_implements_trait(const CtCtx *ctx, uint32_t tid,
         tname = ctx->sym_u8;
     } else if (t->kind == CT_TY_USIZE) {
         tname = ctx->sym_usize;
+    } else if (t->kind == CT_TY_ISIZE) {
+        tname = ctx->sym_isize;
+    } else if (t->kind == CT_TY_U32) {
+        tname = ctx->sym_u32;
+    } else if (t->kind == CT_TY_U64) {
+        tname = ctx->sym_u64;
+    } else if (t->kind == CT_TY_I64) {
+        tname = ctx->sym_i64;
     } else if (t->kind == CT_TY_BOOL) {
         tname = ctx->sym_bool;
     } else {
@@ -558,6 +626,18 @@ static void ct_type_format(const CtCtx *ctx, uint32_t tid, char *buf,
     case CT_TY_USIZE:
         (void)snprintf(buf, buf_size, "usize");
         break;
+    case CT_TY_ISIZE:
+        (void)snprintf(buf, buf_size, "isize");
+        break;
+    case CT_TY_U32:
+        (void)snprintf(buf, buf_size, "u32");
+        break;
+    case CT_TY_U64:
+        (void)snprintf(buf, buf_size, "u64");
+        break;
+    case CT_TY_I64:
+        (void)snprintf(buf, buf_size, "i64");
+        break;
     case CT_TY_PTR: {
         char sub[128];
         ct_type_format(ctx, t->inner, sub, sizeof(sub), mangled);
@@ -616,6 +696,16 @@ static void ct_type_format(const CtCtx *ctx, uint32_t tid, char *buf,
         }
         break;
     }
+    case CT_TY_SLICE: {
+        char sub[128];
+        ct_type_format(ctx, t->inner, sub, sizeof(sub), mangled);
+        if (mangled) {
+            (void)snprintf(buf, buf_size, "slice_%s", sub);
+        } else {
+            (void)snprintf(buf, buf_size, "[%s]", sub);
+        }
+        break;
+    }
     case CT_TY_STRUCT:
     case CT_TY_ENUM:
         (void)snprintf(buf, buf_size, "%s",
@@ -630,7 +720,11 @@ static bool ct_type_is_npo(const CtCtx *ctx, uint32_t tid) {
         return false;
     }
     const CtType *in = ct_get_type(ctx, t->inner);
-    return in != NULL && in->kind == CT_TY_REF;
+    if (in == NULL || in->kind != CT_TY_REF) {
+        return false;
+    }
+    const CtType *ref_in = ct_get_type(ctx, in->inner);
+    return ref_in == NULL || ref_in->kind != CT_TY_SLICE;
 }
 
 static void ct_type_layout(CtCtx *ctx, uint32_t tid, int depth,
@@ -658,17 +752,38 @@ static void ct_type_layout(CtCtx *ctx, uint32_t tid, int depth,
         *out_align = 1;
         return;
     case CT_TY_I32:
+    case CT_TY_U32:
         *out_size = 4;
         *out_align = 4;
         return;
+    case CT_TY_U64:
+    case CT_TY_I64:
+        *out_size = 8;
+        *out_align = 8;
+        return;
     case CT_TY_USIZE:
+    case CT_TY_ISIZE:
         *out_size = sizeof(size_t);
         *out_align = sizeof(size_t);
         return;
     case CT_TY_PTR:
-    case CT_TY_REF:
         *out_size = sizeof(void *);
         *out_align = sizeof(void *);
+        return;
+    case CT_TY_REF: {
+        const CtType *in = ct_get_type(ctx, t->inner);
+        if (in != NULL && in->kind == CT_TY_SLICE) {
+            *out_size = sizeof(void *) + sizeof(size_t);
+            *out_align = sizeof(void *);
+            return;
+        }
+        *out_size = sizeof(void *);
+        *out_align = sizeof(void *);
+        return;
+    }
+    case CT_TY_SLICE:
+        *out_size = 0;
+        *out_align = 1;
         return;
     case CT_TY_OPTION: {
         if (ct_type_is_npo(ctx, tid)) {
@@ -802,9 +917,16 @@ static bool ct_type_is_c_abi(const CtCtx *ctx, uint32_t tid) {
     case CT_TY_I32:
     case CT_TY_U8:
     case CT_TY_USIZE:
+    case CT_TY_ISIZE:
+    case CT_TY_U32:
+    case CT_TY_U64:
+    case CT_TY_I64:
     case CT_TY_PTR:
-    case CT_TY_REF:
         return true;
+    case CT_TY_REF: {
+        const CtType *in = ct_get_type(ctx, t->inner);
+        return in == NULL || in->kind != CT_TY_SLICE;
+    }
     case CT_TY_OPTION:
         return ct_type_is_npo(ctx, tid);
     case CT_TY_ARRAY:
@@ -860,8 +982,16 @@ static uint32_t ct_resolve_ast_type(CtCtx *ctx, const AstType *ty) {
         }
         return ct_intern_array(ctx, elem, (uint64_t)lv.as.int_val);
     }
+    case AST_TYPE_SLICE: {
+        uint32_t elem = ct_resolve_ast_type(ctx, ty->as.slice_elem);
+        return elem != CT_TYID_ERROR ? ct_intern_slice(ctx, elem)
+                                     : CT_TYID_ERROR;
+    }
     case AST_TYPE_NAMED: {
         SymId name = ty->as.named.name;
+        if (name == ctx->sym_str) {
+            return ct_intern_slice(ctx, CT_TYID_U8);
+        }
         if (name == ctx->sym_option && ty->as.named.type_arg_count == 1) {
             uint32_t in = ct_resolve_ast_type(ctx, ty->as.named.type_args[0]);
             return in != CT_TYID_ERROR ? ct_intern_option(ctx, in)
@@ -915,6 +1045,22 @@ static AstType *ct_type_to_ast(CtCtx *ctx, uint32_t tid, Span span) {
         out->kind = AST_TYPE_NAMED;
         out->as.named.name = ctx->sym_usize;
         return out;
+    case CT_TY_ISIZE:
+        out->kind = AST_TYPE_NAMED;
+        out->as.named.name = ctx->sym_isize;
+        return out;
+    case CT_TY_U32:
+        out->kind = AST_TYPE_NAMED;
+        out->as.named.name = ctx->sym_u32;
+        return out;
+    case CT_TY_U64:
+        out->kind = AST_TYPE_NAMED;
+        out->as.named.name = ctx->sym_u64;
+        return out;
+    case CT_TY_I64:
+        out->kind = AST_TYPE_NAMED;
+        out->as.named.name = ctx->sym_i64;
+        return out;
     case CT_TY_PTR:
         out->kind = AST_TYPE_PTR;
         out->as.ptr.is_mut = t->is_mut;
@@ -955,6 +1101,10 @@ static AstType *ct_type_to_ast(CtCtx *ctx, uint32_t tid, Span span) {
         out->as.array.len_expr = le;
         return out;
     }
+    case CT_TY_SLICE:
+        out->kind = AST_TYPE_SLICE;
+        out->as.slice_elem = ct_type_to_ast(ctx, t->inner, span);
+        return out;
     case CT_TY_STRUCT:
     case CT_TY_ENUM:
         out->kind = AST_TYPE_NAMED;
@@ -1148,12 +1298,20 @@ static CtVal ct_eval_fn_invocation(CtCtx *ctx, const AstItem *fn,
 
     CtScope *saved_scope = ctx->scope;
     bool saved_returned = ctx->returned;
+    bool saved_broke = ctx->broke;
+    bool saved_continued = ctx->continued;
+    uint32_t saved_loop_depth = ctx->loop_depth;
     CtVal saved_ret_val = ctx->ret_val;
     SymId saved_pending = ctx->pending_struct_name;
+    uint32_t saved_mod_id = ctx->cur_mod_id;
 
     ctx->scope = NULL;
     ctx->returned = false;
+    ctx->broke = false;
+    ctx->continued = false;
+    ctx->loop_depth = 0;
     ctx->ret_val = ct_unit();
+    ctx->cur_mod_id = fn->owner_mod_id;
     ctx->call_depth++;
     if (is_type_fn) {
         ctx->pending_struct_name =
@@ -1176,8 +1334,12 @@ static CtVal ct_eval_fn_invocation(CtCtx *ctx, const AstItem *fn,
     ctx->call_depth--;
     ctx->scope = saved_scope;
     ctx->returned = saved_returned;
+    ctx->broke = saved_broke;
+    ctx->continued = saved_continued;
+    ctx->loop_depth = saved_loop_depth;
     ctx->ret_val = saved_ret_val;
     ctx->pending_struct_name = saved_pending;
+    ctx->cur_mod_id = saved_mod_id;
 
     if (is_type_fn && result.kind == CT_TYPE) {
         if (ctx->memo_count == ctx->memo_cap) {
@@ -1362,6 +1524,7 @@ static CtVal ct_eval_anon_struct(CtCtx *ctx, const AstExpr *expr) {
         return ct_err();
     }
     sitem->kind = AST_ITEM_STRUCT;
+    sitem->owner_mod_id = ctx->cur_mod_id;
     sitem->span = expr->span;
     sitem->name = sname;
     sitem->name_span = expr->span;
@@ -1382,6 +1545,7 @@ static CtVal ct_eval_anon_struct(CtCtx *ctx, const AstExpr *expr) {
                            interner_cstr(ctx->interner, src->name));
                 return ct_err();
             }
+            sitem->fields[i].is_pub = src->is_pub;
             sitem->fields[i].name = src->name;
             sitem->fields[i].name_span = src->name_span;
             sitem->fields[i].type = ct_type_to_ast(ctx, ftid, src->type->span);
@@ -1405,6 +1569,7 @@ static CtVal ct_eval_anon_struct(CtCtx *ctx, const AstExpr *expr) {
             return ct_err();
         }
         impl_item->kind = AST_ITEM_IMPL;
+        impl_item->owner_mod_id = ctx->cur_mod_id;
         impl_item->span = expr->span;
         impl_item->name = sname;
         impl_item->name_span = expr->span;
@@ -1420,6 +1585,8 @@ static CtVal ct_eval_anon_struct(CtCtx *ctx, const AstExpr *expr) {
             if (m == NULL) {
                 return ct_err();
             }
+            m->owner_mod_id = ctx->cur_mod_id;
+            m->is_pub = src_m->is_pub;
             for (size_t p = 0; p < m->param_count; p++) {
                 m->params[p].type = expand_type(ctx, m->params[p].type);
             }
@@ -1436,6 +1603,42 @@ static CtVal ct_eval_anon_struct(CtCtx *ctx, const AstExpr *expr) {
     }
 
     return ct_type_val(tid);
+}
+
+static bool ct_lookup_const(const CtCtx *ctx, SymId name, CtVal *out_val) {
+    for (size_t i = 0; i < ctx->const_count; i++) {
+        if (ctx->consts[i].name == name) {
+            if (out_val != NULL) {
+                *out_val = ctx->consts[i].val;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ct_register_const(CtCtx *ctx, SymId name, CtVal val) {
+    for (size_t i = 0; i < ctx->const_count; i++) {
+        if (ctx->consts[i].name == name) {
+            ctx->consts[i].val = val;
+            return;
+        }
+    }
+    if (ctx->const_count == ctx->const_cap) {
+        size_t ncap = ctx->const_cap == 0 ? 8 : ctx->const_cap * 2;
+        CtConstEntry *next = ARENA_NEW_ARRAY(ctx->arena, CtConstEntry, ncap);
+        if (next == NULL) {
+            return;
+        }
+        if (ctx->const_count > 0) {
+            memcpy(next, ctx->consts, ctx->const_count * sizeof(CtConstEntry));
+        }
+        ctx->consts = next;
+        ctx->const_cap = ncap;
+    }
+    ctx->consts[ctx->const_count].name = name;
+    ctx->consts[ctx->const_count].val = val;
+    ctx->const_count++;
 }
 
 static CtVal ct_eval_expr(CtCtx *ctx, const AstExpr *expr) {
@@ -1473,6 +1676,10 @@ static CtVal ct_eval_expr(CtCtx *ctx, const AstExpr *expr) {
                 return ct_err();
             }
             return slot->val;
+        }
+        CtVal cval;
+        if (ct_lookup_const(ctx, expr->as.ident, &cval)) {
+            return cval;
         }
         uint32_t tid = ct_find_named_type(ctx, expr->as.ident);
         if (tid != CT_TYID_ERROR) {
@@ -1546,6 +1753,14 @@ static CtVal ct_eval_expr(CtCtx *ctx, const AstExpr *expr) {
                 return ct_err();
             }
             return ct_bool(!v.as.bool_val);
+        }
+        if (op == AST_UN_BITNOT) {
+            if (v.kind != CT_INT) {
+                diag_error(ctx->diags, "E0504", expr->span,
+                           "unary '~' requires integer operand in comptime");
+                return ct_err();
+            }
+            return ct_int((int64_t)(~(uint64_t)v.as.int_val));
         }
         return ct_err();
     }
@@ -1638,6 +1853,26 @@ static CtVal ct_eval_expr(CtCtx *ctx, const AstExpr *expr) {
                 return ct_int(0);
             }
             return ct_int(lhs.as.int_val % rhs.as.int_val);
+        case AST_BIN_BITAND:
+            return ct_int((int64_t)(ua & ub));
+        case AST_BIN_BITOR:
+            return ct_int((int64_t)(ua | ub));
+        case AST_BIN_BITXOR:
+            return ct_int((int64_t)(ua ^ ub));
+        case AST_BIN_SHL:
+            if (ub >= 64ULL) {
+                diag_error(ctx->diags, "E0504", expr->span,
+                           "shift count out of range in comptime evaluation");
+                return ct_err();
+            }
+            return ct_int((int64_t)(ua << ub));
+        case AST_BIN_SHR:
+            if (ub >= 64ULL) {
+                diag_error(ctx->diags, "E0504", expr->span,
+                           "shift count out of range in comptime evaluation");
+                return ct_err();
+            }
+            return ct_int(lhs.as.int_val >> ub);
         case AST_BIN_LT:
             return ct_bool(lhs.as.int_val < rhs.as.int_val);
         case AST_BIN_LE:
@@ -1654,6 +1889,47 @@ static CtVal ct_eval_expr(CtCtx *ctx, const AstExpr *expr) {
         return ct_eval_call(ctx, expr);
     case AST_EXPR_COMPTIME_BLOCK:
         return ct_eval_block(ctx, expr->as.comptime_block);
+    case AST_EXPR_CAST: {
+        CtVal v = ct_eval_expr(ctx, expr->as.cast.expr);
+        if (v.kind == CT_ERR) {
+            return ct_err();
+        }
+        uint32_t dst_tid = ct_resolve_ast_type(ctx, expr->as.cast.target_type);
+        const CtType *dst = ct_get_type(ctx, dst_tid);
+        if (dst == NULL) {
+            diag_error(ctx->diags, "E0504", expr->span,
+                       "invalid target type in comptime cast");
+            return ct_err();
+        }
+        int64_t raw = 0;
+        if (v.kind == CT_INT) {
+            raw = v.as.int_val;
+        } else if (v.kind == CT_BOOL) {
+            raw = v.as.bool_val ? 1 : 0;
+        } else {
+            diag_error(ctx->diags, "E0504", expr->span,
+                       "unsupported operand in comptime cast");
+            return ct_err();
+        }
+        switch (dst->kind) {
+        case CT_TY_U8:
+            return ct_int((int64_t)(uint8_t)raw);
+        case CT_TY_I32:
+            return ct_int((int64_t)(int32_t)raw);
+        case CT_TY_U32:
+            return ct_int((int64_t)(uint32_t)raw);
+        case CT_TY_I64:
+        case CT_TY_ISIZE:
+            return ct_int(raw);
+        case CT_TY_U64:
+        case CT_TY_USIZE:
+            return ct_int((int64_t)(uint64_t)raw);
+        default:
+            diag_error(ctx->diags, "E0504", expr->span,
+                       "unsupported target type in comptime cast");
+            return ct_err();
+        }
+    }
     default:
         diag_error(ctx->diags, "E0504", expr->span,
                    "unsupported expression in comptime evaluation");
@@ -1662,7 +1938,8 @@ static CtVal ct_eval_expr(CtCtx *ctx, const AstExpr *expr) {
 }
 
 static bool ct_eval_stmt(CtCtx *ctx, const AstStmt *stmt) {
-    if (stmt == NULL || ctx->returned || !ct_tick(ctx, stmt->span)) {
+    if (stmt == NULL || ctx->returned || ctx->broke || ctx->continued ||
+        !ct_tick(ctx, stmt->span)) {
         return !diag_has_errors(ctx->diags);
     }
 
@@ -1725,17 +2002,21 @@ static bool ct_eval_stmt(CtCtx *ctx, const AstStmt *stmt) {
         return true;
     }
     case AST_STMT_WHILE: {
+        ctx->loop_depth++;
         for (;;) {
             if (!ct_tick(ctx, stmt->span)) {
+                ctx->loop_depth--;
                 return false;
             }
             CtVal cond = ct_eval_expr(ctx, stmt->as.while_stmt.cond);
             if (cond.kind == CT_ERR) {
+                ctx->loop_depth--;
                 return false;
             }
             if (cond.kind != CT_BOOL) {
                 diag_error(ctx->diags, "E0504", stmt->as.while_stmt.cond->span,
                            "while condition must be bool in comptime");
+                ctx->loop_depth--;
                 return false;
             }
             if (!cond.as.bool_val) {
@@ -1743,14 +2024,89 @@ static bool ct_eval_stmt(CtCtx *ctx, const AstStmt *stmt) {
             }
             CtVal bv = ct_eval_block(ctx, stmt->as.while_stmt.body);
             if (bv.kind == CT_ERR) {
+                ctx->loop_depth--;
                 return false;
             }
             if (ctx->returned) {
                 break;
             }
+            if (ctx->broke) {
+                ctx->broke = false;
+                break;
+            }
+            if (ctx->continued) {
+                ctx->continued = false;
+                continue;
+            }
         }
+        ctx->loop_depth--;
         return true;
     }
+    case AST_STMT_FOR: {
+        if (!stmt->as.for_stmt.is_range) {
+            diag_error(ctx->diags, "E0504", stmt->span,
+                       "only range 'for' loops are supported in comptime");
+            return false;
+        }
+        CtVal start_v = ct_eval_expr(ctx, stmt->as.for_stmt.start_expr);
+        if (start_v.kind == CT_ERR) {
+            return false;
+        }
+        CtVal end_v = ct_eval_expr(ctx, stmt->as.for_stmt.end_expr);
+        if (end_v.kind == CT_ERR) {
+            return false;
+        }
+        if (start_v.kind != CT_INT || end_v.kind != CT_INT) {
+            diag_error(ctx->diags, "E0504", stmt->span,
+                       "for range bounds must be integers in comptime");
+            return false;
+        }
+        ctx->loop_depth++;
+        for (int64_t idx = start_v.as.int_val; idx < end_v.as.int_val; idx++) {
+            if (!ct_tick(ctx, stmt->span)) {
+                ctx->loop_depth--;
+                return false;
+            }
+            ct_push_scope(ctx);
+            (void)ct_define(ctx, stmt->as.for_stmt.var_name, false, true,
+                            ct_int(idx));
+            CtVal bv = ct_eval_block(ctx, stmt->as.for_stmt.body);
+            ct_pop_scope(ctx);
+            if (bv.kind == CT_ERR) {
+                ctx->loop_depth--;
+                return false;
+            }
+            if (ctx->returned) {
+                break;
+            }
+            if (ctx->broke) {
+                ctx->broke = false;
+                break;
+            }
+            if (ctx->continued) {
+                ctx->continued = false;
+                continue;
+            }
+        }
+        ctx->loop_depth--;
+        return true;
+    }
+    case AST_STMT_BREAK:
+        if (ctx->loop_depth == 0) {
+            diag_error(ctx->diags, "E0504", stmt->span,
+                       "'break' outside of a loop in comptime");
+            return false;
+        }
+        ctx->broke = true;
+        return true;
+    case AST_STMT_CONTINUE:
+        if (ctx->loop_depth == 0) {
+            diag_error(ctx->diags, "E0504", stmt->span,
+                       "'continue' outside of a loop in comptime");
+            return false;
+        }
+        ctx->continued = true;
+        return true;
     case AST_STMT_RETURN: {
         CtVal val = ct_unit();
         if (stmt->as.ret_stmt.value != NULL) {
@@ -1818,6 +2174,10 @@ static CtVal ct_eval_block(CtCtx *ctx, const AstBlock *block) {
         if (ctx->returned) {
             ct_pop_scope(ctx);
             return ctx->ret_val;
+        }
+        if (ctx->broke || ctx->continued) {
+            ct_pop_scope(ctx);
+            return ct_unit();
         }
     }
     CtVal res = ct_unit();
@@ -1978,6 +2338,9 @@ static AstType *expand_type(CtCtx *ctx, AstType *ty) {
         }
         return ty;
     }
+    case AST_TYPE_SLICE:
+        ty->as.slice_elem = expand_type(ctx, ty->as.slice_elem);
+        return ty;
     }
     return ty;
 }
@@ -2055,7 +2418,9 @@ static bool ct_validate_comptime_arg(CtCtx *ctx, const AstParam *param,
             return true;
         }
         if (tname == ctx->sym_i32 || tname == ctx->sym_u8 ||
-            tname == ctx->sym_usize) {
+            tname == ctx->sym_usize || tname == ctx->sym_isize ||
+            tname == ctx->sym_u32 || tname == ctx->sym_u64 ||
+            tname == ctx->sym_i64) {
             if (val.kind != CT_INT) {
                 diag_error(
                     ctx->diags, "E0504", span,
@@ -2063,10 +2428,12 @@ static bool ct_validate_comptime_arg(CtCtx *ctx, const AstParam *param,
                     interner_cstr(ctx->interner, param->name));
                 return false;
             }
-            if (tname == ctx->sym_usize && val.as.int_val < 0) {
+            if ((tname == ctx->sym_usize || tname == ctx->sym_u32 ||
+                 tname == ctx->sym_u64) &&
+                val.as.int_val < 0) {
                 diag_error(
                     ctx->diags, "E0504", span,
-                    "negative value for usize comptime parameter '%s'",
+                    "negative value for unsigned comptime parameter '%s'",
                     interner_cstr(ctx->interner, param->name));
                 return false;
             }
@@ -2105,6 +2472,12 @@ static void expand_pattern(CtCtx *ctx, AstPattern *pat) {
     if (pat == NULL) {
         return;
     }
+    if (pat->kind == AST_PAT_OR) {
+        for (size_t i = 0; i < pat->alt_count; i++) {
+            expand_pattern(ctx, pat->alts[i]);
+        }
+        return;
+    }
     if (pat->kind == AST_PAT_VARIANT) {
         CtSlot *slot = ct_lookup(ctx, pat->type_name);
         if (slot != NULL && slot->initialized && slot->val.kind == CT_TYPE) {
@@ -2118,6 +2491,12 @@ static void expand_pattern(CtCtx *ctx, AstPattern *pat) {
 
 static void shadow_pattern_bindings(CtCtx *ctx, const AstPattern *pat) {
     if (pat == NULL) {
+        return;
+    }
+    if (pat->kind == AST_PAT_OR) {
+        for (size_t i = 0; i < pat->alt_count; i++) {
+            shadow_pattern_bindings(ctx, pat->alts[i]);
+        }
         return;
     }
     for (size_t i = 0; i < pat->binding_count; i++) {
@@ -2158,14 +2537,23 @@ static AstExpr *expand_expr(CtCtx *ctx, AstExpr *expr) {
     }
     case AST_EXPR_COMPTIME_BLOCK: {
         bool saved_ret = ctx->returned;
+        bool saved_brk = ctx->broke;
+        bool saved_cont = ctx->continued;
+        uint32_t saved_ld = ctx->loop_depth;
         CtVal saved_rv = ctx->ret_val;
         ctx->returned = false;
+        ctx->broke = false;
+        ctx->continued = false;
+        ctx->loop_depth = 0;
         ctx->ret_val = ct_unit();
 
         CtVal v = ct_eval_block(ctx, expr->as.comptime_block);
         CtVal out = ctx->returned ? ctx->ret_val : v;
 
         ctx->returned = saved_ret;
+        ctx->broke = saved_brk;
+        ctx->continued = saved_cont;
+        ctx->loop_depth = saved_ld;
         ctx->ret_val = saved_rv;
 
         if (out.kind == CT_ERR) {
@@ -2349,6 +2737,22 @@ static AstExpr *expand_expr(CtCtx *ctx, AstExpr *expr) {
         expr->as.index.base = expand_expr(ctx, expr->as.index.base);
         expr->as.index.index = expand_expr(ctx, expr->as.index.index);
         return expr;
+    case AST_EXPR_SLICE:
+        expr->as.slice.base = expand_expr(ctx, expr->as.slice.base);
+        if (expr->as.slice.start != NULL) {
+            expr->as.slice.start = expand_expr(ctx, expr->as.slice.start);
+        }
+        if (expr->as.slice.end != NULL) {
+            expr->as.slice.end = expand_expr(ctx, expr->as.slice.end);
+        }
+        return expr;
+    case AST_EXPR_CAST:
+        expr->as.cast.expr = expand_expr(ctx, expr->as.cast.expr);
+        expr->as.cast.target_type = expand_type(ctx, expr->as.cast.target_type);
+        return expr;
+    case AST_EXPR_UNSAFE_BLOCK:
+        expr->as.unsafe_block = expand_block(ctx, expr->as.unsafe_block);
+        return expr;
     default:
         return expr;
     }
@@ -2458,6 +2862,22 @@ static AstStmt *expand_stmt(CtCtx *ctx, AstStmt *stmt) {
         stmt->as.while_stmt.cond = expand_expr(ctx, stmt->as.while_stmt.cond);
         stmt->as.while_stmt.body = expand_block(ctx, stmt->as.while_stmt.body);
         return stmt;
+    case AST_STMT_FOR:
+        stmt->as.for_stmt.start_expr =
+            expand_expr(ctx, stmt->as.for_stmt.start_expr);
+        if (stmt->as.for_stmt.end_expr != NULL) {
+            stmt->as.for_stmt.end_expr =
+                expand_expr(ctx, stmt->as.for_stmt.end_expr);
+        }
+        ct_push_scope(ctx);
+        (void)ct_define(ctx, stmt->as.for_stmt.var_name, false, false,
+                        ct_unit());
+        stmt->as.for_stmt.body = expand_block(ctx, stmt->as.for_stmt.body);
+        ct_pop_scope(ctx);
+        return stmt;
+    case AST_STMT_BREAK:
+    case AST_STMT_CONTINUE:
+        return stmt;
     case AST_STMT_RETURN:
         stmt->as.ret_stmt.value = expand_expr(ctx, stmt->as.ret_stmt.value);
         return stmt;
@@ -2546,6 +2966,33 @@ static bool fn_is_comptime_template(const AstItem *item) {
     return false;
 }
 
+static AstExpr *ct_promote_for_declared_type(CtCtx *ctx, CtVal val,
+                                             const AstType *decl_ty,
+                                             Span span) {
+    if (val.kind == CT_INT && decl_ty != NULL &&
+        decl_ty->kind == AST_TYPE_NAMED) {
+        SymId tn = decl_ty->as.named.name;
+        if (tn == ctx->sym_u8 || tn == ctx->sym_u32 || tn == ctx->sym_u64 ||
+            tn == ctx->sym_usize) {
+            uint64_t uval = (uint64_t)val.as.int_val;
+            if (tn == ctx->sym_u8) {
+                uval &= 0xFFULL;
+            } else if (tn == ctx->sym_u32) {
+                uval &= 0xFFFFFFFFULL;
+            }
+            AstExpr *e = ARENA_NEW(ctx->arena, AstExpr);
+            if (e == NULL) {
+                return NULL;
+            }
+            e->kind = AST_EXPR_INT_LIT;
+            e->span = span;
+            e->as.int_val = uval;
+            return e;
+        }
+    }
+    return ct_promote_value(ctx, val, span);
+}
+
 AstModule *comptime_eval_module_ex(AstModule *ast, Arena *arena,
                                    Interner *interner, DiagBag *diags,
                                    const ComptimeConfig *config,
@@ -2567,13 +3014,51 @@ AstModule *comptime_eval_module_ex(AstModule *ast, Arena *arena,
     ctx.sym_i32 = interner_intern_cstr(interner, "i32");
     ctx.sym_u8 = interner_intern_cstr(interner, "u8");
     ctx.sym_usize = interner_intern_cstr(interner, "usize");
+    ctx.sym_isize = interner_intern_cstr(interner, "isize");
+    ctx.sym_u32 = interner_intern_cstr(interner, "u32");
+    ctx.sym_u64 = interner_intern_cstr(interner, "u64");
+    ctx.sym_i64 = interner_intern_cstr(interner, "i64");
     ctx.sym_bool = interner_intern_cstr(interner, "bool");
+    ctx.sym_str = interner_intern_cstr(interner, "str");
     ctx.sym_option = interner_intern_cstr(interner, "Option");
     ctx.sym_result = interner_intern_cstr(interner, "Result");
     ctx.sym_config = interner_intern_cstr(interner, "config");
     ctx.sym_feature = interner_intern_cstr(interner, "feature");
 
     ct_init_builtin_types(&ctx);
+
+    /* Pass 1a: evaluate top-level `const` declarations via comptime so they
+     * are available in array lengths, comptime asserts, statics, and items. */
+    for (size_t i = 0; i < ast->item_count; i++) {
+        AstItem *item = ast->items[i];
+        if (item->kind == AST_ITEM_CONST) {
+            item->ret_type = expand_type(&ctx, item->ret_type);
+            CtVal v = ct_eval_expr(&ctx, item->init_expr);
+            if (v.kind != CT_ERR) {
+                ct_register_const(&ctx, item->name, v);
+                AstExpr *promoted = ct_promote_for_declared_type(
+                    &ctx, v, item->ret_type, item->init_expr->span);
+                if (promoted != NULL) {
+                    item->init_expr = promoted;
+                }
+            }
+        }
+    }
+    /* Pass 1b: evaluate top-level `static` initializers via comptime. */
+    for (size_t i = 0; i < ast->item_count; i++) {
+        AstItem *item = ast->items[i];
+        if (item->kind == AST_ITEM_STATIC) {
+            item->ret_type = expand_type(&ctx, item->ret_type);
+            CtVal v = ct_eval_expr(&ctx, item->init_expr);
+            if (v.kind != CT_ERR) {
+                AstExpr *promoted = ct_promote_for_declared_type(
+                    &ctx, v, item->ret_type, item->init_expr->span);
+                if (promoted != NULL) {
+                    item->init_expr = promoted;
+                }
+            }
+        }
+    }
 
     for (size_t i = 0; i < ast->item_count; i++) {
         AstItem *item = ast->items[i];

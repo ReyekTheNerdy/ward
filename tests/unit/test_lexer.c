@@ -74,7 +74,7 @@ TEST(test_lex_keywords_and_identifiers) {
 
 TEST(test_lex_operators_and_punctuation) {
     LexFixture fx;
-    fixture_init(&fx, "(){},:;->+-*/! ==!=<<=>>=&&||");
+    fixture_init(&fx, "(){},:;->+-*/! == != < <= > >= && ||");
 
     const TokenKind expected[] = {
         TOK_LPAREN,    TOK_RPAREN, TOK_LBRACE,  TOK_RBRACE, TOK_COMMA,
@@ -250,7 +250,7 @@ TEST(test_lex_error_unterminated_string) {
 
 TEST(test_lex_error_invalid_chars_escapes_and_overflow) {
     LexFixture fx;
-    fixture_init(&fx, "@ $ | \"bad\\q\" 99999999999999999999999999 ok");
+    fixture_init(&fx, "@ $ # \"bad\\q\" 99999999999999999999999999 ok");
 
     Token t1 = lexer_next(&fx.lexer);
     ASSERT_EQ_INT(t1.kind, TOK_ERROR);
@@ -361,6 +361,96 @@ TEST(test_lex_m5_trait_for_dyn_keywords) {
     fixture_free(&fx);
 }
 
+TEST(test_lex_v02_bitwise_as_static_and_hex) {
+    LexFixture fx;
+    fixture_init(&fx,
+                 "const static as & | ^ ~ << >> 0xFF 0b1010_0101 'static");
+
+    const TokenKind expected[] = {
+        TOK_KW_CONST, TOK_KW_STATIC, TOK_KW_AS,   TOK_AMP,
+        TOK_PIPE,     TOK_CARET,     TOK_TILDE,   TOK_SHL,
+        TOK_SHR,      TOK_INT_LIT,   TOK_INT_LIT, TOK_LIFETIME,
+        TOK_EOF,
+    };
+    size_t n = sizeof(expected) / sizeof(expected[0]);
+    for (size_t i = 0; i < n; i++) {
+        Token t = lexer_next(&fx.lexer);
+        ASSERT_EQ_INT(t.kind, expected[i]);
+        if (i == 9) {
+            ASSERT_EQ_UINT(t.int_val, 0xFFULL);
+        } else if (i == 10) {
+            ASSERT_EQ_UINT(t.int_val, 0xA5ULL);
+        } else if (i == 11) {
+            ASSERT_STREQ(interner_cstr(&fx.interner, t.sym), "'static");
+        }
+    }
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+
+    fixture_free(&fx);
+}
+
+TEST(test_lex_v02_break_continue_in_and_dot_dot) {
+    LexFixture fx;
+    fixture_init(&fx, "for i in 0..10 { if i == 3 { continue; } break; } a.b");
+
+    const TokenKind expected[] = {
+        TOK_KW_FOR,      TOK_IDENT,   TOK_KW_IN,    TOK_INT_LIT, TOK_DOT_DOT,
+        TOK_INT_LIT,     TOK_LBRACE,  TOK_KW_IF,    TOK_IDENT,   TOK_EQ_EQ,
+        TOK_INT_LIT,     TOK_LBRACE,  TOK_KW_CONTINUE, TOK_SEMI, TOK_RBRACE,
+        TOK_KW_BREAK,    TOK_SEMI,    TOK_RBRACE,   TOK_IDENT,   TOK_DOT,
+        TOK_IDENT,       TOK_EOF,
+    };
+    size_t n = sizeof(expected) / sizeof(expected[0]);
+    for (size_t i = 0; i < n; i++) {
+        Token t = lexer_next(&fx.lexer);
+        ASSERT_EQ_INT(t.kind, expected[i]);
+    }
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+
+    fixture_free(&fx);
+}
+
+TEST(test_lex_v02_unsafe_keyword) {
+    LexFixture fx;
+    fixture_init(&fx, "unsafe fn danger() { unsafe { *p } }");
+
+    const TokenKind expected[] = {
+        TOK_KW_UNSAFE, TOK_KW_FN,  TOK_IDENT,  TOK_LPAREN, TOK_RPAREN,
+        TOK_LBRACE,    TOK_KW_UNSAFE, TOK_LBRACE, TOK_STAR, TOK_IDENT,
+        TOK_RBRACE,    TOK_RBRACE, TOK_EOF,
+    };
+    size_t n = sizeof(expected) / sizeof(expected[0]);
+    for (size_t i = 0; i < n; i++) {
+        Token t = lexer_next(&fx.lexer);
+        ASSERT_EQ_INT(t.kind, expected[i]);
+    }
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+
+    fixture_free(&fx);
+}
+
+TEST(test_lex_v02_mod_pub_use_keywords) {
+    LexFixture fx;
+    fixture_init(&fx, "mod foo; pub use foo::{A, B}; pub struct S { pub x: i32 }");
+
+    const TokenKind expected[] = {
+        TOK_KW_MOD,   TOK_IDENT,    TOK_SEMI,        TOK_KW_PUB,
+        TOK_KW_USE,   TOK_IDENT,    TOK_COLON_COLON, TOK_LBRACE,
+        TOK_IDENT,    TOK_COMMA,    TOK_IDENT,       TOK_RBRACE,
+        TOK_SEMI,     TOK_KW_PUB,   TOK_KW_STRUCT,   TOK_IDENT,
+        TOK_LBRACE,   TOK_KW_PUB,   TOK_IDENT,       TOK_COLON,
+        TOK_IDENT,    TOK_RBRACE,   TOK_EOF,
+    };
+    size_t n = sizeof(expected) / sizeof(expected[0]);
+    for (size_t i = 0; i < n; i++) {
+        Token t = lexer_next(&fx.lexer);
+        ASSERT_EQ_INT(t.kind, expected[i]);
+    }
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+
+    fixture_free(&fx);
+}
+
 int main(void) {
     RUN_TEST(test_lex_keywords_and_identifiers);
     RUN_TEST(test_lex_operators_and_punctuation);
@@ -373,5 +463,9 @@ int main(void) {
     RUN_TEST(test_lex_m2_match_fat_arrow_and_question);
     RUN_TEST(test_lex_m4_comptime_and_type_keywords);
     RUN_TEST(test_lex_m5_trait_for_dyn_keywords);
+    RUN_TEST(test_lex_v02_bitwise_as_static_and_hex);
+    RUN_TEST(test_lex_v02_break_continue_in_and_dot_dot);
+    RUN_TEST(test_lex_v02_unsafe_keyword);
+    RUN_TEST(test_lex_v02_mod_pub_use_keywords);
     return TEST_REPORT("lexer");
 }

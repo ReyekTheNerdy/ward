@@ -479,6 +479,31 @@ static void transfer_rvalue(uint8_t *st, size_t local_count,
     case MIR_RVAL_UNSIZE:
         transfer_operand(st, local_count, &rv->as.unsize.src);
         break;
+    case MIR_RVAL_CAST:
+        transfer_operand(st, local_count, &rv->as.cast.operand);
+        break;
+    case MIR_RVAL_SLICE_FROM_ARRAY:
+        transfer_operand(st, local_count, &rv->as.slice_unsize.src);
+        break;
+    case MIR_RVAL_SUBSLICE:
+        transfer_operand(st, local_count, &rv->as.subslice.start);
+        if (rv->as.subslice.has_end) {
+            transfer_operand(st, local_count, &rv->as.subslice.end);
+        }
+        break;
+    case MIR_RVAL_SLICE_LEN:
+        transfer_operand(st, local_count, &rv->as.slice_len.operand);
+        break;
+    case MIR_RVAL_SLICE_PTR:
+        break;
+    case MIR_RVAL_PTR_OFFSET:
+        transfer_operand(st, local_count, &rv->as.ptr_offset.ptr);
+        transfer_operand(st, local_count, &rv->as.ptr_offset.offset);
+        break;
+    case MIR_RVAL_SLICE_FROM_RAW:
+        transfer_operand(st, local_count, &rv->as.slice_from_raw.ptr);
+        transfer_operand(st, local_count, &rv->as.slice_from_raw.len);
+        break;
     }
 }
 
@@ -578,6 +603,40 @@ static void clear_flags_for_rvalue(Arena *arena, MirFn *fn, MirBlockId bb,
     case MIR_RVAL_UNSIZE:
         clear_flag_for_operand(arena, fn, bb, flag_local, orig_local_count,
                                &rv->as.unsize.src, span);
+        break;
+    case MIR_RVAL_CAST:
+        clear_flag_for_operand(arena, fn, bb, flag_local, orig_local_count,
+                               &rv->as.cast.operand, span);
+        break;
+    case MIR_RVAL_SLICE_FROM_ARRAY:
+        clear_flag_for_operand(arena, fn, bb, flag_local, orig_local_count,
+                               &rv->as.slice_unsize.src, span);
+        break;
+    case MIR_RVAL_SUBSLICE:
+        clear_flag_for_operand(arena, fn, bb, flag_local, orig_local_count,
+                               &rv->as.subslice.start, span);
+        if (rv->as.subslice.has_end) {
+            clear_flag_for_operand(arena, fn, bb, flag_local, orig_local_count,
+                                   &rv->as.subslice.end, span);
+        }
+        break;
+    case MIR_RVAL_SLICE_LEN:
+        clear_flag_for_operand(arena, fn, bb, flag_local, orig_local_count,
+                               &rv->as.slice_len.operand, span);
+        break;
+    case MIR_RVAL_SLICE_PTR:
+        break;
+    case MIR_RVAL_PTR_OFFSET:
+        clear_flag_for_operand(arena, fn, bb, flag_local, orig_local_count,
+                               &rv->as.ptr_offset.ptr, span);
+        clear_flag_for_operand(arena, fn, bb, flag_local, orig_local_count,
+                               &rv->as.ptr_offset.offset, span);
+        break;
+    case MIR_RVAL_SLICE_FROM_RAW:
+        clear_flag_for_operand(arena, fn, bb, flag_local, orig_local_count,
+                               &rv->as.slice_from_raw.ptr, span);
+        clear_flag_for_operand(arena, fn, bb, flag_local, orig_local_count,
+                               &rv->as.slice_from_raw.len, span);
         break;
     }
 }

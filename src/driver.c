@@ -10,6 +10,7 @@
 #include "ward/manifest.h"
 #include "ward/mir.h"
 #include "ward/mir_drop.h"
+#include "ward/module.h"
 #include "ward/mono.h"
 #include "ward/parser.h"
 #include "ward/platform.h"
@@ -328,19 +329,9 @@ static bool load_scroll_rec(ScrollGraph *g, const char *dir, bool is_root) {
         }
     }
 
-    /* Parse this scroll's entry `.wd` file */
-    size_t src_len = 0;
-    char *src = read_file_to_arena(g->arena, m->entry, &src_len);
-    if (src == NULL) {
-        diag_error(g->diags, "E0000", span_make(FILE_ID_INVALID, 0, 0),
-                   "could not read scroll entry file '%s': %s", m->entry,
-                   strerror(errno));
-        return false;
-    }
-    FileId fid = source_map_add(g->sm, m->entry, src, src_len);
-    Parser parser;
-    parser_init(&parser, fid, g->sm, g->arena, g->interner, g->diags);
-    AstModule *mod = parser_parse_module(&parser);
+    /* Load and resolve this scroll's entry `.wd` file and any child `mod`s */
+    AstModule *mod = module_load_root(m->entry, g->sm, g->arena, g->interner,
+                                      g->diags);
     if (diag_has_errors(g->diags) || mod == NULL) {
         return false;
     }
@@ -384,13 +375,42 @@ static AstModule *merge_modules(Arena *arena, AstModule *const *mods,
         return NULL;
     }
     out->file_id = count > 0 ? mods[count - 1]->file_id : FILE_ID_INVALID;
-    out->item_count = total;
+    out->item_count = 0;
     if (total > 0) {
         out->items = ARENA_NEW_ARRAY(arena, AstItem *, total);
-        size_t idx = 0;
+        SymId *seen_ext_fn = ARENA_NEW_ARRAY(arena, SymId, total);
+        size_t seen_ext_fn_count = 0;
+        SymId *seen_ext_st = ARENA_NEW_ARRAY(arena, SymId, total);
+        size_t seen_ext_st_count = 0;
         for (size_t i = 0; i < count; i++) {
             for (size_t j = 0; j < mods[i]->item_count; j++) {
-                out->items[idx++] = mods[i]->items[j];
+                AstItem *item = mods[i]->items[j];
+                if (item->kind == AST_ITEM_EXTERN_FN) {
+                    bool dup = false;
+                    for (size_t k = 0; k < seen_ext_fn_count; k++) {
+                        if (seen_ext_fn[k] == item->name) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) {
+                        continue;
+                    }
+                    seen_ext_fn[seen_ext_fn_count++] = item->name;
+                } else if (item->kind == AST_ITEM_EXTERN_STRUCT) {
+                    bool dup = false;
+                    for (size_t k = 0; k < seen_ext_st_count; k++) {
+                        if (seen_ext_st[k] == item->name) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) {
+                        continue;
+                    }
+                    seen_ext_st[seen_ext_st_count++] = item->name;
+                }
+                out->items[out->item_count++] = item;
             }
         }
     }
@@ -510,20 +530,25 @@ int ward_driver_run(const WardOptions *opts, FILE *out_stream,
             arena_free_all(&arena);
             return 1;
         }
-        size_t src_len = 0;
-        char *src = read_file_to_arena(&arena, opts->input_path, &src_len);
-        if (src == NULL) {
-            diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
-                       "could not read input file '%s': %s", opts->input_path,
-                       strerror(errno));
-            emit_diag_bag(&sm, &bag, err_stream);
-            arena_free_all(&arena);
-            return 1;
+        if (opts->emit == WARD_EMIT_AST) {
+            size_t src_len = 0;
+            char *src = read_file_to_arena(&arena, opts->input_path, &src_len);
+            if (src == NULL) {
+                diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
+                           "could not read input file '%s': %s",
+                           opts->input_path, strerror(errno));
+                emit_diag_bag(&sm, &bag, err_stream);
+                arena_free_all(&arena);
+                return 1;
+            }
+            FileId fid = source_map_add(&sm, opts->input_path, src, src_len);
+            Parser parser;
+            parser_init(&parser, fid, &sm, &arena, &interner, &bag);
+            mod = parser_parse_module(&parser);
+        } else {
+            mod = module_load_root(opts->input_path, &sm, &arena, &interner,
+                                   &bag);
         }
-        FileId fid = source_map_add(&sm, opts->input_path, src, src_len);
-        Parser parser;
-        parser_init(&parser, fid, &sm, &arena, &interner, &bag);
-        mod = parser_parse_module(&parser);
     }
 
     if (diag_has_errors(&bag) || mod == NULL) {

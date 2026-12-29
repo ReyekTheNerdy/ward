@@ -688,6 +688,169 @@ TEST(test_borrowck_positive_lifetimes_longest_view_and_elision) {
     fixture_free(&fx);
 }
 
+TEST(test_borrowck_v02_for_ref_aliasing_and_release) {
+    /* Mutating array while iterating over `&arr` is rejected (E0404) */
+    BorrowckFixture fx1;
+    fixture_run(&fx1,
+                "fn bad_mut_during_for() -> i32 {\n"
+                "    var arr: [i32; 3] = [1; 3];\n"
+                "    var sum: i32 = 0;\n"
+                "    for r in &arr {\n"
+                "        sum = sum + *r;\n"
+                "        arr[0] = 99;\n"
+                "    }\n"
+                "    return sum;\n"
+                "}\n");
+    ASSERT_FALSE(fx1.ok);
+    ASSERT_TRUE(diag_has_errors(&fx1.diags));
+    ASSERT_STREQ(fx1.diags.items[0].code, "E0404");
+    fixture_free(&fx1);
+
+    /* Mutating array AFTER `for r in &arr` exits is allowed (borrow released) */
+    BorrowckFixture fx2;
+    fixture_run(&fx2,
+                "fn ok_mut_after_for() -> i32 {\n"
+                "    var arr: [i32; 3] = [1; 3];\n"
+                "    var sum: i32 = 0;\n"
+                "    for r in &arr {\n"
+                "        sum = sum + *r;\n"
+                "        if sum > 1 { break; }\n"
+                "    }\n"
+                "    arr[0] = 10;\n"
+                "    return sum + arr[0];\n"
+                "}\n");
+    ASSERT_TRUE(fx2.ok);
+    ASSERT_FALSE(diag_has_errors(&fx2.diags));
+    fixture_free(&fx2);
+}
+
+TEST(test_borrowck_v02_should_fail_dangling_slices_and_aliasing) {
+    /* 1. Returning slice of local stack array (coercion) -> E0405 */
+    BorrowckFixture fx1;
+    fixture_run(&fx1,
+                "fn bad_slice() -> &[i32] {\n"
+                "    let a: [i32; 3] = [1; 3];\n"
+                "    return &a;\n"
+                "}\n");
+    ASSERT_FALSE(fx1.ok);
+    ASSERT_TRUE(diag_has_errors(&fx1.diags));
+    ASSERT_STREQ(fx1.diags.items[0].code, "E0405");
+    fixture_free(&fx1);
+
+    /* 2. Returning sub-slice of local stack array -> E0405 */
+    BorrowckFixture fx2;
+    fixture_run(&fx2,
+                "fn bad_subslice() -> &[i32] {\n"
+                "    let a: [i32; 4] = [1; 4];\n"
+                "    return &a[1..3];\n"
+                "}\n");
+    ASSERT_FALSE(fx2.ok);
+    ASSERT_TRUE(diag_has_errors(&fx2.diags));
+    ASSERT_STREQ(fx2.diags.items[0].code, "E0405");
+    fixture_free(&fx2);
+
+    /* 3. Inner block slice escaping to outer `var` -> E0405 */
+    BorrowckFixture fx3;
+    fixture_run(&fx3,
+                "fn bad_escape() -> i32 {\n"
+                "    let outer: [i32; 2] = [1; 2];\n"
+                "    var s: &[i32] = &outer;\n"
+                "    {\n"
+                "        let inner: [i32; 2] = [2; 2];\n"
+                "        s = &inner[0..1];\n"
+                "    }\n"
+                "    return s[0];\n"
+                "}\n");
+    ASSERT_FALSE(fx3.ok);
+    ASSERT_TRUE(diag_has_errors(&fx3.diags));
+    ASSERT_STREQ(fx3.diags.items[0].code, "E0405");
+    fixture_free(&fx3);
+
+    /* 4. Simultaneous &mut [i32] and &[i32] aliasing on array -> E0403 */
+    BorrowckFixture fx4;
+    fixture_run(&fx4,
+                "fn bad_alias() -> i32 {\n"
+                "    var arr: [i32; 4] = [1; 4];\n"
+                "    let ms: &mut [i32] = &mut arr;\n"
+                "    let s: &[i32] = &arr;\n"
+                "    ms[0] = 5;\n"
+                "    return s[0];\n"
+                "}\n");
+    ASSERT_FALSE(fx4.ok);
+    ASSERT_TRUE(diag_has_errors(&fx4.diags));
+    ASSERT_STREQ(fx4.diags.items[0].code, "E0403");
+    fixture_free(&fx4);
+
+    /* 5. Simultaneous &mut arr[0..2] and &arr[2..4] aliasing -> E0403 */
+    BorrowckFixture fx5;
+    fixture_run(&fx5,
+                "fn bad_sub_alias() -> i32 {\n"
+                "    var arr: [i32; 4] = [1; 4];\n"
+                "    let a: &mut [i32] = &mut arr[0..2];\n"
+                "    let b: &[i32] = &arr[2..4];\n"
+                "    a[0] = 9;\n"
+                "    return b[0];\n"
+                "}\n");
+    ASSERT_FALSE(fx5.ok);
+    ASSERT_TRUE(diag_has_errors(&fx5.diags));
+    ASSERT_STREQ(fx5.diags.items[0].code, "E0403");
+    fixture_free(&fx5);
+
+    /* 6. Mutating array while slice borrows it -> E0404 */
+    BorrowckFixture fx6;
+    fixture_run(&fx6,
+                "fn bad_mut() -> i32 {\n"
+                "    var arr: [i32; 4] = [1; 4];\n"
+                "    let s: &[i32] = &arr[0..2];\n"
+                "    arr[0] = 7;\n"
+                "    return s[0];\n"
+                "}\n");
+    ASSERT_FALSE(fx6.ok);
+    ASSERT_TRUE(diag_has_errors(&fx6.diags));
+    ASSERT_STREQ(fx6.diags.items[0].code, "E0404");
+    fixture_free(&fx6);
+
+    /* 7. Simultaneous &mut ms[0..2] and &ms[2..4] reborrow aliasing -> E0403 */
+    BorrowckFixture fx7;
+    fixture_run(&fx7,
+                "fn bad_reborrow(ms: &mut [i32]) -> i32 {\n"
+                "    let a: &mut [i32] = &mut ms[0..2];\n"
+                "    let b: &[i32] = &ms[2..4];\n"
+                "    a[0] = 3;\n"
+                "    return b[0];\n"
+                "}\n");
+    ASSERT_FALSE(fx7.ok);
+    ASSERT_TRUE(diag_has_errors(&fx7.diags));
+    ASSERT_STREQ(fx7.diags.items[0].code, "E0403");
+    fixture_free(&fx7);
+}
+
+TEST(test_borrowck_v02_positive_slices_and_lifetimes) {
+    BorrowckFixture fx;
+    fixture_run(&fx,
+                "fn first<'a>(s: &'a [i32]) -> &'a i32 {\n"
+                "    return &s[0];\n"
+                "}\n"
+                "fn tail(s: &[i32]) -> &[i32] {\n"
+                "    return s[1..];\n"
+                "}\n"
+                "fn main() -> i32 {\n"
+                "    var arr: [i32; 4] = [10; 4];\n"
+                "    {\n"
+                "        let ms: &mut [i32] = &mut arr[0..3];\n"
+                "        let _n: usize = ms.len();\n"
+                "        ms[1] = 20;\n"
+                "    }\n"
+                "    let s1: &[i32] = &arr;\n"
+                "    let s2: &[i32] = tail(s1);\n"
+                "    let r: &i32 = first(s2);\n"
+                "    return *r;\n"
+                "}\n");
+    ASSERT_TRUE(fx.ok);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    fixture_free(&fx);
+}
+
 int main(void) {
     RUN_TEST(test_borrowck_should_fail_use_after_move);
     RUN_TEST(test_borrowck_should_fail_move_in_if_branch_then_use);
@@ -705,5 +868,8 @@ int main(void) {
     RUN_TEST(test_borrowck_should_fail_return_ref_to_local_and_by_value_param);
     RUN_TEST(test_borrowck_should_fail_inner_borrow_escape_and_dangling_struct);
     RUN_TEST(test_borrowck_positive_lifetimes_longest_view_and_elision);
+    RUN_TEST(test_borrowck_v02_for_ref_aliasing_and_release);
+    RUN_TEST(test_borrowck_v02_should_fail_dangling_slices_and_aliasing);
+    RUN_TEST(test_borrowck_v02_positive_slices_and_lifetimes);
     return TEST_REPORT("borrowck");
 }

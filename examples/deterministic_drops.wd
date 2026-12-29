@@ -9,16 +9,18 @@ struct Resource {
 
 impl Resource {
     fn drop(self: &mut Self) {
-        match self.id {
-            1 => { puts("dropped 1"); }
-            2 => { puts("dropped 2"); }
-            3 => { puts("dropped 3"); }
-            4 => { puts("dropped 4"); }
-            5 => { puts("dropped 5"); }
-            6 => { puts("dropped 6"); }
-            7 => { puts("dropped 7"); }
-            8 => { puts("dropped 8"); }
-            _ => { puts("dropped ?"); }
+        unsafe {
+            match self.id {
+                1 => { puts("dropped 1"); }
+                2 => { puts("dropped 2"); }
+                3 => { puts("dropped 3"); }
+                4 => { puts("dropped 4"); }
+                5 => { puts("dropped 5"); }
+                6 => { puts("dropped 6"); }
+                7 => { puts("dropped 7"); }
+                8 => { puts("dropped 8"); }
+                _ => { puts("dropped ?"); }
+            }
         }
     }
 }
@@ -37,7 +39,7 @@ fn conditional_move(should_move: bool, id: i32) {
     if should_move {
         consume(r);
     }
-    puts("after if");
+    unsafe { puts("after if"); }
 }
 
 fn fail_step() -> Result<(), i32> {

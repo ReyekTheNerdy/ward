@@ -27,10 +27,15 @@ typedef enum TokenKind {
     TOK_KW_IF,
     TOK_KW_ELSE,
     TOK_KW_WHILE,
+    TOK_KW_BREAK,
+    TOK_KW_CONTINUE,
+    TOK_KW_IN,
     TOK_KW_RETURN,
     TOK_KW_TRUE,
     TOK_KW_FALSE,
     TOK_KW_CONST,
+    TOK_KW_STATIC,
+    TOK_KW_AS,
     TOK_KW_MUT,
     TOK_KW_STRUCT,
     TOK_KW_ENUM,
@@ -41,6 +46,10 @@ typedef enum TokenKind {
     TOK_KW_MATCH,
     TOK_KW_COMPTIME,
     TOK_KW_TYPE,
+    TOK_KW_UNSAFE,
+    TOK_KW_MOD,
+    TOK_KW_PUB,
+    TOK_KW_USE,
 
     /* Punctuation & delimiters */
     TOK_LPAREN,      /* ( */
@@ -53,6 +62,7 @@ typedef enum TokenKind {
     TOK_COLON,       /* : */
     TOK_COLON_COLON, /* :: */
     TOK_DOT,         /* . */
+    TOK_DOT_DOT,     /* .. */
     TOK_SEMI,        /* ; */
     TOK_ARROW,       /* -> */
     TOK_FAT_ARROW,   /* => */
@@ -65,7 +75,12 @@ typedef enum TokenKind {
     TOK_SLASH,     /* / */
     TOK_PERCENT,   /* % */
     TOK_BANG,      /* ! */
+    TOK_TILDE,     /* ~ */
     TOK_AMP,       /* & */
+    TOK_PIPE,      /* | */
+    TOK_CARET,     /* ^ */
+    TOK_SHL,       /* << */
+    TOK_SHR,       /* >> */
     TOK_EQ,        /* = */
     TOK_EQ_EQ,     /* == */
     TOK_BANG_EQ,   /* != */

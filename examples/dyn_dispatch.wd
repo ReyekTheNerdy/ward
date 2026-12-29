@@ -22,7 +22,7 @@ struct Plain {
 
 impl Formatter for Metric {
     fn format(self: &Self) -> i32 {
-        puts("format:Metric");
+        unsafe { puts("format:Metric"); }
         return self.value;
     }
 
@@ -34,7 +34,7 @@ impl Formatter for Metric {
 
 impl Formatter for Ratio {
     fn format(self: &Self) -> i32 {
-        puts("format:Ratio");
+        unsafe { puts("format:Ratio"); }
         return self.num / self.den;
     }
 

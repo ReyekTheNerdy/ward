@@ -10,16 +10,18 @@ struct Resource {
 
 impl Resource {
     fn drop(self: &mut Self) {
-        if self.id == 1 {
-            puts("drop Resource 1");
-        } else if self.id == 2 {
-            puts("drop Resource 2");
-        } else if self.id == 3 {
-            puts("drop Resource 3");
-        } else if self.id == 4 {
-            puts("drop Resource 4");
-        } else {
-            puts("drop Resource other");
+        unsafe {
+            if self.id == 1 {
+                puts("drop Resource 1");
+            } else if self.id == 2 {
+                puts("drop Resource 2");
+            } else if self.id == 3 {
+                puts("drop Resource 3");
+            } else if self.id == 4 {
+                puts("drop Resource 4");
+            } else {
+                puts("drop Resource other");
+            }
         }
     }
 }
@@ -86,15 +88,15 @@ fn demo_resource_ring() {
     if let Ok(_) = rb.push(Resource { id: 1 }) {}
     if let Ok(_) = rb.push(Resource { id: 2 }) {}
     if let Err(_) = rb.push(Resource { id: 3 }) {
-        puts("buffer full (Resource 3 dropped)");
+        unsafe { puts("buffer full (Resource 3 dropped)"); }
     }
     if let Some(r) = rb.pop() {
         if r.id == 1 {
-            puts("popped Resource 1");
+            unsafe { puts("popped Resource 1"); }
         }
     }
     if let Ok(_) = rb.push(Resource { id: 4 }) {}
-    puts("leaving resource ring scope");
+    unsafe { puts("leaving resource ring scope"); }
 }
 
 fn main() -> i32 {

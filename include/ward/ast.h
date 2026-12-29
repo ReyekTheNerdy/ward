@@ -31,6 +31,7 @@ typedef enum AstTypeKind {
     AST_TYPE_TYPE, /* `type` metatype */
     AST_TYPE_CALL,  /* e.g. `Pair(i32)` in type position */
     AST_TYPE_ARRAY, /* [T; N] */
+    AST_TYPE_SLICE, /* [T] */
     AST_TYPE_DYN    /* dyn Trait */
 } AstTypeKind;
 
@@ -39,6 +40,9 @@ struct AstType {
     Span span;
     union {
         struct {
+            SymId *mod_path;
+            Span *mod_path_spans;
+            size_t mod_path_len;
             SymId name;
             SymId *lifetime_args;
             Span *lifetime_arg_spans;
@@ -57,6 +61,9 @@ struct AstType {
             AstType *inner;
         } ref;
         struct {
+            SymId *mod_path;
+            Span *mod_path_spans;
+            size_t mod_path_len;
             SymId callee;
             Span callee_span;
             AstExpr **args;
@@ -66,7 +73,11 @@ struct AstType {
             AstType *elem;
             AstExpr *len_expr;
         } array;
+        AstType *slice_elem;
         struct {
+            SymId *mod_path;
+            Span *mod_path_spans;
+            size_t mod_path_len;
             SymId trait_name;
             Span trait_span;
         } dyn;
@@ -76,6 +87,7 @@ struct AstType {
 typedef enum AstUnaryOp {
     AST_UN_NEG = 0, /* - */
     AST_UN_NOT,     /* ! */
+    AST_UN_BITNOT,  /* ~ */
     AST_UN_REF,     /* & */
     AST_UN_REF_MUT, /* &mut */
     AST_UN_DEREF    /* * */
@@ -87,6 +99,11 @@ typedef enum AstBinOp {
     AST_BIN_MUL,     /* * */
     AST_BIN_DIV,     /* / */
     AST_BIN_MOD,     /* % */
+    AST_BIN_BITAND,  /* & */
+    AST_BIN_BITOR,   /* | */
+    AST_BIN_BITXOR,  /* ^ */
+    AST_BIN_SHL,     /* << */
+    AST_BIN_SHR,     /* >> */
     AST_BIN_EQ,      /* == */
     AST_BIN_NE,      /* != */
     AST_BIN_LT,      /* < */
@@ -105,7 +122,8 @@ typedef enum AstPatKind {
     AST_PAT_SOME,
     AST_PAT_OK,
     AST_PAT_ERR,
-    AST_PAT_VARIANT
+    AST_PAT_VARIANT,
+    AST_PAT_OR
 } AstPatKind;
 
 struct AstPattern {
@@ -113,6 +131,9 @@ struct AstPattern {
     Span span;
     bool bool_val;
     int64_t int_val;
+    SymId *mod_path;    /* optional module prefix for AST_PAT_VARIANT */
+    Span *mod_path_spans;
+    size_t mod_path_len;
     SymId type_name;    /* AST_PAT_VARIANT */
     Span type_span;
     SymId member;       /* AST_PAT_VARIANT */
@@ -120,6 +141,8 @@ struct AstPattern {
     SymId *bindings;    /* SYM_INVALID for `_` wildcard binding */
     Span *binding_spans;
     size_t binding_count;
+    AstPattern **alts;  /* AST_PAT_OR */
+    size_t alt_count;
 };
 
 struct AstMatchArm {
@@ -148,7 +171,10 @@ typedef enum AstExprKind {
     AST_EXPR_TYPE_LIT,       /* Option<i32>, Result<T, E>, type in expr pos */
     AST_EXPR_STATIC_REF,     /* Comptime-promoted &'static T in .rodata */
     AST_EXPR_ARRAY_REPEAT,   /* [elem; len] */
-    AST_EXPR_INDEX           /* base[index] */
+    AST_EXPR_INDEX,          /* base[index] */
+    AST_EXPR_SLICE,          /* base[start..end] */
+    AST_EXPR_CAST,           /* expr as Type */
+    AST_EXPR_UNSAFE_BLOCK    /* unsafe { ... } */
 } AstExprKind;
 
 struct AstFieldInit {
@@ -171,6 +197,9 @@ struct AstExpr {
             Span type_span;
             SymId member;
             Span member_span;
+            SymId *extra_segs;
+            Span *extra_seg_spans;
+            size_t extra_seg_count;
         } path;
         struct {
             AstUnaryOp op;
@@ -192,6 +221,9 @@ struct AstExpr {
             Span field_span;
         } field;
         struct {
+            SymId *mod_path;
+            Span *mod_path_spans;
+            size_t mod_path_len;
             SymId type_name;
             Span type_span;
             AstFieldInit *fields;
@@ -206,6 +238,7 @@ struct AstExpr {
             AstExpr *operand;
         } try_expr;
         AstBlock *comptime_block;
+        AstBlock *unsafe_block;
         struct {
             AstFieldDef *fields;
             size_t field_count;
@@ -225,6 +258,15 @@ struct AstExpr {
             AstExpr *base;
             AstExpr *index;
         } index;
+        struct {
+            AstExpr *base;
+            AstExpr *start; /* NULL means 0 */
+            AstExpr *end;   /* NULL means base.len() */
+        } slice;
+        struct {
+            AstExpr *expr;
+            AstType *target_type;
+        } cast;
     } as;
 };
 
@@ -242,6 +284,9 @@ typedef enum AstStmtKind {
     AST_STMT_IF,
     AST_STMT_IF_LET,
     AST_STMT_WHILE,
+    AST_STMT_FOR,
+    AST_STMT_BREAK,
+    AST_STMT_CONTINUE,
     AST_STMT_RETURN,
     AST_STMT_EXPR,
     AST_STMT_BLOCK,
@@ -281,6 +326,14 @@ struct AstStmt {
             AstBlock *body;
         } while_stmt;
         struct {
+            SymId var_name;
+            Span var_span;
+            bool is_range;
+            AstExpr *start_expr; /* range start, or iterable expr when !is_range */
+            AstExpr *end_expr;   /* range end, or NULL when !is_range */
+            AstBlock *body;
+        } for_stmt;
+        struct {
             AstExpr *value; /* optional (NULL for bare `return;`) */
         } ret_stmt;
         struct {
@@ -303,6 +356,7 @@ struct AstParam {
 };
 
 struct AstFieldDef {
+    bool is_pub;
     SymId name;
     Span name_span;
     AstType *type;
@@ -324,17 +378,30 @@ typedef enum AstItemKind {
     AST_ITEM_EXTERN_STRUCT,
     AST_ITEM_ENUM,
     AST_ITEM_TRAIT,
-    AST_ITEM_IMPL
+    AST_ITEM_IMPL,
+    AST_ITEM_CONST,
+    AST_ITEM_STATIC,
+    AST_ITEM_MOD,
+    AST_ITEM_USE
 } AstItemKind;
 
 struct AstItem {
     AstItemKind kind;
+    bool is_pub;
+    bool is_unsafe;
+    uint32_t owner_mod_id; /* 0 = unscoped, 1 = root, >=2 = submodules */
     Span span;
     SymId name;
     Span name_span;
     SymId trait_name; /* Non-SYM_INVALID for `impl Trait for Type` */
     Span trait_name_span;
     SymId abi; /* For AST_ITEM_EXTERN_FN / AST_ITEM_EXTERN_STRUCT */
+    SymId *use_path;        /* For AST_ITEM_USE module segments */
+    Span *use_path_spans;
+    size_t use_path_len;
+    SymId *use_names;       /* For AST_ITEM_USE imported item names */
+    Span *use_name_spans;
+    size_t use_name_count;
     SymId *lifetime_params;
     Span *lifetime_param_spans;
     size_t lifetime_param_count;
@@ -343,7 +410,8 @@ struct AstItem {
     size_t target_lifetime_arg_count;
     AstParam *params;
     size_t param_count;
-    AstType *ret_type; /* Always non-NULL for fn items (defaults to unit `()`) */
+    AstType *ret_type; /* fn return type, or declared type for const/static */
+    AstExpr *init_expr; /* For AST_ITEM_CONST / AST_ITEM_STATIC */
     AstBlock *body;    /* Non-NULL for AST_ITEM_FN */
     AstFieldDef *fields;
     size_t field_count;

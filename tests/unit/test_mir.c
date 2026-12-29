@@ -163,7 +163,7 @@ TEST(test_mir_extern_call_and_short_circuit) {
                 "extern \"C\" fn puts(s: *const u8) -> i32;\n"
                 "fn check(a: bool, b: bool) -> i32 {\n"
                 "    if a && b || !a {\n"
-                "        puts(\"Hello from Ward\");\n"
+                "        unsafe { puts(\"Hello from Ward\"); }\n"
                 "        return 1;\n"
                 "    }\n"
                 "    return 0;\n"

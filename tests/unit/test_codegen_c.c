@@ -49,7 +49,7 @@ TEST(test_codegen_mangling_extern_and_cfg_labels) {
                            "extern \"C\" fn puts(s: *const u8) -> i32;\n"
                            "fn helper(x: i32) -> i32 { x + 1 }\n"
                            "fn main() -> i32 {\n"
-                           "    puts(\"hi\");\n"
+                           "    unsafe { puts(\"hi\"); }\n"
                            "    return helper(41);\n"
                            "}\n");
 
@@ -61,15 +61,20 @@ TEST(test_codegen_mangling_extern_and_cfg_labels) {
     ASSERT_TRUE(n > 0);
     ASSERT_EQ_SIZE(n, strlen(c_buf));
 
-    /* Extern prototype is unmangled and guarded against GCC builtin mismatch */
+    /* Extern prototype is unmangled and guarded against GCC/Clang builtin mismatch */
     ASSERT_STR_CONTAINS(
         c_buf,
-        "#if defined(__GNUC__) && !defined(__clang__)\n"
+        "#if defined(__clang__)\n"
+        "#pragma clang diagnostic push\n"
+        "#pragma clang diagnostic ignored \"-Wincompatible-library-redeclaration\"\n"
+        "#elif defined(__GNUC__)\n"
         "#pragma GCC diagnostic push\n"
         "#pragma GCC diagnostic ignored \"-Wbuiltin-declaration-mismatch\"\n"
         "#endif\n"
         "extern int32_t puts(const uint8_t *_1);\n"
-        "#if defined(__GNUC__) && !defined(__clang__)\n"
+        "#if defined(__clang__)\n"
+        "#pragma clang diagnostic pop\n"
+        "#elif defined(__GNUC__)\n"
         "#pragma GCC diagnostic pop\n"
         "#endif\n");
     ASSERT_STR_CONTAINS(c_buf, "static int32_t ward_helper(int32_t _1);");
@@ -516,6 +521,48 @@ TEST(test_codegen_match_if_let_and_try_runtime) {
     fixture_free(&fx);
 }
 
+TEST(test_codegen_v02_slice_fat_pointers_and_bounds_checks_golden) {
+    CodegenFixture fx;
+    fixture_compile_to_mir(
+        &fx,
+        "fn use_slices(s: &[i32], ms: &mut [i32], opt: Option<&str>) -> usize {\n"
+        "    ms[0] = s[0];\n"
+        "    let sub: &[i32] = s[0..1];\n"
+        "    let _ = opt;\n"
+        "    return sub.len();\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    var a: [i32; 2] = [7; 2];\n"
+        "    var b: [i32; 2] = [0; 2];\n"
+        "    let _n = use_slices(&a, &mut b, Some(\"ok\"));\n"
+        "    return b[0];\n"
+        "}\n");
+
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_NOT_NULL(fx.mir);
+
+    char c_buf[16384];
+    size_t n = codegen_c_module(fx.mir, c_buf, sizeof(c_buf));
+    ASSERT_TRUE(n > 0);
+
+    ASSERT_STR_CONTAINS(c_buf,
+                        "typedef struct ward_slice_i32_ref_t {\n"
+                        "    const int32_t *ptr;\n"
+                        "    size_t len;\n"
+                        "} ward_slice_i32_ref_t;");
+    ASSERT_STR_CONTAINS(c_buf,
+                        "typedef struct ward_slice_i32_mut_t {\n"
+                        "    int32_t *ptr;\n"
+                        "    size_t len;\n"
+                        "} ward_slice_i32_mut_t;");
+    /* Option<&str> is non-NPO (tagged struct holding ward_slice_u8_ref_t) */
+    ASSERT_STR_CONTAINS(c_buf, "ward_opt_ref_slice_u8_t");
+    ASSERT_STR_CONTAINS(c_buf, "ward_bounds_check(");
+    ASSERT_STR_CONTAINS(c_buf, "ward_slice_check(");
+
+    fixture_free(&fx);
+}
+
 int main(void) {
     RUN_TEST(test_codegen_mangling_extern_and_cfg_labels);
     RUN_TEST(test_codegen_compiles_and_executes_while_sum);
@@ -524,5 +571,6 @@ int main(void) {
     RUN_TEST(test_codegen_structs_refs_and_enum_runtime);
     RUN_TEST(test_codegen_option_npo_and_zst_result_golden_and_static_assert);
     RUN_TEST(test_codegen_match_if_let_and_try_runtime);
+    RUN_TEST(test_codegen_v02_slice_fat_pointers_and_bounds_checks_golden);
     return TEST_REPORT("codegen_c");
 }

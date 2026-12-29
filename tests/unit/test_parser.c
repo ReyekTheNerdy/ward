@@ -497,6 +497,178 @@ TEST(test_parse_m5_trait_impl_for_and_dyn_type_golden) {
     fixture_free(&fx);
 }
 
+TEST(test_parse_v02_bitwise_casts_const_static_and_nested_generics) {
+    ParseFixture fx;
+    fixture_init(
+        &fx,
+        "const PAGE_SIZE: usize = 1 << 12;\n"
+        "static MAGIC: u64 = 0xDEAD;\n"
+        "fn calc(a: u32, b: u32, c: u32, p: *const u8) -> bool {\n"
+        "    let x: u32 = a | b ^ c & ~a << 1 + 2;\n"
+        "    let y: usize = p as usize;\n"
+        "    let z: i64 = -1 as i64 + x as i64;\n"
+        "    let opt: Option<Option<i32>> = None;\n"
+        "    return x & 1 == 0 && y > 0 && z != 0;\n"
+        "}\n");
+
+    AstModule *mod = parser_parse_module(&fx.parser);
+    ASSERT_NOT_NULL(mod);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+
+    char buf[4096];
+    ast_dump_module(mod, &fx.interner, buf, sizeof(buf));
+    ASSERT_STR_CONTAINS(buf, "(const PAGE_SIZE usize (<< 1 12))");
+    ASSERT_STR_CONTAINS(buf, "(static MAGIC u64 57005)");
+    /* Bitwise precedence: `a | (b ^ (c & ((~a) << (1 + 2))))` */
+    ASSERT_STR_CONTAINS(buf, "(| a (^ b (& c (<< (~ a) (+ 1 2)))))");
+    /* Cast precedence */
+    ASSERT_STR_CONTAINS(buf, "(as p usize)");
+    ASSERT_STR_CONTAINS(buf, "(+ (as (neg 1) i64) (as x i64))");
+    /* Bitwise tighter than comparison: `(x & 1) == 0` */
+    ASSERT_STR_CONTAINS(buf, "(== (& x 1) 0)");
+    /* Nested generic closing `>>` split */
+    ASSERT_STR_CONTAINS(buf, "(Option (Option i32))");
+
+    fixture_free(&fx);
+}
+
+TEST(test_parse_v02_break_continue_for_and_match_or_patterns) {
+    ParseFixture fx;
+    fixture_init(
+        &fx,
+        "enum Color { Red, Green, Blue }\n"
+        "fn loops(arr: [i32; 4], c: Color) -> i32 {\n"
+        "    var acc: i32 = 0;\n"
+        "    for i in 0..10 {\n"
+        "        if i == 2 { continue; }\n"
+        "        if i == 7 { break; }\n"
+        "        acc = acc + i;\n"
+        "    }\n"
+        "    for item in arr {\n"
+        "        acc = acc + item;\n"
+        "    }\n"
+        "    let bonus: i32 = match acc {\n"
+        "        1 | 2 | 3 => 10,\n"
+        "        _ => 20,\n"
+        "    };\n"
+        "    let cval: i32 = match c {\n"
+        "        Color::Red | Color::Blue => 1,\n"
+        "        Color::Green => 2,\n"
+        "    };\n"
+        "    return acc + bonus + cval;\n"
+        "}\n");
+
+    AstModule *mod = parser_parse_module(&fx.parser);
+    ASSERT_NOT_NULL(mod);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+
+    char buf[4096];
+    ast_dump_module(mod, &fx.interner, buf, sizeof(buf));
+    ASSERT_STR_CONTAINS(buf, "(for i (range 0 10)");
+    ASSERT_STR_CONTAINS(buf, "(continue)");
+    ASSERT_STR_CONTAINS(buf, "(break)");
+    ASSERT_STR_CONTAINS(buf, "(for item arr");
+    ASSERT_STR_CONTAINS(buf, "(arm (or 1 2 3) 10)");
+    ASSERT_STR_CONTAINS(buf, "(arm _ 20)");
+    ASSERT_STR_CONTAINS(buf, "(arm (or Color::Red Color::Blue) 1)");
+
+    fixture_free(&fx);
+}
+
+TEST(test_parse_v02_slices_and_subslicing) {
+    ParseFixture fx;
+    fixture_init(
+        &fx,
+        "fn slice_ops<'a>(a: &'a [i32], b: &mut [u8], s: &str) -> &'a [i32] {\n"
+        "    let x = a[1..3];\n"
+        "    let y = b[..2];\n"
+        "    let z = s[1..];\n"
+        "    let w = &a[..];\n"
+        "    return x;\n"
+        "}\n");
+
+    AstModule *mod = parser_parse_module(&fx.parser);
+    ASSERT_NOT_NULL(mod);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+
+    char buf[4096];
+    ast_dump_module(mod, &fx.interner, buf, sizeof(buf));
+    ASSERT_STR_CONTAINS(buf, "(a (&'a (slice i32)))");
+    ASSERT_STR_CONTAINS(buf, "(b (&mut (slice u8)))");
+    ASSERT_STR_CONTAINS(buf, "(s (& str))");
+    ASSERT_STR_CONTAINS(buf, "(slice a 1 3)");
+    ASSERT_STR_CONTAINS(buf, "(slice b _ 2)");
+    ASSERT_STR_CONTAINS(buf, "(slice s 1 _)");
+    ASSERT_STR_CONTAINS(buf, "(& (slice a _ _))");
+
+    fixture_free(&fx);
+}
+
+TEST(test_parse_v02_unsafe_fn_and_blocks) {
+    ParseFixture fx;
+    fixture_init(
+        &fx,
+        "unsafe fn write_at(p: *mut i32, idx: usize, v: i32) {\n"
+        "    *p.add(idx) = v;\n"
+        "}\n"
+        "fn safe_caller(p: *mut i32) -> i32 {\n"
+        "    unsafe { write_at(p, 0, 42); }\n"
+        "    let x: i32 = unsafe { *p };\n"
+        "    return x;\n"
+        "}\n");
+
+    AstModule *mod = parser_parse_module(&fx.parser);
+    ASSERT_NOT_NULL(mod);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+
+    char buf[4096];
+    ast_dump_module(mod, &fx.interner, buf, sizeof(buf));
+    ASSERT_STR_CONTAINS(buf, "(unsafe fn write_at");
+    ASSERT_STR_CONTAINS(buf, "(unsafe (block");
+
+    fixture_free(&fx);
+}
+
+TEST(test_parse_v02_mod_pub_use_and_qualified_paths) {
+    ParseFixture fx;
+    fixture_init(
+        &fx,
+        "mod math;\n"
+        "pub mod util;\n"
+        "use math::add;\n"
+        "pub use util::{Point, Helper};\n"
+        "pub const LIMIT: i32 = 10;\n"
+        "pub struct Box {\n"
+        "    pub x: i32,\n"
+        "    secret: i32,\n"
+        "}\n"
+        "impl Box {\n"
+        "    pub fn get(&self) -> i32 { return self.x; }\n"
+        "    fn raw(&self) -> i32 { return self.secret; }\n"
+        "}\n"
+        "pub fn make(p: util::Point) -> util::Point {\n"
+        "    return util::Point { x: p.x, y: p.y };\n"
+        "}\n");
+
+    AstModule *mod = parser_parse_module(&fx.parser);
+    ASSERT_NOT_NULL(mod);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+
+    char buf[4096];
+    ast_dump_module(mod, &fx.interner, buf, sizeof(buf));
+    ASSERT_STR_CONTAINS(buf, "(mod math)");
+    ASSERT_STR_CONTAINS(buf, "(pub mod util)");
+    ASSERT_STR_CONTAINS(buf, "(use math::add)");
+    ASSERT_STR_CONTAINS(buf, "(pub use util::{Point, Helper})");
+    ASSERT_STR_CONTAINS(buf, "(pub const LIMIT i32 10)");
+    ASSERT_STR_CONTAINS(buf, "(pub struct Box");
+    ASSERT_STR_CONTAINS(buf, "(pub x i32)");
+    ASSERT_STR_CONTAINS(buf, "(pub fn get");
+    ASSERT_STR_CONTAINS(buf, "(pub fn make");
+
+    fixture_free(&fx);
+}
+
 int main(void) {
     RUN_TEST(test_parse_pratt_precedence_and_associativity);
     RUN_TEST(test_parse_extern_c_and_pointer_types);
@@ -513,5 +685,10 @@ int main(void) {
     RUN_TEST(test_parse_m4_comptime_params_blocks_if_assert_and_anon_struct_golden);
     RUN_TEST(test_parse_m4_comptime_type_arg_and_should_fail);
     RUN_TEST(test_parse_m5_trait_impl_for_and_dyn_type_golden);
+    RUN_TEST(test_parse_v02_bitwise_casts_const_static_and_nested_generics);
+    RUN_TEST(test_parse_v02_break_continue_for_and_match_or_patterns);
+    RUN_TEST(test_parse_v02_slices_and_subslicing);
+    RUN_TEST(test_parse_v02_unsafe_fn_and_blocks);
+    RUN_TEST(test_parse_v02_mod_pub_use_and_qualified_paths);
     return TEST_REPORT("parser");
 }
