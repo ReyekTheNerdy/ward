@@ -428,6 +428,70 @@ TEST(test_module_reexport_private_submodule_traits_and_enums) {
     (void)ward_plat_rm_rf(tmp);
 }
 
+TEST(test_module_scroll_root_prefix_and_reject_crate) {
+    char tmp[512];
+    ASSERT_EQ_INT(ward_plat_mkdtemp("ward_mod_scr_", tmp, sizeof(tmp)), 0);
+
+    char sub_dir[544];
+    (void)snprintf(sub_dir, sizeof(sub_dir), "%s/sub", tmp);
+    ASSERT_EQ_INT(ward_plat_mkdir(sub_dir), 0);
+
+    char p[640];
+    /* util.wd: sibling module */
+    (void)snprintf(p, sizeof(p), "%s/util.wd", tmp);
+    ASSERT_TRUE(write_text(
+        p,
+        "fn secret() -> i32 { return 99; }\n"
+        "pub fn add(a: i32, b: i32) -> i32 { return a + b; }\n"));
+
+    /* sub/mod.wd: imports via `scroll::` and calls `scroll::ROOT_BIAS` */
+    char sub_p[640];
+    (void)snprintf(sub_p, sizeof(sub_p), "%s/mod.wd", sub_dir);
+    ASSERT_TRUE(write_text(
+        sub_p,
+        "use scroll::util::add;\n"
+        "pub fn run(x: i32) -> i32 {\n"
+        "    return add(x, scroll::ROOT_BIAS);\n"
+        "}\n"));
+
+    /* main.wd */
+    char main_p[640];
+    (void)snprintf(main_p, sizeof(main_p), "%s/main.wd", tmp);
+    ASSERT_TRUE(write_text(
+        main_p,
+        "mod util;\n"
+        "mod sub;\n"
+        "pub const ROOT_BIAS: i32 = 10;\n"
+        "fn main() -> i32 {\n"
+        "    return sub::run(32);\n"
+        "}\n"));
+
+    char err_buf[4096];
+    bool ok = compile_to_c(main_p, NULL, 0, err_buf, sizeof(err_buf));
+    if (!ok) {
+        fprintf(stderr, "scroll:: prefix test failed:\n%s\n", err_buf);
+    }
+    ASSERT_TRUE(ok);
+
+    /* `crate::` must NOT be recognized as root prefix (must fail E0302) */
+    ASSERT_TRUE(write_text(
+        sub_p,
+        "use crate::util::add;\n"
+        "pub fn run(x: i32) -> i32 { return add(x, 1); }\n"));
+    ASSERT_FALSE(compile_to_c(main_p, NULL, 0, err_buf, sizeof(err_buf)));
+    ASSERT_STR_CONTAINS(err_buf, "E0302");
+
+    /* Sibling private item via `scroll::util::secret` must still fail E0311 */
+    ASSERT_TRUE(write_text(
+        sub_p,
+        "use scroll::util::secret;\n"
+        "pub fn run(x: i32) -> i32 { return x + secret(); }\n"));
+    ASSERT_FALSE(compile_to_c(main_p, NULL, 0, err_buf, sizeof(err_buf)));
+    ASSERT_STR_CONTAINS(err_buf, "E0311");
+
+    (void)ward_plat_rm_rf(tmp);
+}
+
 int main(void) {
     RUN_TEST(test_module_load_mangling_use_and_nested_mod_wd);
     RUN_TEST(test_module_should_fail_private_item_access);
@@ -435,5 +499,6 @@ int main(void) {
     RUN_TEST(test_module_should_fail_missing_and_circular);
     RUN_TEST(test_module_comptime_generic_struct_visibility_and_extern_dedup);
     RUN_TEST(test_module_reexport_private_submodule_traits_and_enums);
+    RUN_TEST(test_module_scroll_root_prefix_and_reject_crate);
     return TEST_REPORT("module");
 }

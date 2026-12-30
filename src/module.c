@@ -58,7 +58,7 @@ typedef struct ModLoader {
     DiagBag *diags;
 
     SymId sym_super;
-    SymId sym_crate;
+    SymId sym_scroll;
 
     ModDef **mods;
     size_t mod_count;
@@ -462,12 +462,28 @@ static uint32_t load_module_rec(ModLoader *ld, const char *file_path,
     return m->id;
 }
 
+static bool mod_is_ancestor_or_self(const ModLoader *ld, uint32_t ancestor_id,
+                                    uint32_t mod_id) {
+    uint32_t cur = mod_id;
+    while (cur != 0) {
+        if (cur == ancestor_id) {
+            return true;
+        }
+        const ModDef *m = get_mod(ld, cur);
+        if (m == NULL) {
+            break;
+        }
+        cur = m->parent_id;
+    }
+    return false;
+}
+
 static bool seg_starts_module_in(const ModLoader *ld, const ModDef *from,
                                  SymId seg) {
     if (seg == ld->sym_super && from->parent_id != 0) {
         return true;
     }
-    if (seg == ld->sym_crate) {
+    if (seg == ld->sym_scroll) {
         return true;
     }
     return mod_find_child(from, seg) != NULL;
@@ -488,7 +504,7 @@ static ModDef *resolve_mod_path(ModLoader *ld, const ModDef *from,
             cur = get_mod(ld, cur->parent_id);
             continue;
         }
-        if (i == 0 && s == ld->sym_crate) {
+        if (i == 0 && s == ld->sym_scroll) {
             cur = get_mod(ld, 1);
             continue;
         }
@@ -498,7 +514,7 @@ static ModDef *resolve_mod_path(ModLoader *ld, const ModDef *from,
                        interner_cstr(ld->interner, s));
             return NULL;
         }
-        if (!ch->is_pub && cur->id != from->id) {
+        if (!ch->is_pub && !mod_is_ancestor_or_self(ld, cur->id, from->id)) {
             diag_error(ld->diags, "E0311", spans[i], "module '%s' is private",
                        interner_cstr(ld->interner, s));
             return NULL;
@@ -522,7 +538,7 @@ static const ModExport *resolve_item_in_target(ModLoader *ld,
                    interner_cstr(ld->interner, item_name), mname);
         return NULL;
     }
-    if (!exp->is_pub && target->id != from->id) {
+    if (!exp->is_pub && !mod_is_ancestor_or_self(ld, target->id, from->id)) {
         const char *mname = target->name != SYM_INVALID
                                 ? interner_cstr(ld->interner, target->name)
                                 : "root";
@@ -771,7 +787,7 @@ static void rw_path_expr(RewriteCtx *rc, AstExpr *e) {
                 idx++;
                 continue;
             }
-            if (idx == 0 && s == rc->ld->sym_crate) {
+            if (idx == 0 && s == rc->ld->sym_scroll) {
                 cur = get_mod(rc->ld, 1);
                 idx++;
                 continue;
@@ -780,7 +796,8 @@ static void rw_path_expr(RewriteCtx *rc, AstExpr *e) {
             if (ch == NULL) {
                 break;
             }
-            if (!ch->is_pub && cur->id != rc->mod->id) {
+            if (!ch->is_pub &&
+                !mod_is_ancestor_or_self(rc->ld, cur->id, rc->mod->id)) {
                 diag_error(rc->ld->diags, "E0311", spans[idx],
                            "module '%s' is private",
                            interner_cstr(rc->ld->interner, s));
@@ -1120,7 +1137,7 @@ AstModule *module_load_root(const char *root_file_path, SourceMap *sm,
     ld.interner = interner;
     ld.diags = diags;
     ld.sym_super = interner_intern_cstr(interner, "super");
-    ld.sym_crate = interner_intern_cstr(interner, "crate");
+    ld.sym_scroll = interner_intern_cstr(interner, "scroll");
 
     uint32_t root_id = load_module_rec(
         &ld, root_file_path, SYM_INVALID, 0, "", true,
