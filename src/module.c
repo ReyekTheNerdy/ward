@@ -630,11 +630,27 @@ static void resolve_uses_postorder(ModLoader *ld, ModDef *m) {
             if (exp == NULL) {
                 continue;
             }
-            mod_add_import(ld->arena, m, item->use_names[k],
-                           exp->canonical_name, exp->kind);
+            SymId local_name = (item->use_aliases != NULL &&
+                                item->use_aliases[k] != SYM_INVALID)
+                                   ? item->use_aliases[k]
+                                   : item->use_names[k];
+            Span local_span = (item->use_aliases != NULL &&
+                               item->use_aliases[k] != SYM_INVALID)
+                                  ? item->use_alias_spans[k]
+                                  : item->use_name_spans[k];
+            const ModImport *prev_imp = mod_find_import(m, local_name);
+            if (prev_imp != NULL &&
+                prev_imp->canonical_name != exp->canonical_name) {
+                diag_error(ld->diags, "E0301", local_span,
+                           "duplicate import '%s'; use 'as' to rename",
+                           interner_cstr(ld->interner, local_name));
+                continue;
+            }
+            mod_add_import(ld->arena, m, local_name, exp->canonical_name,
+                           exp->kind);
             if (item->is_pub) {
-                mod_add_export(ld->arena, m, item->use_names[k],
-                               exp->canonical_name, true, exp->kind);
+                mod_add_export(ld->arena, m, local_name, exp->canonical_name,
+                               true, exp->kind);
             }
         }
     }
@@ -775,6 +791,12 @@ static void rw_type(RewriteCtx *rc, AstType *ty) {
                 rw_resolve_unqualified(rc, ty->as.dyn.trait_name);
         }
         return;
+    case AST_TYPE_FN_PTR:
+        for (size_t i = 0; i < ty->as.fn_ptr.param_count; i++) {
+            rw_type(rc, ty->as.fn_ptr.param_types[i]);
+        }
+        rw_type(rc, ty->as.fn_ptr.ret_type);
+        return;
     }
 }
 
@@ -914,6 +936,9 @@ static void rw_expr(RewriteCtx *rc, AstExpr *e) {
     }
     switch (e->kind) {
     case AST_EXPR_INT_LIT:
+    case AST_EXPR_FLOAT_LIT:
+    case AST_EXPR_CHAR_LIT:
+    case AST_EXPR_BYTE_LIT:
     case AST_EXPR_BOOL_LIT:
     case AST_EXPR_STR_LIT:
     case AST_EXPR_UNIT_LIT:
@@ -1019,6 +1044,11 @@ static void rw_expr(RewriteCtx *rc, AstExpr *e) {
     case AST_EXPR_ARRAY_REPEAT:
         rw_expr(rc, e->as.array_repeat.elem);
         rw_expr(rc, e->as.array_repeat.len_expr);
+        return;
+    case AST_EXPR_ARRAY_LIT:
+        for (size_t i = 0; i < e->as.array_lit.elem_count; i++) {
+            rw_expr(rc, e->as.array_lit.elems[i]);
+        }
         return;
     case AST_EXPR_INDEX:
         rw_expr(rc, e->as.index.base);
@@ -1217,6 +1247,14 @@ static void rewrite_module_ast(ModLoader *ld, ModDef *m) {
             }
             rw_type(&rc, item->ret_type);
             rw_expr(&rc, item->init_expr);
+            break;
+        }
+        case AST_ITEM_TYPE_ALIAS: {
+            const ModExport *exp = mod_find_export(m, item->name);
+            if (exp != NULL) {
+                item->name = exp->canonical_name;
+            }
+            rw_type(&rc, item->ret_type);
             break;
         }
         }

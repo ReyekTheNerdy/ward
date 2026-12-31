@@ -451,6 +451,103 @@ TEST(test_lex_v02_mod_pub_use_keywords) {
     fixture_free(&fx);
 }
 
+TEST(test_lex_char_byte_float_and_lifetime_disambiguation) {
+    LexFixture fx;
+    fixture_init(
+        &fx,
+        "'a 'static 'a' '\\n' '\\'' '\\x41' '\xCE\xBB' "
+        "b'a' b'\\n' b'\\x7f' b'\\0' b 0..10 3.14 1_000.25 1e5 2.5e-3");
+
+    Token t0 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(t0.kind, TOK_LIFETIME);
+    ASSERT_STREQ(interner_cstr(&fx.interner, t0.sym), "'a");
+
+    Token t1 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(t1.kind, TOK_LIFETIME);
+    ASSERT_STREQ(interner_cstr(&fx.interner, t1.sym), "'static");
+
+    Token t2 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(t2.kind, TOK_CHAR_LIT);
+    ASSERT_EQ_UINT(t2.int_val, (uint64_t)'a');
+
+    Token t3 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(t3.kind, TOK_CHAR_LIT);
+    ASSERT_EQ_UINT(t3.int_val, (uint64_t)'\n');
+
+    Token t4 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(t4.kind, TOK_CHAR_LIT);
+    ASSERT_EQ_UINT(t4.int_val, (uint64_t)'\'');
+
+    Token t5 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(t5.kind, TOK_CHAR_LIT);
+    ASSERT_EQ_UINT(t5.int_val, 0x41ULL);
+
+    Token t6 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(t6.kind, TOK_CHAR_LIT);
+    ASSERT_EQ_UINT(t6.int_val, 0x03BBULL); /* Greek small letter lambda */
+
+    Token t7 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(t7.kind, TOK_BYTE_LIT);
+    ASSERT_EQ_UINT(t7.int_val, (uint64_t)'a');
+
+    Token t8 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(t8.kind, TOK_BYTE_LIT);
+    ASSERT_EQ_UINT(t8.int_val, (uint64_t)'\n');
+
+    Token t9 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(t9.kind, TOK_BYTE_LIT);
+    ASSERT_EQ_UINT(t9.int_val, 0x7FULL);
+
+    Token t10 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(t10.kind, TOK_BYTE_LIT);
+    ASSERT_EQ_UINT(t10.int_val, 0ULL);
+
+    /* Bare `b` is still an identifier, and `0..10` is still range tokens. */
+    Token t11 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(t11.kind, TOK_IDENT);
+    ASSERT_STREQ(interner_cstr(&fx.interner, t11.sym), "b");
+
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_INT_LIT);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_DOT_DOT);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_INT_LIT);
+
+    Token f1 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(f1.kind, TOK_FLOAT_LIT);
+    ASSERT_TRUE(f1.float_val > 3.139 && f1.float_val < 3.141);
+
+    Token f2 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(f2.kind, TOK_FLOAT_LIT);
+    ASSERT_TRUE(f2.float_val == 1000.25);
+
+    Token f3 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(f3.kind, TOK_FLOAT_LIT);
+    ASSERT_TRUE(f3.float_val == 100000.0);
+
+    Token f4 = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(f4.kind, TOK_FLOAT_LIT);
+    ASSERT_TRUE(f4.float_val > 0.00249 && f4.float_val < 0.00251);
+
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_EOF);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    fixture_free(&fx);
+
+    /* Error cases: empty char, multi-char, non-ASCII byte, bad float exp */
+    fixture_init(&fx, "'' 'ab' b'\xCE\xBB' 1e+ ok");
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_ERROR);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_ERROR);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_ERROR);
+    ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_ERROR);
+    Token tok_ok = lexer_next(&fx.lexer);
+    ASSERT_EQ_INT(tok_ok.kind, TOK_IDENT);
+    ASSERT_STREQ(interner_cstr(&fx.interner, tok_ok.sym), "ok");
+    ASSERT_EQ_UINT(fx.diags.error_count, 4);
+    ASSERT_STREQ(fx.diags.items[0].code, "E0104");
+    ASSERT_STREQ(fx.diags.items[1].code, "E0104");
+    ASSERT_STREQ(fx.diags.items[2].code, "E0103");
+    ASSERT_STREQ(fx.diags.items[3].code, "E0104");
+    fixture_free(&fx);
+}
+
 int main(void) {
     RUN_TEST(test_lex_keywords_and_identifiers);
     RUN_TEST(test_lex_operators_and_punctuation);
@@ -467,5 +564,6 @@ int main(void) {
     RUN_TEST(test_lex_v02_break_continue_in_and_dot_dot);
     RUN_TEST(test_lex_v02_unsafe_keyword);
     RUN_TEST(test_lex_v02_mod_pub_use_keywords);
+    RUN_TEST(test_lex_char_byte_float_and_lifetime_disambiguation);
     return TEST_REPORT("lexer");
 }

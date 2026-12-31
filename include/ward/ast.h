@@ -32,7 +32,8 @@ typedef enum AstTypeKind {
     AST_TYPE_CALL,  /* e.g. `Pair(i32)` in type position */
     AST_TYPE_ARRAY, /* [T; N] */
     AST_TYPE_SLICE, /* [T] */
-    AST_TYPE_DYN    /* dyn Trait */
+    AST_TYPE_DYN,   /* dyn Trait */
+    AST_TYPE_FN_PTR /* [unsafe] [extern "C"] fn(T1, T2) -> R */
 } AstTypeKind;
 
 struct AstType {
@@ -84,6 +85,13 @@ struct AstType {
             SymId trait_name;
             Span trait_span;
         } dyn;
+        struct {
+            bool is_unsafe;
+            bool is_extern_c;
+            AstType **param_types;
+            size_t param_count;
+            AstType *ret_type;
+        } fn_ptr;
     } as;
 };
 
@@ -121,6 +129,8 @@ typedef enum AstPatKind {
     AST_PAT_WILDCARD = 0,
     AST_PAT_BOOL,
     AST_PAT_INT,
+    AST_PAT_CHAR,
+    AST_PAT_BYTE,
     AST_PAT_NONE,
     AST_PAT_SOME,
     AST_PAT_OK,
@@ -157,6 +167,9 @@ struct AstMatchArm {
 
 typedef enum AstExprKind {
     AST_EXPR_INT_LIT = 0,
+    AST_EXPR_FLOAT_LIT,
+    AST_EXPR_CHAR_LIT,
+    AST_EXPR_BYTE_LIT,
     AST_EXPR_BOOL_LIT,
     AST_EXPR_STR_LIT,
     AST_EXPR_UNIT_LIT,
@@ -174,6 +187,7 @@ typedef enum AstExprKind {
     AST_EXPR_TYPE_LIT,       /* Option<i32>, Result<T, E>, type in expr pos */
     AST_EXPR_STATIC_REF,     /* Comptime-promoted &'static T in .rodata */
     AST_EXPR_ARRAY_REPEAT,   /* [elem; len] */
+    AST_EXPR_ARRAY_LIT,      /* [e1, e2, ...] */
     AST_EXPR_INDEX,          /* base[index] */
     AST_EXPR_SLICE,          /* base[start..end] */
     AST_EXPR_CAST,           /* expr as Type */
@@ -192,6 +206,7 @@ struct AstExpr {
     Span span;
     union {
         uint64_t int_val;
+        double float_val;
         bool bool_val;
         SymId str_sym;
         SymId ident;
@@ -262,6 +277,10 @@ struct AstExpr {
             AstExpr *elem;
             AstExpr *len_expr;
         } array_repeat;
+        struct {
+            AstExpr **elems;
+            size_t elem_count;
+        } array_lit;
         struct {
             AstExpr *base;
             AstExpr *index;
@@ -389,6 +408,7 @@ typedef enum AstItemKind {
     AST_ITEM_IMPL,
     AST_ITEM_CONST,
     AST_ITEM_STATIC,
+    AST_ITEM_TYPE_ALIAS,
     AST_ITEM_MOD,
     AST_ITEM_USE
 } AstItemKind;
@@ -397,6 +417,7 @@ struct AstItem {
     AstItemKind kind;
     bool is_pub;
     bool is_unsafe;
+    bool is_mut; /* For AST_ITEM_STATIC (`static mut`) */
     uint32_t owner_mod_id; /* 0 = unscoped, 1 = root, >=2 = submodules */
     Span span;
     SymId name;
@@ -416,6 +437,8 @@ struct AstItem {
     size_t use_path_len;
     SymId *use_names;       /* For AST_ITEM_USE imported item names */
     Span *use_name_spans;
+    SymId *use_aliases;     /* Optional `as LocalName` per use_names[k] (SYM_INVALID if none) */
+    Span *use_alias_spans;
     size_t use_name_count;
     SymId *lifetime_params;
     Span *lifetime_param_spans;

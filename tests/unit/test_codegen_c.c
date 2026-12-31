@@ -81,7 +81,7 @@ TEST(test_codegen_mangling_extern_and_cfg_labels) {
     ASSERT_STR_CONTAINS(c_buf, "static int32_t ward_main(void);");
     ASSERT_STR_CONTAINS(c_buf, "bb0:");
     ASSERT_STR_CONTAINS(c_buf, "goto bb1;");
-    ASSERT_STR_CONTAINS(c_buf, "int main(void)");
+    ASSERT_STR_CONTAINS(c_buf, "int main(int argc, char **argv)");
     ASSERT_STR_CONTAINS(c_buf, "return (int)ward_main();");
 
     fixture_free(&fx);
@@ -563,6 +563,349 @@ TEST(test_codegen_v02_slice_fat_pointers_and_bounds_checks_golden) {
     fixture_free(&fx);
 }
 
+TEST(test_codegen_argc_argv_and_nested_ptr_const_qualifiers) {
+    CodegenFixture fx;
+    fixture_compile_to_mir(
+        &fx,
+        "fn ptr_shapes(a: *const *const u8, b: *const *mut u8, c: *mut *const u8) -> *const u8 {\n"
+        "    let _b = b;\n"
+        "    let _c = c;\n"
+        "    return unsafe { a.read() };\n"
+        "}\n"
+        "fn main(argc: i32, argv: *const *const u8) -> i32 {\n"
+        "    let p: *const u8 = ptr_shapes(argv, (0 as usize) as *const *mut u8, (0 as usize) as *mut *const u8);\n"
+        "    let _ = p;\n"
+        "    return argc;\n"
+        "}\n");
+
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_NOT_NULL(fx.mir);
+
+    char c_buf[16384];
+    size_t n = codegen_c_module(fx.mir, c_buf, sizeof(c_buf));
+    ASSERT_TRUE(n > 0);
+
+    ASSERT_STR_CONTAINS(
+        c_buf,
+        "static const uint8_t *ward_ptr_shapes("
+        "const uint8_t *const *_1, uint8_t *const *_2, const uint8_t **_3);");
+    ASSERT_STR_CONTAINS(
+        c_buf,
+        "static int32_t ward_main(int32_t _1, const uint8_t *const *_2);");
+    ASSERT_STR_CONTAINS(c_buf, "int32_t ward_argc(void)");
+    ASSERT_STR_CONTAINS(c_buf, "const uint8_t *const *ward_argv(void)");
+    ASSERT_STR_CONTAINS(c_buf, "int main(int argc, char **argv)");
+    ASSERT_STR_CONTAINS(
+        c_buf,
+        "return (int)ward_main((int32_t)argc, (const uint8_t *const *)argv);");
+
+    /* Verify strict C11 compilation with -Wall -Wextra -Werror -Wpedantic */
+    char dir_tmpl[] = "/tmp/ward_cg_argv_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    ASSERT_NOT_NULL(dir);
+
+    char c_path[256];
+    char bin_path[256];
+    snprintf(c_path, sizeof(c_path), "%s/out.c", dir);
+    snprintf(bin_path, sizeof(bin_path), "%s/out_bin", dir);
+
+    FILE *f = fopen(c_path, "w");
+    ASSERT_NOT_NULL(f);
+    fputs(c_buf, f);
+    fclose(f);
+
+    char cc_err[1024];
+    int cc_rc =
+        ward_cc_compile_c11(NULL, c_path, bin_path, cc_err, sizeof(cc_err));
+    if (cc_rc != 0) {
+        fprintf(stderr, "cc failed:\n%s\nC source:\n%s\n", cc_err, c_buf);
+    }
+    ASSERT_EQ_INT(cc_rc, 0);
+
+    int exit_code = -1;
+    ASSERT_EQ_INT(ward_exec_binary(bin_path, &exit_code), 0);
+    ASSERT_EQ_INT(exit_code, 1);
+
+    unlink(c_path);
+    unlink(bin_path);
+    rmdir(dir);
+    fixture_free(&fx);
+}
+
+TEST(test_codegen_static_mut_scalars_arrays_structs_and_ptrs) {
+    CodegenFixture fx;
+    fixture_compile_to_mir(
+        &fx,
+        "struct State { count: i32 }\n"
+        "static LIMIT: i32 = 10;\n"
+        "static mut COUNTER: i32 = 0;\n"
+        "static mut HEAP: [u8; 16] = [0; 16];\n"
+        "static mut PTR: *mut u8 = (0 as usize) as *mut u8;\n"
+        "static mut STATE: State = State { count: 2 };\n"
+        "fn add_counter(n: i32) {\n"
+        "    unsafe {\n"
+        "        COUNTER = COUNTER + n;\n"
+        "        STATE.count = STATE.count + n;\n"
+        "    }\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    add_counter(10);\n"
+        "    unsafe {\n"
+        "        HEAP[3] = 20;\n"
+        "        PTR = (&mut HEAP[3]) as *mut u8;\n"
+        "        let v: i32 = (*PTR) as i32;\n"
+        "        return COUNTER + STATE.count + v - LIMIT;\n"
+        "    }\n"
+        "}\n");
+
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_NOT_NULL(fx.mir);
+
+    char c_buf[16384];
+    size_t n = codegen_c_module(fx.mir, c_buf, sizeof(c_buf));
+    ASSERT_TRUE(n > 0);
+
+    ASSERT_STR_CONTAINS(c_buf, "static const int32_t ward_static_LIMIT = 10;");
+    ASSERT_STR_CONTAINS(c_buf, "static int32_t ward_static_COUNTER = 0;");
+    ASSERT_STR_CONTAINS(c_buf, "static ward_arr_16_u8_t ward_static_HEAP = {0};");
+    ASSERT_STR_CONTAINS(c_buf, "static uint8_t *ward_static_PTR = NULL;");
+    ASSERT_STR_CONTAINS(
+        c_buf, "static ward_struct_State ward_static_STATE = { .count = 2 };");
+
+    char dir_tmpl[] = "/tmp/ward_cg_smut_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    ASSERT_NOT_NULL(dir);
+
+    char c_path[256];
+    char bin_path[256];
+    snprintf(c_path, sizeof(c_path), "%s/out.c", dir);
+    snprintf(bin_path, sizeof(bin_path), "%s/out_bin", dir);
+
+    FILE *f = fopen(c_path, "w");
+    ASSERT_NOT_NULL(f);
+    fputs(c_buf, f);
+    fclose(f);
+
+    char cc_err[1024];
+    int cc_rc =
+        ward_cc_compile_c11(NULL, c_path, bin_path, cc_err, sizeof(cc_err));
+    if (cc_rc != 0) {
+        fprintf(stderr, "cc failed:\n%s\nC source:\n%s\n", cc_err, c_buf);
+    }
+    ASSERT_EQ_INT(cc_rc, 0);
+
+    int exit_code = -1;
+    ASSERT_EQ_INT(ward_exec_binary(bin_path, &exit_code), 0);
+    ASSERT_EQ_INT(exit_code, 32);
+
+    unlink(c_path);
+    unlink(bin_path);
+    rmdir(dir);
+    fixture_free(&fx);
+}
+
+TEST(test_codegen_fn_ptr_typedef_npo_and_static_hook_runtime) {
+    CodegenFixture fx;
+    fixture_compile_to_mir(
+        &fx,
+        "fn inc(x: i32) -> i32 { return x + 1; }\n"
+        "fn mul2(x: i32) -> i32 { return x * 2; }\n"
+        "static mut HOOK: fn(i32) -> i32 = inc;\n"
+        "static mut OPT_HOOK: Option<fn(i32) -> i32> = None;\n"
+        "fn apply(f: fn(i32) -> i32, x: i32) -> i32 { return f(x); }\n"
+        "fn main() -> i32 {\n"
+        "    unsafe {\n"
+        "        let a: i32 = apply(HOOK, 10);\n"
+        "        OPT_HOOK = Some(mul2);\n"
+        "        let b: i32 = match OPT_HOOK {\n"
+        "            Some(cb) => cb(a),\n"
+        "            None => 0,\n"
+        "        };\n"
+        "        return b;\n"
+        "    }\n"
+        "}\n");
+
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_NOT_NULL(fx.mir);
+
+    char c_buf[16384];
+    size_t n = codegen_c_module(fx.mir, c_buf, sizeof(c_buf));
+    ASSERT_TRUE(n > 0);
+
+    ASSERT_STR_CONTAINS(c_buf, "typedef int32_t (*ward_fn_");
+    ASSERT_STR_CONTAINS(c_buf, "ward_static_HOOK = ward_inc;");
+    ASSERT_STR_CONTAINS(c_buf, "ward_static_OPT_HOOK = NULL;");
+
+    char dir_tmpl[] = "/tmp/ward_cg_fnptr_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    ASSERT_NOT_NULL(dir);
+
+    char c_path[256];
+    char bin_path[256];
+    snprintf(c_path, sizeof(c_path), "%s/out.c", dir);
+    snprintf(bin_path, sizeof(bin_path), "%s/out_bin", dir);
+
+    FILE *f = fopen(c_path, "w");
+    ASSERT_NOT_NULL(f);
+    fputs(c_buf, f);
+    fclose(f);
+
+    char cc_err[1024];
+    int cc_rc =
+        ward_cc_compile_c11(NULL, c_path, bin_path, cc_err, sizeof(cc_err));
+    if (cc_rc != 0) {
+        fprintf(stderr, "cc failed:\n%s\nC source:\n%s\n", cc_err, c_buf);
+    }
+    ASSERT_EQ_INT(cc_rc, 0);
+
+    int exit_code = -1;
+    ASSERT_EQ_INT(ward_exec_binary(bin_path, &exit_code), 0);
+    ASSERT_EQ_INT(exit_code, 22);
+
+    unlink(c_path);
+    unlink(bin_path);
+    rmdir(dir);
+    fixture_free(&fx);
+}
+
+TEST(test_codegen_new_primitives_floats_chars_and_bytes_runtime) {
+    CodegenFixture fx;
+    fixture_compile_to_mir(
+        &fx,
+        "extern \"C\" struct Metrics {\n"
+        "    delta: i8,\n"
+        "    offset: i16,\n"
+        "    code_unit: u16,\n"
+        "    scale: f32,\n"
+        "    total: f64,\n"
+        "}\n"
+        "static BASE: f64 = 1.5;\n"
+        "fn main() -> i32 {\n"
+        "    let m = Metrics {\n"
+        "        delta: -4,\n"
+        "        offset: -1000,\n"
+        "        code_unit: 'A',\n"
+        "        scale: 2.5,\n"
+        "        total: BASE + 3.5,\n"
+        "    };\n"
+        "    let nl: u8 = b'\\n';\n"
+        "    let scaled: f64 = (m.scale as f64) * 4.0 + m.total;\n"
+        "    let res: i32 = (scaled as i32) + (m.delta as i32) + (nl as i32) +\n"
+        "                   ((m.code_unit - 'A') as i32) +\n"
+        "                   ((m.offset + 1000) as i32);\n"
+        "    return res;\n"
+        "}\n");
+
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_NOT_NULL(fx.mir);
+
+    char c_buf[16384];
+    size_t n = codegen_c_module(fx.mir, c_buf, sizeof(c_buf));
+    ASSERT_TRUE(n > 0);
+
+    ASSERT_STR_CONTAINS(c_buf, "int8_t delta;");
+    ASSERT_STR_CONTAINS(c_buf, "int16_t offset;");
+    ASSERT_STR_CONTAINS(c_buf, "uint16_t code_unit;");
+    ASSERT_STR_CONTAINS(c_buf, "float scale;");
+    ASSERT_STR_CONTAINS(c_buf, "double total;");
+
+    char dir_tmpl[] = "/tmp/ward_cg_prim_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    ASSERT_NOT_NULL(dir);
+
+    char c_path[256];
+    char bin_path[256];
+    snprintf(c_path, sizeof(c_path), "%s/out.c", dir);
+    snprintf(bin_path, sizeof(bin_path), "%s/out_bin", dir);
+
+    FILE *f = fopen(c_path, "w");
+    ASSERT_NOT_NULL(f);
+    fputs(c_buf, f);
+    fclose(f);
+
+    char cc_err[1024];
+    int cc_rc =
+        ward_cc_compile_c11(NULL, c_path, bin_path, cc_err, sizeof(cc_err));
+    if (cc_rc != 0) {
+        fprintf(stderr, "cc failed:\n%s\nC source:\n%s\n", cc_err, c_buf);
+    }
+    ASSERT_EQ_INT(cc_rc, 0);
+
+    int exit_code = -1;
+    ASSERT_EQ_INT(ward_exec_binary(bin_path, &exit_code), 0);
+    /* scaled = 2.5*4.0 + 5.0 = 15.0; 15 + (-4) + 10 + 0 + 0 = 21 */
+    ASSERT_EQ_INT(exit_code, 21);
+
+    unlink(c_path);
+    unlink(bin_path);
+    rmdir(dir);
+    fixture_free(&fx);
+}
+
+TEST(test_codegen_explicit_array_literals_and_static_lut_runtime) {
+    CodegenFixture fx;
+    fixture_compile_to_mir(
+        &fx,
+        "static HEX: [u8; 16] = [\n"
+        "    b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7',\n"
+        "    b'8', b'9', b'a', b'b', b'c', b'd', b'e', b'f',\n"
+        "];\n"
+        "const WEIGHTS: [i32; 3] = [2, 3, 5];\n"
+        "fn main() -> i32 {\n"
+        "    let vals: [i32; 3] = [4, 5, 6];\n"
+        "    let empty: [i32; 0] = [];\n"
+        "    let _s: &[i32] = &empty;\n"
+        "    var acc: i32 = 0;\n"
+        "    for i in 0..3 as usize {\n"
+        "        acc = acc + vals[i] * WEIGHTS[i];\n"
+        "    }\n"
+        "    // acc = 8 + 15 + 30 = 53; HEX[10] = 'a' (97) -> 97 - 53 = 44\n"
+        "    let h: i32 = HEX[10] as i32;\n"
+        "    return h - acc;\n"
+        "}\n");
+
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_NOT_NULL(fx.mir);
+
+    char c_buf[16384];
+    size_t n = codegen_c_module(fx.mir, c_buf, sizeof(c_buf));
+    ASSERT_TRUE(n > 0);
+
+    ASSERT_STR_CONTAINS(c_buf, "static const ward_arr_16_u8_t ward_static_HEX = { .data = {");
+    ASSERT_STR_CONTAINS(c_buf, "(ward_arr_3_i32_t){ .data = { 4, 5, 6 } }");
+
+    char dir_tmpl[] = "/tmp/ward_cg_arrlit_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    ASSERT_NOT_NULL(dir);
+
+    char c_path[256];
+    char bin_path[256];
+    snprintf(c_path, sizeof(c_path), "%s/out.c", dir);
+    snprintf(bin_path, sizeof(bin_path), "%s/out_bin", dir);
+
+    FILE *f = fopen(c_path, "w");
+    ASSERT_NOT_NULL(f);
+    fputs(c_buf, f);
+    fclose(f);
+
+    char cc_err[1024];
+    int cc_rc =
+        ward_cc_compile_c11(NULL, c_path, bin_path, cc_err, sizeof(cc_err));
+    if (cc_rc != 0) {
+        fprintf(stderr, "cc failed:\n%s\nC source:\n%s\n", cc_err, c_buf);
+    }
+    ASSERT_EQ_INT(cc_rc, 0);
+
+    int exit_code = -1;
+    ASSERT_EQ_INT(ward_exec_binary(bin_path, &exit_code), 0);
+    ASSERT_EQ_INT(exit_code, 44);
+
+    unlink(c_path);
+    unlink(bin_path);
+    rmdir(dir);
+    fixture_free(&fx);
+}
+
 int main(void) {
     RUN_TEST(test_codegen_mangling_extern_and_cfg_labels);
     RUN_TEST(test_codegen_compiles_and_executes_while_sum);
@@ -572,5 +915,10 @@ int main(void) {
     RUN_TEST(test_codegen_option_npo_and_zst_result_golden_and_static_assert);
     RUN_TEST(test_codegen_match_if_let_and_try_runtime);
     RUN_TEST(test_codegen_v02_slice_fat_pointers_and_bounds_checks_golden);
+    RUN_TEST(test_codegen_argc_argv_and_nested_ptr_const_qualifiers);
+    RUN_TEST(test_codegen_static_mut_scalars_arrays_structs_and_ptrs);
+    RUN_TEST(test_codegen_fn_ptr_typedef_npo_and_static_hook_runtime);
+    RUN_TEST(test_codegen_new_primitives_floats_chars_and_bytes_runtime);
+    RUN_TEST(test_codegen_explicit_array_literals_and_static_lut_runtime);
     return TEST_REPORT("codegen_c");
 }

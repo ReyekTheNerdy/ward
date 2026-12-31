@@ -1,6 +1,9 @@
 #include "ward/lexer.h"
 
+#include <errno.h>
+#include <math.h>
 #include <stdbool.h>
+#include <stdlib.h>
 #include <string.h>
 
 static bool is_ident_start(char c) {
@@ -15,6 +18,19 @@ static bool is_digit(char c) {
     return c >= '0' && c <= '9';
 }
 
+static int hex_digit_val(char c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return 10 + (c - 'a');
+    }
+    if (c >= 'A' && c <= 'F') {
+        return 10 + (c - 'A');
+    }
+    return -1;
+}
+
 static Token make_token(TokenKind kind, FileId file_id, size_t start,
                         size_t end) {
     Token tok;
@@ -22,6 +38,7 @@ static Token make_token(TokenKind kind, FileId file_id, size_t start,
     tok.span = span_make(file_id, (uint32_t)start, (uint32_t)(end - start));
     tok.sym = SYM_INVALID;
     tok.int_val = 0;
+    tok.float_val = 0.0;
     return tok;
 }
 
@@ -170,7 +187,7 @@ static Token lex_ident_or_keyword(Lexer *lexer) {
     return tok;
 }
 
-static Token lex_int(Lexer *lexer) {
+static Token lex_number(Lexer *lexer) {
     size_t start = lexer->pos;
     uint64_t val = 0;
     uint64_t base = 10;
@@ -218,6 +235,84 @@ static Token lex_int(Lexer *lexer) {
         lexer->pos++;
     }
 
+    if (base == 10) {
+        bool is_float = false;
+        if (lexer->pos < lexer->len && lexer->src[lexer->pos] == '.' &&
+            lexer->pos + 1 < lexer->len &&
+            is_digit(lexer->src[lexer->pos + 1])) {
+            is_float = true;
+            lexer->pos++; /* consume '.' */
+            while (lexer->pos < lexer->len &&
+                   (is_digit(lexer->src[lexer->pos]) ||
+                    lexer->src[lexer->pos] == '_')) {
+                lexer->pos++;
+            }
+        }
+        if (lexer->pos < lexer->len &&
+            (lexer->src[lexer->pos] == 'e' || lexer->src[lexer->pos] == 'E')) {
+            is_float = true;
+            lexer->pos++;
+            if (lexer->pos < lexer->len &&
+                (lexer->src[lexer->pos] == '+' ||
+                 lexer->src[lexer->pos] == '-')) {
+                lexer->pos++;
+            }
+            size_t exp_digits = 0;
+            while (lexer->pos < lexer->len) {
+                char ec = lexer->src[lexer->pos];
+                if (is_digit(ec)) {
+                    exp_digits++;
+                    lexer->pos++;
+                } else if (ec == '_' && exp_digits > 0) {
+                    lexer->pos++;
+                } else {
+                    break;
+                }
+            }
+            if (exp_digits == 0) {
+                Span span = span_make(lexer->file_id, (uint32_t)start,
+                                      (uint32_t)(lexer->pos - start));
+                diag_error(lexer->diags, "E0104", span,
+                           "expected digits in floating-point exponent");
+                return make_token(TOK_ERROR, lexer->file_id, start, lexer->pos);
+            }
+        }
+        if (is_float) {
+            size_t raw_len = lexer->pos - start;
+            char stack_buf[256];
+            char *buf = stack_buf;
+            if (raw_len + 1 > sizeof(stack_buf)) {
+                buf = arena_alloc_aligned(lexer->arena, raw_len + 1, 1);
+                if (buf == NULL) {
+                    return make_token(TOK_ERROR, lexer->file_id, start,
+                                      lexer->pos);
+                }
+            }
+            size_t out_len = 0;
+            for (size_t i = start; i < lexer->pos; i++) {
+                if (lexer->src[i] != '_') {
+                    buf[out_len++] = lexer->src[i];
+                }
+            }
+            buf[out_len] = '\0';
+            errno = 0;
+            char *endp = NULL;
+            double dv = strtod(buf, &endp);
+            if (endp != buf + out_len ||
+                (errno == ERANGE && (dv == HUGE_VAL || dv == -HUGE_VAL))) {
+                Span span = span_make(lexer->file_id, (uint32_t)start,
+                                      (uint32_t)(lexer->pos - start));
+                diag_error(lexer->diags, "E0104", span,
+                           "floating-point literal overflow");
+                return make_token(TOK_ERROR, lexer->file_id, start, lexer->pos);
+            }
+            Token tok =
+                make_token(TOK_FLOAT_LIT, lexer->file_id, start, lexer->pos);
+            tok.float_val = dv;
+            return tok;
+        }
+    }
+
     if (base != 10 && digits == 0) {
         Span span = span_make(lexer->file_id, (uint32_t)start,
                               (uint32_t)(lexer->pos - start));
@@ -236,6 +331,238 @@ static Token lex_int(Lexer *lexer) {
     Token tok = make_token(TOK_INT_LIT, lexer->file_id, start, lexer->pos);
     tok.int_val = val;
     return tok;
+}
+
+static bool decode_escape(Lexer *lexer, size_t *io_pos, uint32_t *out_val) {
+    size_t esc_start = *io_pos;
+    if (esc_start + 1 >= lexer->len) {
+        return false;
+    }
+    char esc = lexer->src[esc_start + 1];
+    switch (esc) {
+    case 'n':
+        *out_val = (uint32_t)'\n';
+        *io_pos = esc_start + 2;
+        return true;
+    case 't':
+        *out_val = (uint32_t)'\t';
+        *io_pos = esc_start + 2;
+        return true;
+    case 'r':
+        *out_val = (uint32_t)'\r';
+        *io_pos = esc_start + 2;
+        return true;
+    case '\\':
+        *out_val = (uint32_t)'\\';
+        *io_pos = esc_start + 2;
+        return true;
+    case '"':
+        *out_val = (uint32_t)'"';
+        *io_pos = esc_start + 2;
+        return true;
+    case '\'':
+        *out_val = (uint32_t)'\'';
+        *io_pos = esc_start + 2;
+        return true;
+    case '0':
+        *out_val = 0u;
+        *io_pos = esc_start + 2;
+        return true;
+    case 'x': {
+        if (esc_start + 3 < lexer->len) {
+            int h1 = hex_digit_val(lexer->src[esc_start + 2]);
+            int h2 = hex_digit_val(lexer->src[esc_start + 3]);
+            if (h1 >= 0 && h2 >= 0) {
+                *out_val = (uint32_t)((h1 << 4) | h2);
+                *io_pos = esc_start + 4;
+                return true;
+            }
+        }
+        Span esc_span = span_make(lexer->file_id, (uint32_t)esc_start, 2);
+        diag_error(lexer->diags, "E0103", esc_span,
+                   "invalid hex escape sequence '\\x'");
+        *io_pos = esc_start + 2;
+        return false;
+    }
+    default: {
+        Span esc_span = span_make(lexer->file_id, (uint32_t)esc_start, 2);
+        diag_error(lexer->diags, "E0103", esc_span,
+                   "invalid escape sequence '\\%c'", esc);
+        *io_pos = esc_start + 2;
+        return false;
+    }
+    }
+}
+
+static bool decode_utf8_scalar(const char *s, size_t len, size_t *io_pos,
+                               uint32_t *out_cp) {
+    size_t p = *io_pos;
+    unsigned char b0 = (unsigned char)s[p];
+    if (b0 < 0x80u) {
+        *out_cp = b0;
+        *io_pos = p + 1;
+        return true;
+    }
+    if ((b0 & 0xE0u) == 0xC0u) {
+        if (p + 1 >= len) {
+            return false;
+        }
+        unsigned char b1 = (unsigned char)s[p + 1];
+        if ((b1 & 0xC0u) != 0x80u) {
+            return false;
+        }
+        uint32_t cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(b1 & 0x3Fu);
+        if (cp < 0x80u) {
+            return false;
+        }
+        *out_cp = cp;
+        *io_pos = p + 2;
+        return true;
+    }
+    if ((b0 & 0xF0u) == 0xE0u) {
+        if (p + 2 >= len) {
+            return false;
+        }
+        unsigned char b1 = (unsigned char)s[p + 1];
+        unsigned char b2 = (unsigned char)s[p + 2];
+        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) {
+            return false;
+        }
+        uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) |
+                      ((uint32_t)(b1 & 0x3Fu) << 6) | (uint32_t)(b2 & 0x3Fu);
+        if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+            return false;
+        }
+        *out_cp = cp;
+        *io_pos = p + 3;
+        return true;
+    }
+    if ((b0 & 0xF8u) == 0xF0u) {
+        if (p + 3 >= len) {
+            return false;
+        }
+        unsigned char b1 = (unsigned char)s[p + 1];
+        unsigned char b2 = (unsigned char)s[p + 2];
+        unsigned char b3 = (unsigned char)s[p + 3];
+        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u ||
+            (b3 & 0xC0u) != 0x80u) {
+            return false;
+        }
+        uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) |
+                      ((uint32_t)(b1 & 0x3Fu) << 12) |
+                      ((uint32_t)(b2 & 0x3Fu) << 6) | (uint32_t)(b3 & 0x3Fu);
+        if (cp < 0x10000u || cp > 0x10FFFFu) {
+            return false;
+        }
+        *out_cp = cp;
+        *io_pos = p + 4;
+        return true;
+    }
+    return false;
+}
+
+static Token lex_char_or_byte(Lexer *lexer, bool is_byte) {
+    size_t start = lexer->pos;
+    lexer->pos += is_byte ? 2 : 1; /* consume b' or ' */
+
+    if (lexer->pos >= lexer->len || lexer->src[lexer->pos] == '\n' ||
+        lexer->src[lexer->pos] == '\r') {
+        Span span = span_make(lexer->file_id, (uint32_t)start,
+                              (uint32_t)(lexer->pos - start));
+        diag_error(lexer->diags, "E0102", span,
+                   is_byte ? "unterminated byte literal"
+                           : "unterminated character literal");
+        return make_token(TOK_ERROR, lexer->file_id, start, lexer->pos);
+    }
+
+    if (lexer->src[lexer->pos] == '\'') {
+        lexer->pos++;
+        Span span = span_make(lexer->file_id, (uint32_t)start,
+                              (uint32_t)(lexer->pos - start));
+        diag_error(lexer->diags, "E0104", span,
+                   is_byte ? "empty byte literal" : "empty character literal");
+        return make_token(TOK_ERROR, lexer->file_id, start, lexer->pos);
+    }
+
+    uint32_t val = 0;
+    bool ok = true;
+    if (lexer->src[lexer->pos] == '\\') {
+        if (lexer->pos + 1 >= lexer->len ||
+            lexer->src[lexer->pos + 1] == '\n' ||
+            lexer->src[lexer->pos + 1] == '\r') {
+            lexer->pos++;
+            Span span = span_make(lexer->file_id, (uint32_t)start,
+                                  (uint32_t)(lexer->pos - start));
+            diag_error(lexer->diags, "E0102", span,
+                       is_byte ? "unterminated byte literal"
+                               : "unterminated character literal");
+            return make_token(TOK_ERROR, lexer->file_id, start, lexer->pos);
+        }
+        ok = decode_escape(lexer, &lexer->pos, &val);
+    } else if ((unsigned char)lexer->src[lexer->pos] < 0x80u) {
+        val = (uint32_t)(unsigned char)lexer->src[lexer->pos++];
+    } else if (is_byte) {
+        Span bspan = span_make(lexer->file_id, (uint32_t)lexer->pos, 1);
+        diag_error(lexer->diags, "E0103", bspan,
+                   "non-ASCII character in byte literal");
+        ok = false;
+        while (lexer->pos < lexer->len &&
+               ((unsigned char)lexer->src[lexer->pos] >= 0x80u)) {
+            lexer->pos++;
+        }
+    } else {
+        if (!decode_utf8_scalar(lexer->src, lexer->len, &lexer->pos, &val)) {
+            Span uspan = span_make(lexer->file_id, (uint32_t)lexer->pos, 1);
+            diag_error(lexer->diags, "E0103", uspan,
+                       "invalid UTF-8 sequence in character literal");
+            ok = false;
+            lexer->pos++;
+        }
+    }
+
+    if (lexer->pos < lexer->len && lexer->src[lexer->pos] == '\'') {
+        lexer->pos++;
+        if (!ok) {
+            return make_token(TOK_ERROR, lexer->file_id, start, lexer->pos);
+        }
+        Token tok = make_token(is_byte ? TOK_BYTE_LIT : TOK_CHAR_LIT,
+                               lexer->file_id, start, lexer->pos);
+        tok.int_val = (uint64_t)val;
+        return tok;
+    }
+
+    /* Either multi-character literal or unterminated literal. */
+    size_t scan = lexer->pos;
+    bool found_close = false;
+    while (scan < lexer->len && lexer->src[scan] != '\n' &&
+           lexer->src[scan] != '\r') {
+        if (lexer->src[scan] == '\\' && scan + 1 < lexer->len) {
+            scan += 2;
+            continue;
+        }
+        if (lexer->src[scan] == '\'') {
+            found_close = true;
+            scan++;
+            break;
+        }
+        scan++;
+    }
+    lexer->pos = scan;
+    if (ok) {
+        Span span = span_make(lexer->file_id, (uint32_t)start,
+                              (uint32_t)(lexer->pos - start));
+        if (found_close) {
+            diag_error(
+                lexer->diags, "E0104", span,
+                is_byte ? "byte literal may only contain one byte"
+                        : "character literal may only contain one character");
+        } else {
+            diag_error(lexer->diags, "E0102", span,
+                       is_byte ? "unterminated byte literal"
+                               : "unterminated character literal");
+        }
+    }
+    return make_token(TOK_ERROR, lexer->file_id, start, lexer->pos);
 }
 
 static Token lex_string(Lexer *lexer) {
@@ -270,18 +597,37 @@ static Token lex_string(Lexer *lexer) {
             case 'r':
             case '\\':
             case '"':
+            case '\'':
             case '0':
+                scan += 2;
+                decoded_len++;
+                break;
+            case 'x':
+                if (scan + 3 < lexer->len &&
+                    hex_digit_val(lexer->src[scan + 2]) >= 0 &&
+                    hex_digit_val(lexer->src[scan + 3]) >= 0) {
+                    scan += 4;
+                    decoded_len++;
+                } else {
+                    Span esc_span =
+                        span_make(lexer->file_id, (uint32_t)scan, 2);
+                    diag_error(lexer->diags, "E0103", esc_span,
+                               "invalid hex escape sequence '\\x'");
+                    had_invalid_escape = true;
+                    scan += 2;
+                    decoded_len++;
+                }
                 break;
             default: {
                 Span esc_span = span_make(lexer->file_id, (uint32_t)scan, 2);
                 diag_error(lexer->diags, "E0103", esc_span,
                            "invalid escape sequence '\\%c'", esc);
                 had_invalid_escape = true;
+                scan += 2;
+                decoded_len++;
                 break;
             }
             }
-            scan += 2;
-            decoded_len++;
         } else {
             scan++;
             decoded_len++;
@@ -334,9 +680,19 @@ static Token lex_string(Lexer *lexer) {
             case '"':
                 buf[out_idx++] = '"';
                 break;
+            case '\'':
+                buf[out_idx++] = '\'';
+                break;
             case '0':
                 buf[out_idx++] = '\0';
                 break;
+            case 'x': {
+                int h1 = hex_digit_val(lexer->src[i + 1]);
+                int h2 = hex_digit_val(lexer->src[i + 2]);
+                buf[out_idx++] = (char)((h1 << 4) | h2);
+                i += 2;
+                break;
+            }
             default:
                 buf[out_idx++] = esc;
                 break;
@@ -383,27 +739,43 @@ Token lexer_next(Lexer *lexer) {
     char c = lexer->src[start];
     char next = (start + 1 < lexer->len) ? lexer->src[start + 1] : '\0';
 
+    if (c == 'b' && next == '\'') {
+        return lex_char_or_byte(lexer, true);
+    }
     if (is_ident_start(c)) {
         return lex_ident_or_keyword(lexer);
     }
     if (is_digit(c)) {
-        return lex_int(lexer);
+        return lex_number(lexer);
     }
     if (c == '"') {
         return lex_string(lexer);
     }
-    if (c == '\'' && is_ident_start(next)) {
-        lexer->pos += 2;
-        while (lexer->pos < lexer->len &&
-               is_ident_continue(lexer->src[lexer->pos])) {
-            lexer->pos++;
+    if (c == '\'') {
+        char next2 = (start + 2 < lexer->len) ? lexer->src[start + 2] : '\0';
+        if (is_ident_start(next) && next2 != '\'') {
+            size_t scan = start + 2;
+            while (scan < lexer->len && is_ident_continue(lexer->src[scan])) {
+                scan++;
+            }
+            if (scan < lexer->len && lexer->src[scan] == '\'') {
+                lexer->pos = scan + 1;
+                Span span = span_make(lexer->file_id, (uint32_t)start,
+                                      (uint32_t)(lexer->pos - start));
+                diag_error(lexer->diags, "E0104", span,
+                           "character literal may only contain one character");
+                return make_token(TOK_ERROR, lexer->file_id, start, lexer->pos);
+            }
+            lexer->pos = scan;
+            Token tok =
+                make_token(TOK_LIFETIME, lexer->file_id, start, lexer->pos);
+            if (lexer->interner != NULL) {
+                tok.sym = interner_intern(lexer->interner, lexer->src + start,
+                                          lexer->pos - start);
+            }
+            return tok;
         }
-        Token tok = make_token(TOK_LIFETIME, lexer->file_id, start, lexer->pos);
-        if (lexer->interner != NULL) {
-            tok.sym = interner_intern(lexer->interner, lexer->src + start,
-                                      lexer->pos - start);
-        }
-        return tok;
+        return lex_char_or_byte(lexer, false);
     }
 
     lexer->pos++;
@@ -532,6 +904,12 @@ const char *token_kind_name(TokenKind kind) {
         return "lifetime";
     case TOK_INT_LIT:
         return "integer literal";
+    case TOK_FLOAT_LIT:
+        return "float literal";
+    case TOK_CHAR_LIT:
+        return "character literal";
+    case TOK_BYTE_LIT:
+        return "byte literal";
     case TOK_STR_LIT:
         return "string literal";
     case TOK_KW_FN:

@@ -109,8 +109,10 @@ static bool type_ends_with_star(const SemaModule *sema, TypeId id) {
                               type_is_slice_ref(sema, id, NULL, NULL))) {
         return false;
     }
-    return t->kind == TY_PTR || t->kind == TY_REF ||
-           sema_type_is_npo_option(sema, id);
+    if (t->kind == TY_OPTION && sema_type_is_npo_option(sema, id)) {
+        return type_ends_with_star(sema, t->opt_inner);
+    }
+    return t->kind == TY_PTR || t->kind == TY_REF;
 }
 
 static void emit_struct_c_name(CWriter *w, const SemaStruct *s) {
@@ -142,11 +144,20 @@ static void emit_type_mangled(CWriter *w, TypeId id) {
     case TY_BOOL:
         cw_puts(w, "bool");
         break;
+    case TY_I8:
+        cw_puts(w, "i8");
+        break;
+    case TY_I16:
+        cw_puts(w, "i16");
+        break;
     case TY_I32:
         cw_puts(w, "i32");
         break;
     case TY_U8:
         cw_puts(w, "u8");
+        break;
+    case TY_U16:
+        cw_puts(w, "u16");
         break;
     case TY_USIZE:
         cw_puts(w, "usize");
@@ -162,6 +173,12 @@ static void emit_type_mangled(CWriter *w, TypeId id) {
         break;
     case TY_I64:
         cw_puts(w, "i64");
+        break;
+    case TY_F32:
+        cw_puts(w, "f32");
+        break;
+    case TY_F64:
+        cw_puts(w, "f64");
         break;
     case TY_PTR:
         cw_puts(w, t->ptr_is_mut ? "pmut_" : "pconst_");
@@ -207,6 +224,9 @@ static void emit_type_mangled(CWriter *w, TypeId id) {
                   tr != NULL ? interner_cstr(w->mir->interner, tr->name) : "x");
         break;
     }
+    case TY_FN_PTR:
+        cw_printf(w, "fn_%" PRIu32, id);
+        break;
     }
 }
 
@@ -253,11 +273,20 @@ static void emit_c_type(CWriter *w, TypeId id, bool is_return) {
     case TY_BOOL:
         cw_puts(w, "bool");
         break;
+    case TY_I8:
+        cw_puts(w, "int8_t");
+        break;
+    case TY_I16:
+        cw_puts(w, "int16_t");
+        break;
     case TY_I32:
         cw_puts(w, "int32_t");
         break;
     case TY_U8:
         cw_puts(w, "uint8_t");
+        break;
+    case TY_U16:
+        cw_puts(w, "uint16_t");
         break;
     case TY_USIZE:
         cw_puts(w, "size_t");
@@ -274,13 +303,23 @@ static void emit_c_type(CWriter *w, TypeId id, bool is_return) {
     case TY_I64:
         cw_puts(w, "int64_t");
         break;
+    case TY_F32:
+        cw_puts(w, "float");
+        break;
+    case TY_F64:
+        cw_puts(w, "double");
+        break;
     case TY_PTR:
-        if (!t->ptr_is_mut) {
-            cw_puts(w, "const ");
+        if (type_ends_with_star(w->mir->sema, t->ptr_pointee)) {
+            emit_c_type(w, t->ptr_pointee, false);
+            cw_puts(w, t->ptr_is_mut ? "*" : "const *");
+        } else {
+            if (!t->ptr_is_mut) {
+                cw_puts(w, "const ");
+            }
+            emit_c_type(w, t->ptr_pointee, false);
+            cw_puts(w, " *");
         }
-        emit_c_type(w, t->ptr_pointee, false);
-        cw_puts(w, type_ends_with_star(w->mir->sema, t->ptr_pointee) ? "*"
-                                                                     : " *");
         break;
     case TY_REF: {
         uint32_t trait_id = 0;
@@ -298,12 +337,16 @@ static void emit_c_type(CWriter *w, TypeId id, bool is_return) {
             emit_slice_c_name(w, slice_elem, is_mut);
             break;
         }
-        if (!t->ref_is_mut) {
-            cw_puts(w, "const ");
+        if (type_ends_with_star(w->mir->sema, t->ref_inner)) {
+            emit_c_type(w, t->ref_inner, false);
+            cw_puts(w, t->ref_is_mut ? "*" : "const *");
+        } else {
+            if (!t->ref_is_mut) {
+                cw_puts(w, "const ");
+            }
+            emit_c_type(w, t->ref_inner, false);
+            cw_puts(w, " *");
         }
-        emit_c_type(w, t->ref_inner, false);
-        cw_puts(w,
-                type_ends_with_star(w->mir->sema, t->ref_inner) ? "*" : " *");
         break;
     }
     case TY_STRUCT: {
@@ -340,6 +383,9 @@ static void emit_c_type(CWriter *w, TypeId id, bool is_return) {
     case TY_SLICE:
     case TY_DYN:
         cw_puts(w, "void");
+        break;
+    case TY_FN_PTR:
+        cw_printf(w, "ward_fn_%" PRIu32 "_t", id);
         break;
     }
 }
@@ -381,8 +427,17 @@ static void emit_c_zero_init(CWriter *w, TypeId id) {
     case TY_BOOL:
         cw_puts(w, "false");
         break;
+    case TY_F32:
+        cw_puts(w, "0.0f");
+        break;
+    case TY_F64:
+        cw_puts(w, "0.0");
+        break;
+    case TY_I8:
+    case TY_I16:
     case TY_I32:
     case TY_U8:
+    case TY_U16:
     case TY_USIZE:
     case TY_ISIZE:
     case TY_U32:
@@ -394,6 +449,9 @@ static void emit_c_zero_init(CWriter *w, TypeId id) {
                     type_is_slice_ref(w->mir->sema, id, NULL, NULL))
                        ? "{0}"
                        : "0");
+        break;
+    case TY_FN_PTR:
+        cw_puts(w, "NULL");
         break;
     }
 }
@@ -441,6 +499,56 @@ static void emit_type_def_dfs(CWriter *w, const SemaModule *sema, TypeId tid,
         return;
     }
     const Type *t = &sema->types[tid];
+    if (t->kind == TY_FN_PTR) {
+        vis[tid] = 1;
+        for (size_t i = 0; i < t->fn_param_count; i++) {
+            emit_type_def_dfs(w, sema, t->fn_params[i], vis);
+        }
+        emit_type_def_dfs(w, sema, t->fn_ret, vis);
+        cw_puts(w, "typedef ");
+        emit_c_type(w, t->fn_ret, true);
+        if (!type_ends_with_star(sema, t->fn_ret)) {
+            cw_putc(w, ' ');
+        }
+        cw_printf(w, "(*ward_fn_%" PRIu32 "_t)(", tid);
+        if (t->fn_param_count == 0) {
+            cw_puts(w, "void");
+        } else {
+            for (size_t i = 0; i < t->fn_param_count; i++) {
+                if (i > 0) {
+                    cw_puts(w, ", ");
+                }
+                emit_c_type(w, t->fn_params[i], false);
+            }
+        }
+        cw_puts(w, ");\n\n");
+        vis[tid] = 2;
+        return;
+    }
+    if (t->kind == TY_OPTION && sema_type_is_npo_option(sema, tid)) {
+        vis[tid] = 1;
+        emit_type_def_dfs(w, sema, t->opt_inner, vis);
+        vis[tid] = 2;
+        return;
+    }
+    if (t->kind == TY_PTR) {
+        vis[tid] = 1;
+        const Type *pt = sema_get_type(sema, t->ptr_pointee);
+        if (pt != NULL && pt->kind == TY_FN_PTR) {
+            emit_type_def_dfs(w, sema, t->ptr_pointee, vis);
+        }
+        vis[tid] = 2;
+        return;
+    }
+    if (t->kind == TY_REF && !type_is_slice_ref(sema, tid, NULL, NULL)) {
+        vis[tid] = 1;
+        const Type *rt = sema_get_type(sema, t->ref_inner);
+        if (rt != NULL && rt->kind == TY_FN_PTR) {
+            emit_type_def_dfs(w, sema, t->ref_inner, vis);
+        }
+        vis[tid] = 2;
+        return;
+    }
     if (!type_needs_c_struct_def(sema, tid)) {
         vis[tid] = 2;
         return;
@@ -628,10 +736,15 @@ static void emit_type_def_dfs(CWriter *w, const SemaModule *sema, TypeId tid,
 
 static void emit_all_type_defs(CWriter *w) {
     const SemaModule *sema = w->mir->sema;
-    bool any = false;
+    bool any_struct = false;
+    bool any_fn_ptr = false;
 
     for (size_t i = 0; i < sema->type_count; i++) {
         TypeId tid = (TypeId)i;
+        const Type *t = sema_get_type(sema, tid);
+        if (t != NULL && t->kind == TY_FN_PTR) {
+            any_fn_ptr = true;
+        }
         if (!type_needs_c_struct_def(sema, tid)) {
             continue;
         }
@@ -640,12 +753,14 @@ static void emit_all_type_defs(CWriter *w) {
         cw_putc(w, ' ');
         emit_c_type(w, tid, false);
         cw_puts(w, ";\n");
-        any = true;
+        any_struct = true;
     }
-    if (!any) {
+    if (!any_struct && !any_fn_ptr) {
         return;
     }
-    cw_putc(w, '\n');
+    if (any_struct) {
+        cw_putc(w, '\n');
+    }
 
     uint8_t *vis = calloc(sema->type_count, 1);
     if (vis == NULL) {
@@ -666,7 +781,36 @@ static void emit_vtable_target_mangle(CWriter *w, TypeId target_ty) {
             return;
         }
     }
+    if (t != NULL && t->kind == TY_ENUM) {
+        const SemaEnum *e = sema_get_enum(w->mir->sema, t->def_id);
+        if (e != NULL) {
+            cw_puts(w, interner_cstr(w->mir->interner, e->name));
+            return;
+        }
+    }
     emit_type_mangled(w, target_ty);
+}
+
+static void emit_all_trait_fat_ptr_types(CWriter *w) {
+    const SemaModule *sema = w->mir->sema;
+    if (sema->trait_count == 0) {
+        return;
+    }
+    for (size_t i = 0; i < sema->trait_count; i++) {
+        const SemaTrait *tr = &sema->traits[i];
+        const char *tname = interner_cstr(w->mir->interner, tr->name);
+        cw_printf(w, "typedef struct ward_VTable_%s ward_VTable_%s;\n", tname,
+                  tname);
+        cw_printf(w, "typedef struct ward_dyn_%s_ref_t {\n", tname);
+        cw_puts(w, "    const void *data;\n");
+        cw_printf(w, "    const ward_VTable_%s *vtable;\n", tname);
+        cw_printf(w, "} ward_dyn_%s_ref_t;\n\n", tname);
+
+        cw_printf(w, "typedef struct ward_dyn_%s_mut_t {\n", tname);
+        cw_puts(w, "    void *data;\n");
+        cw_printf(w, "    const ward_VTable_%s *vtable;\n", tname);
+        cw_printf(w, "} ward_dyn_%s_mut_t;\n\n", tname);
+    }
 }
 
 static void emit_all_trait_vtable_types(CWriter *w) {
@@ -677,7 +821,7 @@ static void emit_all_trait_vtable_types(CWriter *w) {
     for (size_t i = 0; i < sema->trait_count; i++) {
         const SemaTrait *tr = &sema->traits[i];
         const char *tname = interner_cstr(w->mir->interner, tr->name);
-        cw_printf(w, "typedef struct ward_VTable_%s {\n", tname);
+        cw_printf(w, "struct ward_VTable_%s {\n", tname);
         cw_puts(w, "    size_t size;\n");
         cw_puts(w, "    size_t align;\n");
         cw_puts(w, "    void (*drop_in_place)(void *);\n");
@@ -700,17 +844,7 @@ static void emit_all_trait_vtable_types(CWriter *w) {
             }
             cw_puts(w, ");\n");
         }
-        cw_printf(w, "} ward_VTable_%s;\n\n", tname);
-
-        cw_printf(w, "typedef struct ward_dyn_%s_ref_t {\n", tname);
-        cw_puts(w, "    const void *data;\n");
-        cw_printf(w, "    const ward_VTable_%s *vtable;\n", tname);
-        cw_printf(w, "} ward_dyn_%s_ref_t;\n\n", tname);
-
-        cw_printf(w, "typedef struct ward_dyn_%s_mut_t {\n", tname);
-        cw_puts(w, "    void *data;\n");
-        cw_printf(w, "    const ward_VTable_%s *vtable;\n", tname);
-        cw_printf(w, "} ward_dyn_%s_mut_t;\n\n", tname);
+        cw_puts(w, "};\n\n");
     }
 }
 
@@ -756,6 +890,17 @@ static void emit_used_vtable_instances(CWriter *w) {
             const SemaStruct *s = sema_get_struct(sema, target_t->def_id);
             if (s != NULL && s->has_drop) {
                 const MirFn *dfn = &w->mir->fns[s->drop_fn_id];
+                cw_printf(w, "    ward_%s((",
+                          interner_cstr(w->mir->interner, dfn->name));
+                emit_c_type(w, impl->target_type, false);
+                cw_puts(w, " *)_p);\n");
+            } else {
+                cw_puts(w, "    (void)_p;\n");
+            }
+        } else if (target_t != NULL && target_t->kind == TY_ENUM) {
+            const SemaEnum *e = sema_get_enum(sema, target_t->def_id);
+            if (e != NULL && e->has_drop) {
+                const MirFn *dfn = &w->mir->fns[e->drop_fn_id];
                 cw_printf(w, "    ward_%s((",
                           interner_cstr(w->mir->interner, dfn->name));
                 emit_c_type(w, impl->target_type, false);
@@ -1003,8 +1148,24 @@ static void emit_operand(CWriter *w, const MirFn *fn, const MirOperand *op) {
             cw_puts(w, op->as.constant.as.bool_val ? "true" : "false");
             break;
         case MIR_CONST_INT:
-            if (op->as.constant.type == TYPE_I32 &&
-                op->as.constant.as.int_val == -2147483648LL) {
+            if (op->as.constant.type == TYPE_I8) {
+                if (op->as.constant.as.int_val == -128LL) {
+                    cw_puts(w, "((int8_t)(-127 - 1))");
+                } else {
+                    cw_printf(w, "(int8_t)%" PRId64, op->as.constant.as.int_val);
+                }
+            } else if (op->as.constant.type == TYPE_I16) {
+                if (op->as.constant.as.int_val == -32768LL) {
+                    cw_puts(w, "((int16_t)(-32767 - 1))");
+                } else {
+                    cw_printf(w, "(int16_t)%" PRId64,
+                              op->as.constant.as.int_val);
+                }
+            } else if (op->as.constant.type == TYPE_U16) {
+                cw_printf(w, "(uint16_t)%" PRIu64 "u",
+                          (uint64_t)op->as.constant.as.int_val);
+            } else if (op->as.constant.type == TYPE_I32 &&
+                       op->as.constant.as.int_val == -2147483648LL) {
                 cw_puts(w, "(-2147483647 - 1)");
             } else if (op->as.constant.type == TYPE_U8) {
                 cw_printf(w, "(uint8_t)%" PRIu64 "u",
@@ -1035,6 +1196,33 @@ static void emit_operand(CWriter *w, const MirFn *fn, const MirOperand *op) {
                 cw_printf(w, "%" PRId64, op->as.constant.as.int_val);
             }
             break;
+        case MIR_CONST_FLOAT: {
+            char fbuf[64];
+            (void)snprintf(fbuf, sizeof(fbuf), "%.17g",
+                           op->as.constant.as.float_val);
+            bool has_dot_or_exp = false;
+            for (size_t fi = 0; fbuf[fi] != '\0'; fi++) {
+                if (fbuf[fi] == '.' || fbuf[fi] == 'e' || fbuf[fi] == 'E') {
+                    has_dot_or_exp = true;
+                    break;
+                }
+            }
+            bool is_neg = (fbuf[0] == '-');
+            if (is_neg) {
+                cw_putc(w, '(');
+            }
+            cw_puts(w, fbuf);
+            if (!has_dot_or_exp) {
+                cw_puts(w, ".0");
+            }
+            if (op->as.constant.type == TYPE_F32) {
+                cw_putc(w, 'f');
+            }
+            if (is_neg) {
+                cw_putc(w, ')');
+            }
+            break;
+        }
         case MIR_CONST_STR:
             if (op->as.constant.type == TYPE_STR_REF) {
                 size_t slen = 0;
@@ -1070,6 +1258,16 @@ static void emit_operand(CWriter *w, const MirFn *fn, const MirOperand *op) {
                       interner_cstr(w->mir->interner,
                                     op->as.constant.as.str_sym));
             break;
+        case MIR_CONST_FN_PTR: {
+            const MirFn *f = &w->mir->fns[op->as.constant.as.rodata_id];
+            const char *fname = interner_cstr(w->mir->interner, f->name);
+            if (f->is_extern) {
+                cw_puts(w, fname);
+            } else {
+                cw_printf(w, "ward_%s", fname);
+            }
+            break;
+        }
         }
         break;
     }
@@ -1264,9 +1462,19 @@ static void emit_stmt(CWriter *w, const MirFn *fn, const MirStmt *stmt) {
         break;
     case MIR_RVAL_UNARY:
         if (stmt->rhs.as.unary.op == MIR_UN_NEG) {
-            cw_puts(w, "(-");
-            emit_operand(w, fn, &stmt->rhs.as.unary.operand);
-            cw_putc(w, ')');
+            if (lhs_ty == TYPE_I8) {
+                cw_puts(w, "((int8_t)(-");
+                emit_operand(w, fn, &stmt->rhs.as.unary.operand);
+                cw_puts(w, "))");
+            } else if (lhs_ty == TYPE_I16) {
+                cw_puts(w, "((int16_t)(-");
+                emit_operand(w, fn, &stmt->rhs.as.unary.operand);
+                cw_puts(w, "))");
+            } else {
+                cw_puts(w, "(-");
+                emit_operand(w, fn, &stmt->rhs.as.unary.operand);
+                cw_putc(w, ')');
+            }
         } else if (stmt->rhs.as.unary.op == MIR_UN_BITNOT) {
             cw_puts(w, "((");
             emit_c_type(w, lhs_ty, false);
@@ -1343,6 +1551,12 @@ static void emit_stmt(CWriter *w, const MirFn *fn, const MirStmt *stmt) {
         } else {
             if (lhs_ty == TYPE_U8) {
                 cw_puts(w, "(uint8_t)");
+            } else if (lhs_ty == TYPE_I8) {
+                cw_puts(w, "(int8_t)");
+            } else if (lhs_ty == TYPE_I16) {
+                cw_puts(w, "(int16_t)");
+            } else if (lhs_ty == TYPE_U16) {
+                cw_puts(w, "(uint16_t)");
             }
             cw_putc(w, '(');
             emit_operand(w, fn, lop);
@@ -1444,6 +1658,24 @@ static void emit_stmt(CWriter *w, const MirFn *fn, const MirStmt *stmt) {
                 }
             }
             cw_puts(w, " }");
+        } else if (stmt->rhs.as.aggregate.kind == MIR_AGGR_ARRAY) {
+            TypeId arr_ty = stmt->rhs.as.aggregate.type;
+            const Type *at = sema_get_type(w->mir->sema, arr_ty);
+            cw_putc(w, '(');
+            emit_array_c_name(w, arr_ty);
+            if (stmt->rhs.as.aggregate.field_count == 0 || at == NULL ||
+                sema_type_is_zst(w->mir->sema, at->array_elem)) {
+                cw_puts(w, "){0}");
+            } else {
+                cw_puts(w, "){ .data = { ");
+                for (size_t i = 0; i < stmt->rhs.as.aggregate.field_count; i++) {
+                    if (i > 0) {
+                        cw_puts(w, ", ");
+                    }
+                    emit_operand(w, fn, &stmt->rhs.as.aggregate.fields[i]);
+                }
+                cw_puts(w, " } }");
+            }
         } else {
             const SemaEnum *e =
                 sema_get_enum(w->mir->sema, stmt->rhs.as.aggregate.def_id);
@@ -1705,6 +1937,25 @@ static void emit_terminator(CWriter *w, const MirFn *fn,
         cw_printf(w, "    goto bb%" PRIu32 ";\n", term->as.call_dyn.target);
         break;
     }
+    case MIR_TERM_CALL_INDIRECT: {
+        cw_puts(w, "    ");
+        if (term->as.call_indirect.ret_type != TYPE_UNIT) {
+            emit_place(w, fn, &term->as.call_indirect.dest);
+            cw_puts(w, " = ");
+        }
+        cw_putc(w, '(');
+        emit_operand(w, fn, &term->as.call_indirect.callee);
+        cw_puts(w, ")(");
+        for (size_t i = 0; i < term->as.call_indirect.arg_count; i++) {
+            if (i > 0) {
+                cw_puts(w, ", ");
+            }
+            emit_operand(w, fn, &term->as.call_indirect.args[i]);
+        }
+        cw_puts(w, ");\n");
+        cw_printf(w, "    goto bb%" PRIu32 ";\n", term->as.call_indirect.target);
+        break;
+    }
     case MIR_TERM_DROP: {
         const MirFn *drop_fn = &w->mir->fns[term->as.drop.drop_fn_id];
         const char *dname = interner_cstr(w->mir->interner, drop_fn->name);
@@ -1774,6 +2025,8 @@ static void emit_fn_body(CWriter *w, const MirFn *fn) {
                     succs[sc++] = t->as.call.target;
                 } else if (t->kind == MIR_TERM_CALL_DYN) {
                     succs[sc++] = t->as.call_dyn.target;
+                } else if (t->kind == MIR_TERM_CALL_INDIRECT) {
+                    succs[sc++] = t->as.call_indirect.target;
                 } else if (t->kind == MIR_TERM_DROP) {
                     succs[sc++] = t->as.drop.target;
                 }
@@ -1810,6 +2063,326 @@ static void emit_fn_body(CWriter *w, const MirFn *fn) {
     cw_puts(w, "}\n");
 }
 
+static bool static_expr_is_zero(const SemaModule *sema, const AstExpr *ie,
+                                TypeId expected_ty) {
+    if (ie == NULL) {
+        return true;
+    }
+    switch (ie->kind) {
+    case AST_EXPR_INT_LIT:
+    case AST_EXPR_CHAR_LIT:
+    case AST_EXPR_BYTE_LIT:
+        return ie->as.int_val == 0ULL;
+    case AST_EXPR_FLOAT_LIT: {
+        double zero = 0.0;
+        return memcmp(&ie->as.float_val, &zero, sizeof(double)) == 0;
+    }
+    case AST_EXPR_BOOL_LIT:
+        return !ie->as.bool_val;
+    case AST_EXPR_UNIT_LIT:
+        return true;
+    case AST_EXPR_IDENT: {
+        bool is_some = false;
+        if (sema_expr_option_ctor(sema, ie, &is_some) && !is_some) {
+            return true;
+        }
+        return false;
+    }
+    case AST_EXPR_PATH: {
+        bool is_some = false;
+        if (sema_expr_option_ctor(sema, ie, &is_some) && !is_some) {
+            return true;
+        }
+        return false;
+    }
+    case AST_EXPR_CAST:
+        return static_expr_is_zero(sema, ie->as.cast.expr, expected_ty);
+    case AST_EXPR_ARRAY_REPEAT: {
+        const Type *at = sema_get_type(sema, expected_ty);
+        TypeId elem_ty =
+            (at != NULL && at->kind == TY_ARRAY) ? at->array_elem : TYPE_ERROR;
+        return static_expr_is_zero(sema, ie->as.array_repeat.elem, elem_ty);
+    }
+    case AST_EXPR_ARRAY_LIT: {
+        const Type *at = sema_get_type(sema, expected_ty);
+        TypeId elem_ty =
+            (at != NULL && at->kind == TY_ARRAY) ? at->array_elem : TYPE_ERROR;
+        for (size_t i = 0; i < ie->as.array_lit.elem_count; i++) {
+            if (!static_expr_is_zero(sema, ie->as.array_lit.elems[i],
+                                     elem_ty)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+static void emit_static_init_expr(CWriter *w, const AstExpr *ie,
+                                  TypeId expected_ty) {
+    const SemaModule *sema = w->mir->sema;
+    if (ie == NULL || sema_type_is_zst(sema, expected_ty)) {
+        cw_puts(w, "{0}");
+        return;
+    }
+    switch (ie->kind) {
+    case AST_EXPR_INT_LIT:
+    case AST_EXPR_CHAR_LIT:
+    case AST_EXPR_BYTE_LIT: {
+        MirOperand op;
+        memset(&op, 0, sizeof(op));
+        op.kind = MIR_OP_CONST;
+        op.as.constant.kind = MIR_CONST_INT;
+        op.as.constant.type = expected_ty;
+        op.as.constant.as.int_val = (int64_t)ie->as.int_val;
+        emit_operand(w, NULL, &op);
+        return;
+    }
+    case AST_EXPR_FLOAT_LIT: {
+        MirOperand op;
+        memset(&op, 0, sizeof(op));
+        op.kind = MIR_OP_CONST;
+        op.as.constant.kind = MIR_CONST_FLOAT;
+        op.as.constant.type = expected_ty;
+        op.as.constant.as.float_val = ie->as.float_val;
+        emit_operand(w, NULL, &op);
+        return;
+    }
+    case AST_EXPR_UNARY:
+        if (ie->as.unary.op == AST_UN_NEG && ie->as.unary.operand != NULL &&
+            ie->as.unary.operand->kind == AST_EXPR_INT_LIT) {
+            MirOperand op;
+            memset(&op, 0, sizeof(op));
+            op.kind = MIR_OP_CONST;
+            op.as.constant.kind = MIR_CONST_INT;
+            op.as.constant.type = expected_ty;
+            op.as.constant.as.int_val =
+                (int64_t)(0ULL - ie->as.unary.operand->as.int_val);
+            emit_operand(w, NULL, &op);
+            return;
+        }
+        if (ie->as.unary.op == AST_UN_NEG && ie->as.unary.operand != NULL &&
+            ie->as.unary.operand->kind == AST_EXPR_FLOAT_LIT) {
+            MirOperand op;
+            memset(&op, 0, sizeof(op));
+            op.kind = MIR_OP_CONST;
+            op.as.constant.kind = MIR_CONST_FLOAT;
+            op.as.constant.type = expected_ty;
+            op.as.constant.as.float_val = -ie->as.unary.operand->as.float_val;
+            emit_operand(w, NULL, &op);
+            return;
+        }
+        break;
+    case AST_EXPR_BOOL_LIT:
+        cw_puts(w, ie->as.bool_val ? "true" : "false");
+        return;
+    case AST_EXPR_STR_LIT:
+        if (expected_ty == TYPE_STR_REF) {
+            size_t slen = 0;
+            (void)interner_get(w->mir->interner, ie->as.str_sym, &slen);
+            cw_puts(w, "{ .ptr = ");
+            emit_c_string(w, ie->as.str_sym);
+            cw_printf(w, ", .len = (size_t)%zuULL }", slen);
+        } else {
+            emit_c_string(w, ie->as.str_sym);
+        }
+        return;
+    case AST_EXPR_UNIT_LIT:
+        cw_puts(w, "{0}");
+        return;
+    case AST_EXPR_IDENT:
+    case AST_EXPR_PATH: {
+        uint32_t fn_val_id = 0;
+        if (sema_expr_fn_val(sema, ie, &fn_val_id)) {
+            const MirFn *f = &w->mir->fns[fn_val_id];
+            const char *fname = interner_cstr(w->mir->interner, f->name);
+            if (f->is_extern) {
+                cw_puts(w, fname);
+            } else {
+                cw_printf(w, "ward_%s", fname);
+            }
+            return;
+        }
+        bool is_some = false;
+        if (sema_expr_option_ctor(sema, ie, &is_some) && !is_some) {
+            if (sema_type_is_npo_option(sema, expected_ty)) {
+                cw_puts(w, "NULL");
+            } else {
+                cw_puts(w, "{ .is_some = false }");
+            }
+            return;
+        }
+        uint32_t enum_id = 0;
+        uint32_t tag = 0;
+        if (sema_expr_variant(sema, ie, &enum_id, &tag)) {
+            cw_printf(w, "{ .tag = %" PRIu32 "u }", tag);
+            return;
+        }
+        break;
+    }
+    case AST_EXPR_CAST: {
+        const Type *dt = sema_get_type(sema, expected_ty);
+        if (dt != NULL && dt->kind == TY_PTR) {
+            if (static_expr_is_zero(sema, ie->as.cast.expr, TYPE_USIZE)) {
+                cw_puts(w, "NULL");
+                return;
+            }
+            cw_puts(w, "((");
+            emit_c_type(w, expected_ty, false);
+            cw_puts(w, ")(uintptr_t)(");
+            emit_static_init_expr(w, ie->as.cast.expr, TYPE_USIZE);
+            cw_puts(w, "))");
+            return;
+        }
+        cw_puts(w, "((");
+        emit_c_type(w, expected_ty, false);
+        cw_puts(w, ")(");
+        emit_static_init_expr(w, ie->as.cast.expr,
+                              sema_expr_type(sema, ie->as.cast.expr));
+        cw_puts(w, "))");
+        return;
+    }
+    case AST_EXPR_ARRAY_REPEAT: {
+        const Type *at = sema_get_type(sema, expected_ty);
+        if (at == NULL || at->kind != TY_ARRAY) {
+            cw_puts(w, "{0}");
+            return;
+        }
+        if (at->array_len == 0 || sema_type_is_zst(sema, at->array_elem) ||
+            static_expr_is_zero(sema, ie->as.array_repeat.elem,
+                                at->array_elem)) {
+            cw_puts(w, "{0}");
+            return;
+        }
+        cw_puts(w, "{ .data = { ");
+        for (uint64_t k = 0; k < at->array_len; k++) {
+            if (k > 0) {
+                cw_puts(w, ", ");
+            }
+            emit_static_init_expr(w, ie->as.array_repeat.elem, at->array_elem);
+        }
+        cw_puts(w, " } }");
+        return;
+    }
+    case AST_EXPR_ARRAY_LIT: {
+        const Type *at = sema_get_type(sema, expected_ty);
+        if (at == NULL || at->kind != TY_ARRAY) {
+            cw_puts(w, "{0}");
+            return;
+        }
+        if (ie->as.array_lit.elem_count == 0 ||
+            sema_type_is_zst(sema, at->array_elem) ||
+            static_expr_is_zero(sema, ie, expected_ty)) {
+            cw_puts(w, "{0}");
+            return;
+        }
+        cw_puts(w, "{ .data = { ");
+        for (size_t k = 0; k < ie->as.array_lit.elem_count; k++) {
+            if (k > 0) {
+                cw_puts(w, ", ");
+            }
+            emit_static_init_expr(w, ie->as.array_lit.elems[k], at->array_elem);
+        }
+        cw_puts(w, " } }");
+        return;
+    }
+    case AST_EXPR_STRUCT_LIT: {
+        const Type *st = sema_get_type(sema, expected_ty);
+        if (st == NULL || st->kind != TY_STRUCT) {
+            cw_puts(w, "{0}");
+            return;
+        }
+        const SemaStruct *s = sema_get_struct(sema, st->def_id);
+        if (s == NULL) {
+            cw_puts(w, "{0}");
+            return;
+        }
+        bool any_field = false;
+        cw_puts(w, "{ ");
+        for (size_t i = 0; i < ie->as.struct_lit.field_count; i++) {
+            const AstFieldInit *fi = &ie->as.struct_lit.fields[i];
+            TypeId fty = TYPE_ERROR;
+            for (size_t j = 0; j < s->field_count; j++) {
+                if (s->fields[j].name == fi->name) {
+                    fty = s->fields[j].type;
+                    break;
+                }
+            }
+            if (fty == TYPE_ERROR || sema_type_is_zst(sema, fty)) {
+                continue;
+            }
+            if (any_field) {
+                cw_puts(w, ", ");
+            }
+            cw_printf(w, ".%s = ", interner_cstr(w->mir->interner, fi->name));
+            emit_static_init_expr(w, fi->value, fty);
+            any_field = true;
+        }
+        if (!any_field) {
+            cw_puts(w, "0");
+        }
+        cw_puts(w, " }");
+        return;
+    }
+    case AST_EXPR_CALL: {
+        bool is_some = false;
+        if (sema_expr_option_ctor(sema, ie, &is_some) && is_some &&
+            ie->as.call.arg_count == 1) {
+            const Type *ot = sema_get_type(sema, expected_ty);
+            TypeId inner_ty =
+                (ot != NULL && ot->kind == TY_OPTION) ? ot->opt_inner
+                                                      : TYPE_ERROR;
+            if (sema_type_is_npo_option(sema, expected_ty)) {
+                emit_static_init_expr(w, ie->as.call.args[0], inner_ty);
+            } else if (sema_type_is_zst(sema, inner_ty)) {
+                cw_puts(w, "{ .is_some = true }");
+            } else {
+                cw_puts(w, "{ .is_some = true, .value = ");
+                emit_static_init_expr(w, ie->as.call.args[0], inner_ty);
+                cw_puts(w, " }");
+            }
+            return;
+        }
+        uint32_t enum_id = 0;
+        uint32_t tag = 0;
+        if (sema_expr_variant(sema, ie, &enum_id, &tag)) {
+            const SemaEnum *e = sema_get_enum(sema, enum_id);
+            cw_printf(w, "{ .tag = %" PRIu32 "u", tag);
+            if (e != NULL && tag < e->variant_count) {
+                const SemaVariant *v = &e->variants[tag];
+                bool any_p = false;
+                for (size_t p = 0;
+                     p < v->payload_count && p < ie->as.call.arg_count; p++) {
+                    if (sema_type_is_zst(sema, v->payload_types[p])) {
+                        continue;
+                    }
+                    if (!any_p) {
+                        cw_printf(w, ", .data = { .v%" PRIu32 " = { ", tag);
+                    } else {
+                        cw_puts(w, ", ");
+                    }
+                    cw_printf(w, "._%zu = ", p);
+                    emit_static_init_expr(w, ie->as.call.args[p],
+                                          v->payload_types[p]);
+                    any_p = true;
+                }
+                if (any_p) {
+                    cw_puts(w, " } }");
+                }
+            }
+            cw_puts(w, " }");
+            return;
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    cw_puts(w, "{0}");
+}
+
 size_t codegen_c_module(const MirModule *mir, char *buf, size_t buf_size) {
     CWriter w;
     cw_init(&w, mir, buf, buf_size);
@@ -1832,36 +2405,14 @@ size_t codegen_c_module(const MirModule *mir, char *buf, size_t buf_size) {
     cw_puts(&w, "    if (start > end || end > len) { abort(); }\n");
     cw_puts(&w, "}\n\n");
 
-    /* 0. Composite & generic type definitions (topologically ordered) */
+    /* 0. Trait fat pointer typedefs (before structs/arrays that embed &dyn) */
+    emit_all_trait_fat_ptr_types(&w);
+
+    /* 0a. Composite & generic type definitions (topologically ordered) */
     emit_all_type_defs(&w);
 
-    /* 0a. Trait VTable structs and fat pointer typedefs */
+    /* 0b. Trait VTable struct definitions */
     emit_all_trait_vtable_types(&w);
-
-    /* 0b. Comptime-promoted .rodata and named `static` constants */
-    if (mir->static_count > 0) {
-        for (size_t i = 0; i < mir->static_count; i++) {
-            const MirStatic *st = &mir->statics[i];
-            char sname[128];
-            if (st->name != SYM_INVALID) {
-                (void)snprintf(sname, sizeof(sname), "ward_static_%s",
-                               interner_cstr(mir->interner, st->name));
-            } else {
-                (void)snprintf(sname, sizeof(sname), "ward_rodata_%" PRIu32,
-                               st->id);
-            }
-            cw_puts(&w, "static const ");
-            emit_c_named_decl(&w, st->type, sname);
-            cw_puts(&w, " = ");
-            MirOperand init_op;
-            memset(&init_op, 0, sizeof(init_op));
-            init_op.kind = MIR_OP_CONST;
-            init_op.as.constant = st->init;
-            emit_operand(&w, NULL, &init_op);
-            cw_puts(&w, ";\n");
-        }
-        cw_putc(&w, '\n');
-    }
 
     /* 1. Extern "C" prototypes (unmangled) */
     bool any_extern = false;
@@ -1906,6 +2457,47 @@ size_t codegen_c_module(const MirModule *mir, char *buf, size_t buf_size) {
         cw_putc(&w, '\n');
     }
 
+    /* 2a. Comptime-promoted .rodata and named `static` / `static mut` storage */
+    if (mir->static_count > 0) {
+        for (size_t i = 0; i < mir->static_count; i++) {
+            const MirStatic *st = &mir->statics[i];
+            if (sema_type_is_zst(mir->sema, st->type)) {
+                continue;
+            }
+            char sname[128];
+            if (st->name != SYM_INVALID) {
+                (void)snprintf(sname, sizeof(sname), "ward_static_%s",
+                               interner_cstr(mir->interner, st->name));
+            } else {
+                (void)snprintf(sname, sizeof(sname), "ward_rodata_%" PRIu32,
+                               st->id);
+            }
+            if (st->is_mut) {
+                cw_puts(&w, "static ");
+                emit_c_named_decl(&w, st->type, sname);
+            } else if (type_ends_with_star(mir->sema, st->type)) {
+                cw_puts(&w, "static ");
+                emit_c_type(&w, st->type, false);
+                cw_printf(&w, "const %s", sname);
+            } else {
+                cw_puts(&w, "static const ");
+                emit_c_named_decl(&w, st->type, sname);
+            }
+            cw_puts(&w, " = ");
+            if (st->init_expr != NULL) {
+                emit_static_init_expr(&w, st->init_expr, st->type);
+            } else {
+                MirOperand init_op;
+                memset(&init_op, 0, sizeof(init_op));
+                init_op.kind = MIR_OP_CONST;
+                init_op.as.constant = st->init;
+                emit_operand(&w, NULL, &init_op);
+            }
+            cw_puts(&w, ";\n");
+        }
+        cw_putc(&w, '\n');
+    }
+
     /* 2b. Static VTable instances and thunks for used dyn coercions */
     emit_used_vtable_instances(&w);
 
@@ -1917,7 +2509,8 @@ size_t codegen_c_module(const MirModule *mir, char *buf, size_t buf_size) {
             continue;
         }
         const char *name = interner_cstr(mir->interner, fn->name);
-        if (name != NULL && strcmp(name, "main") == 0 && fn->param_count == 0) {
+        if (name != NULL && strcmp(name, "main") == 0 &&
+            (fn->param_count == 0 || fn->param_count == 2)) {
             entry_main = fn;
         }
         emit_fn_body(&w, fn);
@@ -1947,17 +2540,31 @@ size_t codegen_c_module(const MirModule *mir, char *buf, size_t buf_size) {
         cw_puts(&w, "}\n\n");
     }
 
-    /* 4. C entry point wrapper calling ward_main() */
+    /* 4. C entry point wrapper calling ward_main() and runtime argc/argv */
     if (entry_main != NULL) {
-        cw_puts(&w, "int main(void) {\n");
+        cw_puts(&w, "static int32_t ward_rt_argc_ = 0;\n");
+        cw_puts(&w, "static const uint8_t *const *ward_rt_argv_ = NULL;\n");
+        cw_puts(&w, "int32_t ward_argc(void);\n");
+        cw_puts(&w, "const uint8_t *const *ward_argv(void);\n");
+        cw_puts(&w, "int32_t ward_argc(void) { return ward_rt_argc_; }\n");
+        cw_puts(&w,
+                "const uint8_t *const *ward_argv(void) { return "
+                "ward_rt_argv_; }\n\n");
+        cw_puts(&w, "int main(int argc, char **argv) {\n");
+        cw_puts(&w, "    ward_rt_argc_ = (int32_t)argc;\n");
+        cw_puts(&w, "    ward_rt_argv_ = (const uint8_t *const *)argv;\n");
         if (any_native) {
             cw_puts(&w, "    ward_suppress_unused_();\n");
         }
+        const char *call_args =
+            entry_main->param_count == 2
+                ? "(int32_t)argc, (const uint8_t *const *)argv"
+                : "";
         if (entry_main->ret_type == TYPE_UNIT) {
-            cw_puts(&w, "    ward_main();\n");
+            cw_printf(&w, "    ward_main(%s);\n", call_args);
             cw_puts(&w, "    return 0;\n");
         } else {
-            cw_puts(&w, "    return (int)ward_main();\n");
+            cw_printf(&w, "    return (int)ward_main(%s);\n", call_args);
         }
         cw_puts(&w, "}\n");
     }

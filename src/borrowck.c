@@ -261,6 +261,19 @@ static void move_transfer_term(const MirModule *mir, const MirFn *fn,
             term->as.call_dyn.dest.local < local_count) {
             st[term->as.call_dyn.dest.local] = MS_INIT;
         }
+    } else if (term->kind == MIR_TERM_CALL_INDIRECT) {
+        move_transfer_operand(mir, fn, st, local_count,
+                              &term->as.call_indirect.callee, term->span,
+                              diags);
+        for (size_t i = 0; i < term->as.call_indirect.arg_count; i++) {
+            move_transfer_operand(mir, fn, st, local_count,
+                                  &term->as.call_indirect.args[i], term->span,
+                                  diags);
+        }
+        if (term->as.call_indirect.dest.proj_count == 0 &&
+            term->as.call_indirect.dest.local < local_count) {
+            st[term->as.call_indirect.dest.local] = MS_INIT;
+        }
     } else if (term->kind == MIR_TERM_SWITCH_INT) {
         move_transfer_operand(mir, fn, st, local_count,
                               &term->as.switch_int.discr, term->span, diags);
@@ -348,6 +361,12 @@ static void borrowck_moves_fn(const MirModule *mir, const MirFn *fn,
             case MIR_TERM_CALL_DYN:
                 if (join_move_succ(in_st, reachable, L,
                                    blk->term.as.call_dyn.target, cur_st)) {
+                    changed = true;
+                }
+                break;
+            case MIR_TERM_CALL_INDIRECT:
+                if (join_move_succ(in_st, reachable, L,
+                                   blk->term.as.call_indirect.target, cur_st)) {
                     changed = true;
                 }
                 break;
@@ -1004,6 +1023,35 @@ static void loan_transfer_term(const MirModule *mir, const MirFn *fn,
         if (dest < L) {
             memcpy(&loans[dest * L], row_tmp, L);
         }
+    } else if (term->kind == MIR_TERM_CALL_INDIRECT) {
+        bool ret_has_ref =
+            type_contains_ref_rec(mir->sema, term->as.call_indirect.ret_type, 0);
+        memset(row_tmp, LOAN_NONE, L);
+        check_operand_loans(mir, fn, loans, L, &term->as.call_indirect.callee,
+                            term->span, diags);
+        for (size_t i = 0; i < term->as.call_indirect.arg_count; i++) {
+            const MirOperand *aop = &term->as.call_indirect.args[i];
+            check_operand_loans(mir, fn, loans, L, aop, term->span, diags);
+            if (ret_has_ref &&
+                (aop->kind == MIR_OP_COPY || aop->kind == MIR_OP_MOVE) &&
+                !place_has_deref(&aop->as.place) && aop->as.place.local < L) {
+                MirLocalId src = aop->as.place.local;
+                for (size_t t = 0; t < L; t++) {
+                    row_tmp[t] = loan_join(row_tmp[t], loans[src * L + t]);
+                }
+            }
+        }
+        MirLocalId dest = (term->as.call_indirect.dest.proj_count == 0 &&
+                           term->as.call_indirect.dest.local < L)
+                              ? term->as.call_indirect.dest.local
+                              : (MirLocalId)L;
+        for (size_t i = 0; i < term->as.call_indirect.arg_count; i++) {
+            release_consumed_operand(loans, L, has_storage_dead,
+                                     &term->as.call_indirect.args[i], dest);
+        }
+        if (dest < L) {
+            memcpy(&loans[dest * L], row_tmp, L);
+        }
     } else if (term->kind == MIR_TERM_SWITCH_INT) {
         check_operand_loans(mir, fn, loans, L, &term->as.switch_int.discr,
                             term->span, diags);
@@ -1110,6 +1158,13 @@ static void borrowck_loans_fn(const MirModule *mir, const MirFn *fn,
             case MIR_TERM_CALL_DYN:
                 if (join_loan_succ(in_loans, reachable, LL,
                                    blk->term.as.call_dyn.target, cur_loans)) {
+                    changed = true;
+                }
+                break;
+            case MIR_TERM_CALL_INDIRECT:
+                if (join_loan_succ(in_loans, reachable, LL,
+                                   blk->term.as.call_indirect.target,
+                                   cur_loans)) {
                     changed = true;
                 }
                 break;
@@ -1362,6 +1417,27 @@ static void lt_transfer_term(const MirModule *mir, const MirFn *fn,
         }
         return;
     }
+    if (term->kind == MIR_TERM_CALL_INDIRECT) {
+        memset(row_tmp, ORIG_NONE, L);
+        if (type_contains_ref_rec(mir->sema, term->as.call_indirect.ret_type,
+                                  0)) {
+            for (size_t i = 0; i < term->as.call_indirect.arg_count; i++) {
+                const MirOperand *aop = &term->as.call_indirect.args[i];
+                if ((aop->kind == MIR_OP_COPY || aop->kind == MIR_OP_MOVE) &&
+                    aop->as.place.local < L) {
+                    MirLocalId src = aop->as.place.local;
+                    for (size_t t = 0; t < L; t++) {
+                        row_tmp[t] |= origins[src * L + t];
+                    }
+                }
+            }
+        }
+        if (term->as.call_indirect.dest.proj_count == 0 &&
+            term->as.call_indirect.dest.local < L) {
+            memcpy(&origins[term->as.call_indirect.dest.local * L], row_tmp, L);
+        }
+        return;
+    }
     if (term->kind != MIR_TERM_CALL) {
         return;
     }
@@ -1498,6 +1574,12 @@ static void borrowck_lifetimes_fn(const MirModule *mir, const MirFn *fn,
             case MIR_TERM_CALL_DYN:
                 if (join_lt_succ(in_orig, reachable, LL,
                                  blk->term.as.call_dyn.target, cur_orig)) {
+                    changed = true;
+                }
+                break;
+            case MIR_TERM_CALL_INDIRECT:
+                if (join_lt_succ(in_orig, reachable, LL,
+                                 blk->term.as.call_indirect.target, cur_orig)) {
                     changed = true;
                 }
                 break;

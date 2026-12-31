@@ -571,6 +571,287 @@ TEST(test_comptime_should_fail_ok_err_type_on_non_result) {
     }
 }
 
+TEST(test_comptime_enum_impl_reflection) {
+    ComptimeFixture fx;
+    fixture_run(
+        &fx,
+        "trait Tag {\n"
+        "    fn tag_id(self: &Self) -> i32;\n"
+        "}\n"
+        "enum PlainEnum { A, B(i32) }\n"
+        "enum DropEnum { One, Two(i32) }\n"
+        "impl Tag for PlainEnum {\n"
+        "    fn tag_id(self: &Self) -> i32 {\n"
+        "        return match self {\n"
+        "            Self::A => 1,\n"
+        "            Self::B(v) => (*v) + 2,\n"
+        "        };\n"
+        "    }\n"
+        "}\n"
+        "impl DropEnum {\n"
+        "    fn drop(self: &mut Self) { let _ = self; }\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    comptime assert(PlainEnum.implements(Tag), \"PlainEnum implements Tag\");\n"
+        "    comptime assert(!DropEnum.implements(Tag), \"DropEnum does not implement Tag\");\n"
+        "    comptime assert(!PlainEnum.needs_drop(), \"PlainEnum no drop\");\n"
+        "    comptime assert(PlainEnum.is_copy(), \"PlainEnum is copy\");\n"
+        "    comptime assert(DropEnum.needs_drop(), \"DropEnum needs drop\");\n"
+        "    comptime assert(!DropEnum.is_copy(), \"DropEnum is not copy\");\n"
+        "    let p: PlainEnum = PlainEnum::B(40);\n"
+        "    return p.tag_id();\n"
+        "}\n");
+    ASSERT_TRUE(fx.ok);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_NOT_NULL(fx.mir);
+
+    char c_buf[16384];
+    ASSERT_EQ_INT(compile_and_exec_mir(fx.mir, c_buf, sizeof(c_buf)), 42);
+    fixture_free(&fx);
+}
+
+TEST(test_comptime_config_target_host_defaults_and_errors) {
+    /* 1. Host defaults in comptime assert, const, comptime if, and runtime */
+    {
+        ComptimeFixture fx;
+        fixture_run(
+            &fx,
+            "const OS: &str = config.target_os();\n"
+            "const ARCH: &str = config.target_arch();\n"
+            "const PTR_BITS: usize = config.target_ptr_width();\n"
+            "fn main() -> i32 {\n"
+            "    comptime assert(\n"
+            "        config.target_ptr_width() == 64 || config.target_ptr_width() == 32,\n"
+            "        \"ptr width must be 32 or 64\"\n"
+            "    );\n"
+            "    comptime assert(OS == config.target_os(), \"const OS matches\");\n"
+            "    comptime assert(ARCH == config.target_arch(), \"const ARCH matches\");\n"
+            "    let _os: &str = config.target_os();\n"
+            "    let _arch: &str = config.target_arch();\n"
+            "    let w: usize = config.target_ptr_width();\n"
+            "    comptime if config.target_os() == \"nonexistent_os\" {\n"
+            "        return undefined_symbol_must_be_pruned;\n"
+            "    } else {\n"
+            "        if w == PTR_BITS && (w == 64 || w == 32) {\n"
+            "            return 42;\n"
+            "        }\n"
+            "        return 1;\n"
+            "    }\n"
+            "}\n");
+        ASSERT_TRUE(fx.ok);
+        ASSERT_FALSE(diag_has_errors(&fx.diags));
+        ASSERT_NOT_NULL(fx.mir);
+
+        char c_buf[16384];
+        ASSERT_EQ_INT(compile_and_exec_mir(fx.mir, c_buf, sizeof(c_buf)), 42);
+        fixture_free(&fx);
+    }
+
+    /* 2. Wrong argument count for config.target_os("linux") -> E0504 */
+    {
+        ComptimeFixture fx;
+        fixture_run(&fx,
+                    "fn main() -> i32 {\n"
+                    "    comptime { let _ = config.target_os(\"linux\"); }\n"
+                    "    return 0;\n"
+                    "}\n");
+        ASSERT_FALSE(fx.ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0504");
+        fixture_free(&fx);
+    }
+
+    /* 3. Wrong argument count for config.target_arch(1) -> E0504 */
+    {
+        ComptimeFixture fx;
+        fixture_run(&fx,
+                    "fn main() -> i32 {\n"
+                    "    comptime { let _ = config.target_arch(1); }\n"
+                    "    return 0;\n"
+                    "}\n");
+        ASSERT_FALSE(fx.ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0504");
+        fixture_free(&fx);
+    }
+
+    /* 4. Wrong argument count for config.target_ptr_width(64) -> E0504 */
+    {
+        ComptimeFixture fx;
+        fixture_run(&fx,
+                    "fn main() -> i32 {\n"
+                    "    comptime { let _ = config.target_ptr_width(64); }\n"
+                    "    return 0;\n"
+                    "}\n");
+        ASSERT_FALSE(fx.ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0504");
+        fixture_free(&fx);
+    }
+}
+
+TEST(test_comptime_config_target_overrides_and_dead_branch_pruning) {
+    const char *src =
+        "fn main() -> i32 {\n"
+        "    comptime if config.target_os() == \"windows\" {\n"
+        "        comptime assert(config.target_arch() == \"aarch64\", \"win arch\");\n"
+        "        comptime assert(config.target_ptr_width() == 32, \"win 32-bit\");\n"
+        "        return 11;\n"
+        "    } else comptime if config.target_os() == \"macos\" {\n"
+        "        return invalid_unpruned_macos_ident;\n"
+        "    } else {\n"
+        "        comptime assert(config.target_os() == \"linux\", \"linux os\");\n"
+        "        comptime assert(config.target_arch() == \"x86_64\", \"linux arch\");\n"
+        "        comptime assert(config.target_ptr_width() == 64, \"linux 64-bit\");\n"
+        "        return 22;\n"
+        "    }\n"
+        "}\n";
+
+    /* 1. Simulated Windows / aarch64 / 32-bit target -> returns 11 */
+    {
+        ComptimeFixture fx;
+        memset(&fx, 0, sizeof(fx));
+        arena_init(&fx.arena, 0);
+        interner_init(&fx.interner, &fx.arena, 64);
+        source_map_init(&fx.sm, &fx.arena);
+        diag_bag_init(&fx.diags, &fx.arena);
+
+        FileId fid = source_map_add(&fx.sm, "win.wd", src, strlen(src));
+        Parser parser;
+        parser_init(&parser, fid, &fx.sm, &fx.arena, &fx.interner, &fx.diags);
+        AstModule *parsed = parser_parse_module(&parser);
+        ASSERT_NOT_NULL(parsed);
+
+        ComptimeConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.target_os = "windows";
+        cfg.target_arch = "aarch64";
+        cfg.target_ptr_width = 32;
+
+        fx.ast = comptime_eval_module_ex(parsed, &fx.arena, &fx.interner,
+                                         &fx.diags, &cfg, NULL, NULL);
+        ASSERT_FALSE(diag_has_errors(&fx.diags));
+        ASSERT_NOT_NULL(fx.ast);
+        fx.sema = sema_check_module(fx.ast, &fx.arena, &fx.interner, &fx.diags);
+        ASSERT_FALSE(diag_has_errors(&fx.diags));
+        fx.mir = mir_lower_module(fx.sema, &fx.arena, &fx.interner);
+        ASSERT_NOT_NULL(fx.mir);
+        ASSERT_TRUE(borrowck_check_module(fx.mir, &fx.diags));
+        mir_drop_elaborate(fx.mir, &fx.interner);
+
+        char c_buf[16384];
+        ASSERT_EQ_INT(compile_and_exec_mir(fx.mir, c_buf, sizeof(c_buf)), 11);
+        fixture_free(&fx);
+    }
+
+    /* 2. Simulated Linux / x86_64 / 64-bit target -> returns 22 */
+    {
+        ComptimeFixture fx;
+        memset(&fx, 0, sizeof(fx));
+        arena_init(&fx.arena, 0);
+        interner_init(&fx.interner, &fx.arena, 64);
+        source_map_init(&fx.sm, &fx.arena);
+        diag_bag_init(&fx.diags, &fx.arena);
+
+        FileId fid = source_map_add(&fx.sm, "lin.wd", src, strlen(src));
+        Parser parser;
+        parser_init(&parser, fid, &fx.sm, &fx.arena, &fx.interner, &fx.diags);
+        AstModule *parsed = parser_parse_module(&parser);
+        ASSERT_NOT_NULL(parsed);
+
+        ComptimeConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.target_os = "linux";
+        cfg.target_arch = "x86_64";
+        cfg.target_ptr_width = 64;
+
+        fx.ast = comptime_eval_module_ex(parsed, &fx.arena, &fx.interner,
+                                         &fx.diags, &cfg, NULL, NULL);
+        ASSERT_FALSE(diag_has_errors(&fx.diags));
+        ASSERT_NOT_NULL(fx.ast);
+        fx.sema = sema_check_module(fx.ast, &fx.arena, &fx.interner, &fx.diags);
+        ASSERT_FALSE(diag_has_errors(&fx.diags));
+        fx.mir = mir_lower_module(fx.sema, &fx.arena, &fx.interner);
+        ASSERT_NOT_NULL(fx.mir);
+        ASSERT_TRUE(borrowck_check_module(fx.mir, &fx.diags));
+        mir_drop_elaborate(fx.mir, &fx.interner);
+
+        char c_buf[16384];
+        ASSERT_EQ_INT(compile_and_exec_mir(fx.mir, c_buf, sizeof(c_buf)), 22);
+        fixture_free(&fx);
+    }
+}
+
+TEST(test_comptime_primitives_reflection_and_float_char_eval) {
+    ComptimeFixture fx;
+    fixture_run(
+        &fx,
+        "const C_A: u8 = b'A';\n"
+        "const C_PI: f64 = 3.5 + 0.5;\n"
+        "fn main() -> i32 {\n"
+        "    comptime {\n"
+        "        comptime assert(i8.size() == 1, \"i8 size\");\n"
+        "        comptime assert(i8.align() == 1, \"i8 align\");\n"
+        "        comptime assert(i8.is_c_abi(), \"i8 c_abi\");\n"
+        "        comptime assert(i8.is_copy(), \"i8 copy\");\n"
+        "        comptime assert(!i8.needs_drop(), \"i8 drop\");\n"
+        "        comptime assert(i16.size() == 2, \"i16 size\");\n"
+        "        comptime assert(i16.align() == 2, \"i16 align\");\n"
+        "        comptime assert(u16.size() == 2, \"u16 size\");\n"
+        "        comptime assert(u16.align() == 2, \"u16 align\");\n"
+        "        comptime assert(f32.size() == 4, \"f32 size\");\n"
+        "        comptime assert(f32.align() == 4, \"f32 align\");\n"
+        "        comptime assert(f32.is_c_abi(), \"f32 c_abi\");\n"
+        "        comptime assert(f32.is_copy(), \"f32 copy\");\n"
+        "        comptime assert(f64.size() == 8, \"f64 size\");\n"
+        "        comptime assert(f64.align() == 8, \"f64 align\");\n"
+        "        comptime assert(f64.is_c_abi(), \"f64 c_abi\");\n"
+        "        comptime assert(f64.is_copy(), \"f64 copy\");\n"
+        "        comptime assert(b'a' == 97, \"byte lit\");\n"
+        "        comptime assert('A' == 65, \"char lit\");\n"
+        "        comptime assert((2.5 * 4.0) == 10.0, \"float math\");\n"
+        "    }\n"
+        "    let x: i32 = (C_A as i32) + (C_PI as i32);\n"
+        "    return x;\n"
+        "}\n");
+
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_NOT_NULL(fx.mir);
+
+    char c_buf[16384];
+    ASSERT_EQ_INT(compile_and_exec_mir(fx.mir, c_buf, sizeof(c_buf)), 69);
+    fixture_free(&fx);
+}
+
+TEST(test_comptime_type_alias_reflection_and_type_call) {
+    ComptimeFixture fx;
+    fixture_run(
+        &fx,
+        "type MyInt = i32;\n"
+        "type Word = u16;\n"
+        "fn Pair(comptime T: type) -> type {\n"
+        "    return struct { a: T, b: T };\n"
+        "}\n"
+        "type IntPair = Pair(MyInt);\n"
+        "fn main() -> i32 {\n"
+        "    comptime {\n"
+        "        comptime assert(MyInt == i32, \"alias identity\");\n"
+        "        comptime assert(Word.size() == 2, \"word size\");\n"
+        "        comptime assert(IntPair == Pair(i32), \"pair alias identity\");\n"
+        "        comptime assert(IntPair.size() == 8, \"pair size\");\n"
+        "    }\n"
+        "    let p: IntPair = IntPair { a: 17, b: 25 };\n"
+        "    return p.a + p.b;\n"
+        "}\n");
+
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_NOT_NULL(fx.mir);
+
+    char c_buf[16384];
+    ASSERT_EQ_INT(compile_and_exec_mir(fx.mir, c_buf, sizeof(c_buf)), 42);
+    fixture_free(&fx);
+}
+
 int main(void) {
     RUN_TEST(test_comptime_constant_folding_and_fn_calls);
     RUN_TEST(test_comptime_assert_pass_and_fail_with_exact_span);
@@ -585,5 +866,10 @@ int main(void) {
     RUN_TEST(test_comptime_align_and_result_reflection);
     RUN_TEST(test_comptime_needs_drop_and_is_copy_reflection);
     RUN_TEST(test_comptime_should_fail_ok_err_type_on_non_result);
+    RUN_TEST(test_comptime_enum_impl_reflection);
+    RUN_TEST(test_comptime_config_target_host_defaults_and_errors);
+    RUN_TEST(test_comptime_config_target_overrides_and_dead_branch_pruning);
+    RUN_TEST(test_comptime_primitives_reflection_and_float_char_eval);
+    RUN_TEST(test_comptime_type_alias_reflection_and_type_call);
     return TEST_REPORT("comptime");
 }

@@ -8,7 +8,7 @@ This document specifies the `scroll.toml` package manifest format, multi-file sc
 
 ```text
 ward build [file.wd | dir | scroll.toml] [--emit=ast|mir|c] [-o <out>] [-p <pkg>]
-ward run   [file.wd | dir | scroll.toml] [--emit=ast|mir|c] [-p <pkg>]
+ward run   [file.wd | dir | scroll.toml] [--emit=ast|mir|c] [-p <pkg>] [-- <args...>]
 ward check [file.wd | dir | scroll.toml] [-p <pkg>]
 ward clean [dir]
 ward -h | --help
@@ -16,7 +16,7 @@ ward -V | --version
 ```
 
 - **`ward build`:** Compiles a single `.wd` file, a `scroll.toml` package, or all members of a `[workspace]`. In scroll mode, generated C11, compiled `[c-dependencies]` object files, and linked binaries (or `<name>.o` for library scrolls without `fn main`) are written to `<scroll_dir>/.ward/build/` (or `<workspace_root>/.ward/build/` when part of a workspace, unless `-o <out>` overrides the output path).
-- **`ward run`:** Builds and immediately executes the resulting binary, returning the binary's exit code. In a workspace, runs the unique binary member (or the member selected via `-p <pkg>` / `--package <pkg>`).
+- **`ward run`:** Builds and immediately executes the resulting binary, returning the binary's exit code. In a workspace, runs the unique binary member (or the member selected via `-p <pkg>` / `--package <pkg>`). Arguments placed after `--` are forwarded verbatim to the executed binary as `argv[1..]`.
 - **`ward check`:** Runs the full frontend and safety pipeline (Lexer → Parser → Comptime/Monomorphization → Sema → MIR → Lexical Borrow Checker) **without** C11 codegen or invoking `cc`. In a workspace, checks all members (or the member selected via `-p <pkg>`). Exits `0` on success or `1` on diagnostics.
 - **`ward clean`:** Recursively deletes `.ward/` in the current directory (or `[dir]`), plus any member `.ward/` directories when invoked on a workspace. Safe no-op if `.ward/` does not exist.
 - **`-p <pkg>`, `--package <pkg>`:** Selects a specific workspace member by its `[scroll] name` (also accepts `--package=<pkg>`).

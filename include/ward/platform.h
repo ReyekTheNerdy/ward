@@ -15,8 +15,10 @@
 int ward_plat_run_process(const char *program, char *const *argv,
                           char *err_buf, size_t err_buf_size);
 
-/* Execute a compiled binary with no arguments, storing its exit code in
+/* Execute a compiled binary with optional arguments, storing its exit code in
  * *out_exit_code. Returns 0 if the binary exited normally, -1 otherwise. */
+int ward_plat_exec_binary_args(const char *bin_path, const char *const *args,
+                               size_t arg_count, int *out_exit_code);
 int ward_plat_exec_binary(const char *bin_path, int *out_exit_code);
 
 /* Path queries & directory operations. */

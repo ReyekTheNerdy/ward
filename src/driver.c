@@ -134,6 +134,16 @@ bool ward_parse_args(int argc, const char *const *argv, WardOptions *out_opts,
                 return false;
             }
             out_opts->package_name = val;
+        } else if (strcmp(arg, "--") == 0) {
+            if (out_opts->cmd != WARD_CMD_RUN) {
+                set_err(err_buf, err_buf_size,
+                        "unexpected '--' (program arguments are only "
+                        "supported for 'ward run')");
+                return false;
+            }
+            out_opts->run_args = &argv[i + 1];
+            out_opts->run_arg_count = (size_t)(argc - (i + 1));
+            break;
         } else if (arg[0] == '-') {
             set_err(err_buf, err_buf_size, "unknown option '%s'", arg);
             return false;
@@ -173,6 +183,12 @@ int ward_cc_compile_c11(const char *cc_path, const char *c_source_path,
 
 int ward_exec_binary(const char *bin_path, int *out_exit_code) {
     return ward_plat_exec_binary(bin_path, out_exit_code);
+}
+
+int ward_exec_binary_args(const char *bin_path, const char *const *args,
+                          size_t arg_count, int *out_exit_code) {
+    return ward_plat_exec_binary_args(bin_path, args, arg_count,
+                                      out_exit_code);
 }
 
 static char *read_file_to_arena(Arena *arena, const char *path,
@@ -476,7 +492,8 @@ static bool mir_has_entry_main(const MirModule *mir) {
             continue;
         }
         const char *name = interner_cstr(mir->interner, fn->name);
-        if (name != NULL && strcmp(name, "main") == 0 && fn->param_count == 0) {
+        if (name != NULL && strcmp(name, "main") == 0 &&
+            (fn->param_count == 0 || fn->param_count == 2)) {
             return true;
         }
     }
@@ -851,7 +868,8 @@ static int run_single_scroll(const WardOptions *opts, const char *scroll_dir,
     int result = 0;
     if (opts->cmd == WARD_CMD_RUN && execute_if_run) {
         int child_exit = 1;
-        int exec_rc = ward_exec_binary(bin_path, &child_exit);
+        int exec_rc = ward_exec_binary_args(bin_path, opts->run_args,
+                                            opts->run_arg_count, &child_exit);
         if (exec_rc != 0) {
             diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
                        "failed to execute compiled binary");
@@ -1039,7 +1057,8 @@ static int run_workspace(const WardOptions *opts, const ScrollManifest *ws,
     }
 
     int child_exit = 1;
-    if (ward_exec_binary(runnable_bin, &child_exit) != 0) {
+    if (ward_exec_binary_args(runnable_bin, opts->run_args,
+                              opts->run_arg_count, &child_exit) != 0) {
         diag_error(bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
                    "failed to execute compiled binary '%s'", runnable_bin);
         emit_diag_bag(sm, bag, err_stream);
@@ -1060,13 +1079,14 @@ int ward_driver_run(const WardOptions *opts, FILE *out_stream,
     if (opts->cmd == WARD_CMD_HELP) {
         if (out_stream != NULL) {
             fputs("Usage:\n"
-                  "  ward <command> [path] [options]\n"
+                  "  ward <command> [path] [options] [-- <args...>]\n"
                   "  ward [options]\n"
                   "\n"
                   "Commands:\n"
                   "  build [path]    Compile a .wd file or scroll.toml project\n"
                   "  run   [path]    Build and execute a .wd file or "
                   "scroll.toml project\n"
+                  "                  (pass program args after '--')\n"
                   "  check [path]    Type-check and borrow-check without "
                   "generating code\n"
                   "  clean [dir]     Remove the .ward build directory\n"
@@ -1362,7 +1382,8 @@ int ward_driver_run(const WardOptions *opts, FILE *out_stream,
     int result = 0;
     if (opts->cmd == WARD_CMD_RUN) {
         int child_exit = 1;
-        int exec_rc = ward_exec_binary(run_bin_path, &child_exit);
+        int exec_rc = ward_exec_binary_args(run_bin_path, opts->run_args,
+                                            opts->run_arg_count, &child_exit);
         (void)ward_plat_remove_file(run_bin_path);
         (void)ward_plat_rmdir(tmp_dir);
         if (exec_rc != 0) {

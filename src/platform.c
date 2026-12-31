@@ -167,7 +167,8 @@ int ward_plat_run_process(const char *program, char *const *argv,
     return (int)exit_code;
 }
 
-int ward_plat_exec_binary(const char *bin_path, int *out_exit_code) {
+int ward_plat_exec_binary_args(const char *bin_path, const char *const *args,
+                               size_t arg_count, int *out_exit_code) {
     if (out_exit_code != NULL) {
         *out_exit_code = -1;
     }
@@ -175,11 +176,17 @@ int ward_plat_exec_binary(const char *bin_path, int *out_exit_code) {
         return -1;
     }
 
-    char cmdline[1024];
+    char cmdline[8192];
     size_t cmd_len = 0;
     cmdline[0] = '\0';
     if (!append_win_arg(cmdline, sizeof(cmdline), &cmd_len, bin_path)) {
         return -1;
+    }
+    for (size_t i = 0; i < arg_count; i++) {
+        const char *arg = (args != NULL && args[i] != NULL) ? args[i] : "";
+        if (!append_win_arg(cmdline, sizeof(cmdline), &cmd_len, arg)) {
+            return -1;
+        }
     }
 
     STARTUPINFOA si;
@@ -205,6 +212,10 @@ int ward_plat_exec_binary(const char *bin_path, int *out_exit_code) {
         *out_exit_code = (int)exit_code;
     }
     return 0;
+}
+
+int ward_plat_exec_binary(const char *bin_path, int *out_exit_code) {
+    return ward_plat_exec_binary_args(bin_path, NULL, 0, out_exit_code);
 }
 
 bool ward_plat_is_dir(const char *path) {
@@ -398,7 +409,8 @@ int ward_plat_run_process(const char *program, char *const *argv,
     return -1;
 }
 
-int ward_plat_exec_binary(const char *bin_path, int *out_exit_code) {
+int ward_plat_exec_binary_args(const char *bin_path, const char *const *args,
+                               size_t arg_count, int *out_exit_code) {
     if (out_exit_code != NULL) {
         *out_exit_code = -1;
     }
@@ -406,16 +418,28 @@ int ward_plat_exec_binary(const char *bin_path, int *out_exit_code) {
         return -1;
     }
 
+    char **argv = malloc((arg_count + 2) * sizeof(char *));
+    if (argv == NULL) {
+        return -1;
+    }
+    argv[0] = (char *)bin_path;
+    for (size_t i = 0; i < arg_count; i++) {
+        argv[i + 1] = (char *)((args != NULL && args[i] != NULL) ? args[i] : "");
+    }
+    argv[arg_count + 1] = NULL;
+
     pid_t pid = fork();
     if (pid < 0) {
+        free(argv);
         return -1;
     }
 
     if (pid == 0) {
-        char *const argv[] = {(char *)bin_path, NULL};
         execv(bin_path, argv);
         _exit(127);
     }
+
+    free(argv);
 
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
@@ -435,6 +459,10 @@ int ward_plat_exec_binary(const char *bin_path, int *out_exit_code) {
         *out_exit_code = 128 + WTERMSIG(status);
     }
     return -1;
+}
+
+int ward_plat_exec_binary(const char *bin_path, int *out_exit_code) {
+    return ward_plat_exec_binary_args(bin_path, NULL, 0, out_exit_code);
 }
 
 bool ward_plat_is_dir(const char *path) {

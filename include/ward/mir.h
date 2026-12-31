@@ -49,11 +49,13 @@ typedef enum MirConstKind {
     MIR_CONST_UNIT = 0,
     MIR_CONST_BOOL,
     MIR_CONST_INT,
+    MIR_CONST_FLOAT,
     MIR_CONST_STR,
     MIR_CONST_NONE,
     MIR_CONST_STATIC_REF,
     MIR_CONST_NAMED_STATIC_VAL,
-    MIR_CONST_NAMED_STATIC_REF
+    MIR_CONST_NAMED_STATIC_REF,
+    MIR_CONST_FN_PTR
 } MirConstKind;
 
 typedef struct MirConst {
@@ -62,6 +64,7 @@ typedef struct MirConst {
     union {
         bool bool_val;
         int64_t int_val;
+        double float_val;
         SymId str_sym;
         uint32_t rodata_id;
     } as;
@@ -110,7 +113,8 @@ typedef enum MirAggrKind {
     MIR_AGGR_STRUCT = 0,
     MIR_AGGR_ENUM,
     MIR_AGGR_OPTION,
-    MIR_AGGR_RESULT
+    MIR_AGGR_RESULT,
+    MIR_AGGR_ARRAY
 } MirAggrKind;
 
 typedef enum MirRvalueKind {
@@ -259,6 +263,7 @@ typedef enum MirTermKind {
     MIR_TERM_SWITCH_INT,
     MIR_TERM_CALL,
     MIR_TERM_CALL_DYN,
+    MIR_TERM_CALL_INDIRECT,
     MIR_TERM_DROP,
     MIR_TERM_RETURN
 } MirTermKind;
@@ -294,6 +299,14 @@ typedef struct MirTerminator {
             MirPlace dest;
             MirBlockId target;
         } call_dyn;
+        struct {
+            MirOperand callee;
+            TypeId ret_type;
+            MirOperand *args;
+            size_t arg_count;
+            MirPlace dest;
+            MirBlockId target;
+        } call_indirect;
         struct {
             MirPlace place;
             uint32_t drop_fn_id;
@@ -331,7 +344,9 @@ typedef struct MirStatic {
     uint32_t id;
     SymId name; /* SYM_INVALID for comptime .rodata, non-invalid for `static` */
     TypeId type;
+    bool is_mut;
     MirConst init;
+    const AstExpr *init_expr; /* For named `static` / `static mut` items */
 } MirStatic;
 
 typedef struct MirModule {

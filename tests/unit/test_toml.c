@@ -360,7 +360,8 @@ TEST(test_comptime_config_feature_switching) {
         ASSERT_NOT_NULL(ast);
 
         const char *feats[] = {"fast"};
-        ComptimeConfig cfg = {feats, 1};
+        ComptimeConfig cfg = {.enabled_features = feats,
+                              .enabled_feature_count = 1};
         ast = mono_module_with_config(ast, &arena, &interner, &diags, &cfg);
         ASSERT_FALSE(diag_has_errors(&diags));
         SemaModule *sema = sema_check_module(ast, &arena, &interner, &diags);
@@ -393,7 +394,8 @@ TEST(test_comptime_config_feature_switching) {
         AstModule *ast = parser_parse_module(&p);
         ASSERT_NOT_NULL(ast);
 
-        ComptimeConfig cfg = {NULL, 0};
+        ComptimeConfig cfg = {.enabled_features = NULL,
+                              .enabled_feature_count = 0};
         ast = mono_module_with_config(ast, &arena, &interner, &diags, &cfg);
         ASSERT_FALSE(diag_has_errors(&diags));
         SemaModule *sema = sema_check_module(ast, &arena, &interner, &diags);

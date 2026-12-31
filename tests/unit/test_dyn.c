@@ -330,9 +330,65 @@ TEST(test_dyn_should_fail_borrowck_aliasing_and_dangling) {
     }
 }
 
+TEST(test_dyn_enum_vtable_and_drop_in_place_golden) {
+    DynFixture fx;
+    fixture_run(
+        &fx,
+        "trait Measure {\n"
+        "    fn value(self: &Self) -> i32;\n"
+        "    fn clear(self: &mut Self);\n"
+        "}\n"
+        "enum Token {\n"
+        "    Eof,\n"
+        "    Num(i32)\n"
+        "}\n"
+        "impl Token {\n"
+        "    fn drop(self: &mut Self) { let _ = self; }\n"
+        "}\n"
+        "impl Measure for Token {\n"
+        "    fn value(self: &Self) -> i32 {\n"
+        "        return match self {\n"
+        "            Self::Eof => 0,\n"
+        "            Self::Num(n) => *n,\n"
+        "        };\n"
+        "    }\n"
+        "    fn clear(self: &mut Self) {\n"
+        "        *self = Self::Eof;\n"
+        "    }\n"
+        "}\n"
+        "fn inspect(m: &dyn Measure) -> i32 {\n"
+        "    return m.value();\n"
+        "}\n"
+        "fn wipe(m: &mut dyn Measure) {\n"
+        "    m.clear();\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    var t: Token = Token::Num(42);\n"
+        "    let v: i32 = inspect(&t);\n"
+        "    wipe(&mut t);\n"
+        "    return v + inspect(&t);\n"
+        "}\n");
+
+    ASSERT_TRUE(fx.sema_ok);
+    ASSERT_TRUE(fx.borrowck_ok);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_NOT_NULL(fx.mir);
+
+    char c_buf[16384];
+    size_t n = codegen_c_module(fx.mir, c_buf, sizeof(c_buf));
+    ASSERT_TRUE(n > 0);
+
+    ASSERT_STR_CONTAINS(c_buf, "ward_vtable_drop_Measure__Token(void *_p)");
+    ASSERT_STR_CONTAINS(c_buf, "ward_Token__drop((ward_enum_Token *)_p);");
+    ASSERT_STR_CONTAINS(c_buf, "ward_vtable_Measure__Token");
+
+    fixture_free(&fx);
+}
+
 int main(void) {
     RUN_TEST(test_dyn_vtable_layout_and_dispatch_golden);
     RUN_TEST(test_dyn_should_fail_unimplemented_trait_and_mut_coercion);
     RUN_TEST(test_dyn_should_fail_borrowck_aliasing_and_dangling);
+    RUN_TEST(test_dyn_enum_vtable_and_drop_in_place_golden);
     return TEST_REPORT("dyn");
 }

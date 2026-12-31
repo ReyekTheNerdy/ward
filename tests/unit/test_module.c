@@ -639,7 +639,7 @@ TEST(test_module_load_scrolls_use_reexport_and_isolation) {
     ASSERT_STR_CONTAINS(c_buf, "ward_alpha__compute");
     ASSERT_STR_CONTAINS(c_buf, "ward_beta__compute");
     ASSERT_STR_CONTAINS(c_buf, "ward_alpha__inner__helper");
-    ASSERT_STR_CONTAINS(c_buf, "int main(void)");
+    ASSERT_STR_CONTAINS(c_buf, "int main(int argc, char **argv)");
 
     (void)ward_plat_rm_rf(tmp);
 }
@@ -728,6 +728,81 @@ TEST(test_module_load_scrolls_visibility_enforcement) {
     (void)ward_plat_rm_rf(tmp);
 }
 
+TEST(test_module_use_as_renaming_and_pub_type_alias_visibility) {
+    char tmp[512];
+    ASSERT_EQ_INT(ward_plat_mkdtemp("ward_mod_alias_", tmp, sizeof(tmp)), 0);
+
+    char p[640];
+    /* a.wd and b.wd both export Item, make(), and pub type Val */
+    (void)snprintf(p, sizeof(p), "%s/a.wd", tmp);
+    ASSERT_TRUE(write_text(
+        p,
+        "type Secret = i32;\n"
+        "pub type Val = i32;\n"
+        "pub struct Item { pub v: Val }\n"
+        "pub fn make(x: Val) -> Item { return Item { v: x + 1 }; }\n"));
+
+    (void)snprintf(p, sizeof(p), "%s/b.wd", tmp);
+    ASSERT_TRUE(write_text(
+        p,
+        "pub type Val = i32;\n"
+        "pub struct Item { pub v: Val }\n"
+        "pub fn make(x: Val) -> Item { return Item { v: x * 2 }; }\n"));
+
+    /* reexport.wd: pub use with `as` */
+    (void)snprintf(p, sizeof(p), "%s/reexport.wd", tmp);
+    ASSERT_TRUE(write_text(
+        p,
+        "pub use super::a::{Item as ReItem, make as make_re};\n"));
+
+    char main_p[640];
+    (void)snprintf(main_p, sizeof(main_p), "%s/main.wd", tmp);
+    ASSERT_TRUE(write_text(
+        main_p,
+        "mod a;\n"
+        "mod b;\n"
+        "mod reexport;\n"
+        "use a::Item as ItemA;\n"
+        "use a::make as make_a;\n"
+        "use b::{Item as ItemB, make as make_b, Val as ValB};\n"
+        "use reexport::{ReItem, make_re};\n"
+        "fn main() -> i32 {\n"
+        "    let x: ItemA = make_a(10);\n"
+        "    let y: ItemB = make_b(10 as ValB);\n"
+        "    let z: ReItem = make_re(5);\n"
+        "    return x.v + y.v + z.v;\n"
+        "}\n"));
+
+    char err_buf[4096];
+    bool ok = compile_to_c(main_p, NULL, 0, err_buf, sizeof(err_buf));
+    if (!ok) {
+        fprintf(stderr, "use-as test failed:\n%s\n", err_buf);
+    }
+    ASSERT_TRUE(ok);
+
+    /* Private `type Secret` from module `a` -> E0311 */
+    ASSERT_TRUE(write_text(
+        main_p,
+        "mod a;\n"
+        "use a::Secret as S;\n"
+        "fn main() { let _x: S = 1; }\n"));
+    ASSERT_FALSE(compile_to_c(main_p, NULL, 0, err_buf, sizeof(err_buf)));
+    ASSERT_STR_CONTAINS(err_buf, "E0311");
+
+    /* Conflicting unaliased imports `use a::Item; use b::Item;` -> E0301 */
+    ASSERT_TRUE(write_text(
+        main_p,
+        "mod a;\n"
+        "mod b;\n"
+        "use a::Item;\n"
+        "use b::Item;\n"
+        "fn main() {}\n"));
+    ASSERT_FALSE(compile_to_c(main_p, NULL, 0, err_buf, sizeof(err_buf)));
+    ASSERT_STR_CONTAINS(err_buf, "E0301");
+
+    (void)ward_plat_rm_rf(tmp);
+}
+
 int main(void) {
     RUN_TEST(test_module_load_mangling_use_and_nested_mod_wd);
     RUN_TEST(test_module_should_fail_private_item_access);
@@ -738,5 +813,6 @@ int main(void) {
     RUN_TEST(test_module_scroll_root_prefix_and_reject_crate);
     RUN_TEST(test_module_load_scrolls_use_reexport_and_isolation);
     RUN_TEST(test_module_load_scrolls_visibility_enforcement);
+    RUN_TEST(test_module_use_as_renaming_and_pub_type_alias_visibility);
     return TEST_REPORT("module");
 }

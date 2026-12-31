@@ -707,6 +707,141 @@ TEST(test_parse_anon_struct_lifetimes_trait_impl_and_type_call_impl) {
     fixture_free(&fx);
 }
 
+TEST(test_parse_static_mut_and_reject_const_mut) {
+    ParseFixture fx;
+    fixture_init(&fx,
+                 "static mut COUNTER: i32 = 0;\n"
+                 "pub static mut BUF: [u8; 4] = [0; 4];\n"
+                 "static LIMIT: i32 = 10;\n");
+
+    AstModule *mod = parser_parse_module(&fx.parser);
+    ASSERT_NOT_NULL(mod);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_EQ_SIZE(mod->item_count, 3);
+
+    char buf[2048];
+    ast_dump_module(mod, &fx.interner, buf, sizeof(buf));
+    ASSERT_STR_CONTAINS(buf, "(static mut COUNTER i32 0)");
+    ASSERT_STR_CONTAINS(buf, "(pub static mut BUF (array u8 4)");
+    ASSERT_STR_CONTAINS(buf, "(static LIMIT i32 10)");
+    fixture_free(&fx);
+
+    /* `const mut` must be rejected */
+    fixture_init(&fx, "const mut BAD: i32 = 1;\n");
+    (void)parser_parse_module(&fx.parser);
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0201");
+    fixture_free(&fx);
+}
+
+TEST(test_parse_fn_pointer_types) {
+    ParseFixture fx;
+    fixture_init(
+        &fx,
+        "struct VTable {\n"
+        "    op: fn(i32, i32) -> i32,\n"
+        "    notify: fn(),\n"
+        "    raw_cb: unsafe fn(*const u8) -> i32,\n"
+        "    c_cmp: extern \"C\" fn(*const u8, *const u8) -> i32,\n"
+        "    hook: Option<fn(i32) -> i32>\n"
+        "}\n"
+        "fn apply(f: fn(i32) -> i32, x: i32) -> i32 {\n"
+        "    return f(x);\n"
+        "}\n");
+
+    AstModule *mod = parser_parse_module(&fx.parser);
+    ASSERT_NOT_NULL(mod);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_EQ_SIZE(mod->item_count, 2);
+
+    char buf[4096];
+    ast_dump_module(mod, &fx.interner, buf, sizeof(buf));
+    ASSERT_STR_CONTAINS(buf, "(fn (i32 i32) -> i32)");
+    ASSERT_STR_CONTAINS(buf, "(fn () -> ())");
+    ASSERT_STR_CONTAINS(buf, "(unsafe fn ((*const u8)) -> i32)");
+    ASSERT_STR_CONTAINS(buf, "(Option (fn (i32) -> i32))");
+    fixture_free(&fx);
+}
+
+TEST(test_parse_char_byte_and_float_literals_and_patterns) {
+    ParseFixture fx;
+    fixture_init(
+        &fx,
+        "fn check<'a>(r: &'a u8, x: f64) -> i32 {\n"
+        "    let c = 'a';\n"
+        "    let b = b'\\n';\n"
+        "    let f: f32 = -3.25;\n"
+        "    let g: f64 = 1.5e2;\n"
+        "    match *r {\n"
+        "        b'a' | b'z' => 1,\n"
+        "        b'\\0' => 2,\n"
+        "        _ => 0,\n"
+        "    }\n"
+        "}\n");
+
+    AstModule *mod = parser_parse_module(&fx.parser);
+    ASSERT_NOT_NULL(mod);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_EQ_SIZE(mod->item_count, 1);
+
+    char buf[4096];
+    ast_dump_module(mod, &fx.interner, buf, sizeof(buf));
+    ASSERT_STR_CONTAINS(buf, "'a");
+    ASSERT_STR_CONTAINS(buf, "3.25");
+    fixture_free(&fx);
+}
+
+TEST(test_parse_explicit_array_literals_and_empty_array) {
+    ParseFixture fx;
+    fixture_init(
+        &fx,
+        "static HEX: [u8; 4] = [b'0', b'1', b'2', b'3',];\n"
+        "fn make() -> [i32; 3] {\n"
+        "    let _empty: [i32; 0] = [];\n"
+        "    let _single = [42];\n"
+        "    let _rep = [0; 4];\n"
+        "    return [1, 2, 3];\n"
+        "}\n");
+
+    AstModule *mod = parser_parse_module(&fx.parser);
+    ASSERT_NOT_NULL(mod);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_EQ_SIZE(mod->item_count, 2);
+
+    char buf[4096];
+    ast_dump_module(mod, &fx.interner, buf, sizeof(buf));
+    ASSERT_STR_CONTAINS(buf, "(array)");
+    ASSERT_STR_CONTAINS(buf, "(array 42)");
+    ASSERT_STR_CONTAINS(buf, "(array 1 2 3)");
+    ASSERT_STR_CONTAINS(buf, "(array-repeat 0 4)");
+    fixture_free(&fx);
+}
+
+TEST(test_parse_type_aliases_and_use_as_renaming) {
+    ParseFixture fx;
+    fixture_init(
+        &fx,
+        "use dep_a::Item as ItemA;\n"
+        "pub use dep_b::{Item as ItemB, Helper, Tag as TagB};\n"
+        "type Byte = u8;\n"
+        "pub type Callback = fn(i32, i32) -> i32;\n"
+        "type StrRef<'a> = &'a str;\n");
+
+    AstModule *mod = parser_parse_module(&fx.parser);
+    ASSERT_NOT_NULL(mod);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_EQ_SIZE(mod->item_count, 5);
+
+    char buf[4096];
+    ast_dump_module(mod, &fx.interner, buf, sizeof(buf));
+    ASSERT_STR_CONTAINS(buf, "(use dep_a::Item as ItemA)");
+    ASSERT_STR_CONTAINS(buf, "(pub use dep_b::{Item as ItemB, Helper, Tag as TagB})");
+    ASSERT_STR_CONTAINS(buf, "(type Byte u8)");
+    ASSERT_STR_CONTAINS(buf, "(pub type Callback (fn (i32 i32) -> i32))");
+    ASSERT_STR_CONTAINS(buf, "(type StrRef");
+    fixture_free(&fx);
+}
+
 int main(void) {
     RUN_TEST(test_parse_pratt_precedence_and_associativity);
     RUN_TEST(test_parse_extern_c_and_pointer_types);
@@ -729,5 +864,10 @@ int main(void) {
     RUN_TEST(test_parse_v02_unsafe_fn_and_blocks);
     RUN_TEST(test_parse_v02_mod_pub_use_and_qualified_paths);
     RUN_TEST(test_parse_anon_struct_lifetimes_trait_impl_and_type_call_impl);
+    RUN_TEST(test_parse_static_mut_and_reject_const_mut);
+    RUN_TEST(test_parse_fn_pointer_types);
+    RUN_TEST(test_parse_char_byte_and_float_literals_and_patterns);
+    RUN_TEST(test_parse_explicit_array_literals_and_empty_array);
+    RUN_TEST(test_parse_type_aliases_and_use_as_renaming);
     return TEST_REPORT("parser");
 }

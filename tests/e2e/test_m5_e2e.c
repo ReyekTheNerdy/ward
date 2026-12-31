@@ -515,9 +515,69 @@ TEST(test_m5_e2e_comptime_features_from_scroll_toml) {
     (void)rmdir(app_dir);
 }
 
+TEST(test_m5_e2e_comptime_target_platform_queries) {
+    char ward_bin[PATH_MAX];
+    get_abs_ward(ward_bin, sizeof(ward_bin));
+
+    char dir_tmpl[] = "/tmp/ward_m5_tgt_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    ASSERT_TRUE(dir != NULL);
+
+    char wd_path[600];
+    (void)snprintf(wd_path, sizeof(wd_path), "%s/target_info.wd", dir);
+
+    ASSERT_TRUE(write_text(
+        wd_path,
+        "extern \"C\" fn puts(s: *const u8) -> i32;\n"
+        "\n"
+        "fn main() -> i32 {\n"
+        "    let os: *const u8 = config.target_os();\n"
+        "    let _ = unsafe { puts(os) };\n"
+        "    comptime if config.target_os() == \"windows\" {\n"
+        "        // Pruned on POSIX hosts\n"
+        "        return win32_only_undefined_call();\n"
+        "    } else comptime if config.target_os() == \"linux\" ||\n"
+        "                       config.target_os() == \"macos\" ||\n"
+        "                       config.target_os() == \"freebsd\" {\n"
+        "        let bits: usize = config.target_ptr_width();\n"
+        "        let expected_bits: usize = comptime { usize.size() * 8 };\n"
+        "        let arch: &str = config.target_arch();\n"
+        "        if bits == expected_bits && arch.len() > 0 {\n"
+        "            return 42;\n"
+        "        }\n"
+        "        return 1;\n"
+        "    } else {\n"
+        "        return 2;\n"
+        "    }\n"
+        "}\n"));
+
+    char out[512];
+    char err[1024];
+    const char *run_argv[] = {ward_bin, "run", wd_path, NULL};
+    int rc = run_cmd_in_dir(dir, NULL, run_argv, out, sizeof(out), err,
+                            sizeof(err));
+    if (rc != 42) {
+        fprintf(stderr, "target query run failed (rc=%d):\nout:%s\nerr:%s\n",
+                rc, out, err);
+    }
+    ASSERT_EQ_INT(rc, 42);
+    ASSERT_STREQ(err, "");
+#if defined(__linux__)
+    ASSERT_STREQ(out, "linux\n");
+#elif defined(__APPLE__)
+    ASSERT_STREQ(out, "macos\n");
+#elif defined(__FreeBSD__)
+    ASSERT_STREQ(out, "freebsd\n");
+#endif
+
+    (void)unlink(wd_path);
+    (void)rmdir(dir);
+}
+
 int main(void) {
     RUN_TEST(test_m5_e2e_dynamic_dispatch);
     RUN_TEST(test_m5_e2e_multi_scroll_and_c_dependencies);
     RUN_TEST(test_m5_e2e_comptime_features_from_scroll_toml);
+    RUN_TEST(test_m5_e2e_comptime_target_platform_queries);
     return TEST_REPORT("m5_e2e");
 }

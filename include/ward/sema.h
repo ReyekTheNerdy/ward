@@ -26,18 +26,28 @@ typedef uint32_t TypeId;
 #define TYPE_I64 ((TypeId)11)
 #define TYPE_STR_SLICE ((TypeId)12)
 #define TYPE_STR_REF ((TypeId)13)
+#define TYPE_I8 ((TypeId)14)
+#define TYPE_I16 ((TypeId)15)
+#define TYPE_U16 ((TypeId)16)
+#define TYPE_F32 ((TypeId)17)
+#define TYPE_F64 ((TypeId)18)
 
 typedef enum TypeKind {
     TY_ERROR = 0,
     TY_UNIT,
     TY_BOOL,
+    TY_I8,
+    TY_I16,
     TY_I32,
-    TY_U8,
-    TY_USIZE,
+    TY_I64,
     TY_ISIZE,
+    TY_U8,
+    TY_U16,
     TY_U32,
     TY_U64,
-    TY_I64,
+    TY_USIZE,
+    TY_F32,
+    TY_F64,
     TY_PTR,
     TY_REF,
     TY_STRUCT,
@@ -46,7 +56,8 @@ typedef enum TypeKind {
     TY_RESULT,
     TY_ARRAY,
     TY_SLICE,
-    TY_DYN
+    TY_DYN,
+    TY_FN_PTR
 } TypeKind;
 
 typedef struct Type {
@@ -62,6 +73,10 @@ typedef struct Type {
     TypeId array_elem;
     uint64_t array_len;
     TypeId slice_elem;
+    bool fn_is_unsafe;
+    TypeId *fn_params;
+    size_t fn_param_count;
+    TypeId fn_ret;
 } Type;
 
 typedef struct SemaField {
@@ -98,6 +113,8 @@ typedef struct SemaEnum {
     TypeId type_id;
     const AstItem *ast;
     SymId name;
+    bool has_drop;
+    uint32_t drop_fn_id;
     SemaVariant *variants;
     size_t variant_count;
 } SemaEnum;
@@ -133,6 +150,7 @@ typedef struct SemaConst {
     SymId name;
     TypeId type;
     bool is_static;
+    bool is_mut;
 } SemaConst;
 
 typedef struct SemaFn {
@@ -241,6 +259,8 @@ bool sema_type_is_copy(const SemaModule *sema, TypeId id);
 const char *sema_type_name(const SemaModule *sema, TypeId id, char *buf,
                            size_t buf_size);
 
+TypeId sema_find_ref_type(const SemaModule *sema, bool is_mut, TypeId inner);
+
 TypeId sema_expr_type(const SemaModule *sema, const AstExpr *expr);
 bool sema_expr_var(const SemaModule *sema, const AstExpr *expr,
                    uint32_t *out_var_id);
@@ -274,6 +294,9 @@ bool sema_expr_slice_builtin(const SemaModule *sema, const AstExpr *expr,
                              uint32_t *out_op, bool *out_is_slice);
 bool sema_expr_ptr_builtin(const SemaModule *sema, const AstExpr *expr,
                            uint32_t *out_op);
+bool sema_expr_fn_val(const SemaModule *sema, const AstExpr *expr,
+                      uint32_t *out_fn_id);
+bool sema_expr_indirect_call(const SemaModule *sema, const AstExpr *expr);
 bool sema_stmt_var(const SemaModule *sema, const AstStmt *stmt,
                    uint32_t *out_var_id);
 bool sema_pat_info(const SemaModule *sema, const AstPattern *pat,

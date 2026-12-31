@@ -269,6 +269,22 @@ static void dump_type(AstWriter *w, const AstType *ty) {
         aw_sym(w, ty->as.dyn.trait_name);
         aw_putc(w, ')');
         break;
+    case AST_TYPE_FN_PTR:
+        aw_putc(w, '(');
+        if (ty->as.fn_ptr.is_unsafe) {
+            aw_puts(w, "unsafe ");
+        }
+        aw_puts(w, "fn (");
+        for (size_t i = 0; i < ty->as.fn_ptr.param_count; i++) {
+            if (i > 0) {
+                aw_putc(w, ' ');
+            }
+            dump_type(w, ty->as.fn_ptr.param_types[i]);
+        }
+        aw_puts(w, ") -> ");
+        dump_type(w, ty->as.fn_ptr.ret_type);
+        aw_putc(w, ')');
+        break;
     }
 }
 
@@ -288,6 +304,12 @@ static void dump_pattern(AstWriter *w, const AstPattern *pat) {
         break;
     case AST_PAT_INT:
         aw_printf(w, "%" PRId64, pat->int_val);
+        break;
+    case AST_PAT_CHAR:
+        aw_printf(w, "'\\x%02" PRIx64 "'", (uint64_t)pat->int_val);
+        break;
+    case AST_PAT_BYTE:
+        aw_printf(w, "b'\\x%02" PRIx64 "'", (uint64_t)pat->int_val);
         break;
     case AST_PAT_NONE:
         aw_puts(w, "None");
@@ -348,6 +370,15 @@ static void dump_expr(AstWriter *w, const AstExpr *expr) {
     switch (expr->kind) {
     case AST_EXPR_INT_LIT:
         aw_printf(w, "%" PRIu64, expr->as.int_val);
+        break;
+    case AST_EXPR_FLOAT_LIT:
+        aw_printf(w, "%.17g", expr->as.float_val);
+        break;
+    case AST_EXPR_CHAR_LIT:
+        aw_printf(w, "'\\x%02" PRIx64 "'", expr->as.int_val);
+        break;
+    case AST_EXPR_BYTE_LIT:
+        aw_printf(w, "b'\\x%02" PRIx64 "'", expr->as.int_val);
         break;
     case AST_EXPR_BOOL_LIT:
         aw_puts(w, expr->as.bool_val ? "true" : "false");
@@ -485,6 +516,14 @@ static void dump_expr(AstWriter *w, const AstExpr *expr) {
         dump_expr(w, expr->as.array_repeat.elem);
         aw_putc(w, ' ');
         dump_expr(w, expr->as.array_repeat.len_expr);
+        aw_putc(w, ')');
+        break;
+    case AST_EXPR_ARRAY_LIT:
+        aw_puts(w, "(array");
+        for (size_t i = 0; i < expr->as.array_lit.elem_count; i++) {
+            aw_putc(w, ' ');
+            dump_expr(w, expr->as.array_lit.elems[i]);
+        }
         aw_putc(w, ')');
         break;
     case AST_EXPR_INDEX:
@@ -803,12 +842,23 @@ static void dump_item(AstWriter *w, const AstItem *item, int depth) {
         if (item->is_pub) {
             aw_puts(w, "pub ");
         }
-        aw_puts(w, item->kind == AST_ITEM_CONST ? "const " : "static ");
+        if (item->kind == AST_ITEM_CONST) {
+            aw_puts(w, "const ");
+        } else {
+            aw_puts(w, item->is_mut ? "static mut " : "static ");
+        }
         aw_sym(w, item->name);
         aw_putc(w, ' ');
         dump_type(w, item->ret_type);
         aw_putc(w, ' ');
         dump_expr(w, item->init_expr);
+        aw_putc(w, ')');
+        break;
+    case AST_ITEM_TYPE_ALIAS:
+        aw_puts(w, item->is_pub ? "(pub type " : "(type ");
+        aw_sym(w, item->name);
+        aw_putc(w, ' ');
+        dump_type(w, item->ret_type);
         aw_putc(w, ')');
         break;
     case AST_ITEM_MOD:
@@ -824,6 +874,11 @@ static void dump_item(AstWriter *w, const AstItem *item, int depth) {
         }
         if (item->use_name_count == 1) {
             aw_sym(w, item->use_names[0]);
+            if (item->use_aliases != NULL &&
+                item->use_aliases[0] != SYM_INVALID) {
+                aw_puts(w, " as ");
+                aw_sym(w, item->use_aliases[0]);
+            }
         } else {
             aw_putc(w, '{');
             for (size_t i = 0; i < item->use_name_count; i++) {
@@ -831,6 +886,11 @@ static void dump_item(AstWriter *w, const AstItem *item, int depth) {
                     aw_puts(w, ", ");
                 }
                 aw_sym(w, item->use_names[i]);
+                if (item->use_aliases != NULL &&
+                    item->use_aliases[i] != SYM_INVALID) {
+                    aw_puts(w, " as ");
+                    aw_sym(w, item->use_aliases[i]);
+                }
             }
             aw_putc(w, '}');
         }
@@ -941,6 +1001,17 @@ static AstType *clone_type(Arena *arena, const AstType *ty) {
         break;
     case AST_TYPE_DYN:
         break;
+    case AST_TYPE_FN_PTR:
+        if (ty->as.fn_ptr.param_count > 0) {
+            size_t n = ty->as.fn_ptr.param_count;
+            out->as.fn_ptr.param_types = ARENA_NEW_ARRAY(arena, AstType *, n);
+            for (size_t i = 0; i < n; i++) {
+                out->as.fn_ptr.param_types[i] =
+                    clone_type(arena, ty->as.fn_ptr.param_types[i]);
+            }
+        }
+        out->as.fn_ptr.ret_type = clone_type(arena, ty->as.fn_ptr.ret_type);
+        break;
     }
     return out;
 }
@@ -982,6 +1053,9 @@ static AstExpr *clone_expr(Arena *arena, const AstExpr *expr) {
     *out = *expr;
     switch (expr->kind) {
     case AST_EXPR_INT_LIT:
+    case AST_EXPR_FLOAT_LIT:
+    case AST_EXPR_CHAR_LIT:
+    case AST_EXPR_BYTE_LIT:
     case AST_EXPR_BOOL_LIT:
     case AST_EXPR_STR_LIT:
     case AST_EXPR_UNIT_LIT:
@@ -1105,6 +1179,16 @@ static AstExpr *clone_expr(Arena *arena, const AstExpr *expr) {
             clone_expr(arena, expr->as.array_repeat.elem);
         out->as.array_repeat.len_expr =
             clone_expr(arena, expr->as.array_repeat.len_expr);
+        break;
+    case AST_EXPR_ARRAY_LIT:
+        if (expr->as.array_lit.elem_count > 0) {
+            size_t n = expr->as.array_lit.elem_count;
+            out->as.array_lit.elems = ARENA_NEW_ARRAY(arena, AstExpr *, n);
+            for (size_t i = 0; i < n; i++) {
+                out->as.array_lit.elems[i] =
+                    clone_expr(arena, expr->as.array_lit.elems[i]);
+            }
+        }
         break;
     case AST_EXPR_INDEX:
         out->as.index.base = clone_expr(arena, expr->as.index.base);

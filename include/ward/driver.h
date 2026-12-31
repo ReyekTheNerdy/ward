@@ -33,6 +33,8 @@ typedef struct WardOptions {
     const char *output_path;
     const char *package_name;
     const char *cc_path;
+    const char *const *run_args;
+    size_t run_arg_count;
 } WardOptions;
 
 bool ward_parse_args(int argc, const char *const *argv, WardOptions *out_opts,
@@ -43,6 +45,8 @@ int ward_cc_compile_c11(const char *cc_path, const char *c_source_path,
                         size_t err_buf_size);
 
 int ward_exec_binary(const char *bin_path, int *out_exit_code);
+int ward_exec_binary_args(const char *bin_path, const char *const *args,
+                          size_t arg_count, int *out_exit_code);
 
 int ward_driver_run(const WardOptions *opts, FILE *out_stream,
                     FILE *err_stream);

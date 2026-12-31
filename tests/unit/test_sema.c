@@ -1099,6 +1099,537 @@ TEST(test_sema_v02_should_fail_unsafe_violations) {
     fixture_free(&fx);
 }
 
+TEST(test_sema_main_argc_argv_valid_and_invalid) {
+    SemaFixture fx;
+
+    /* Valid: fn main(argc: i32, argv: *const *const u8) -> i32 */
+    fixture_run(
+        &fx,
+        "fn main(argc: i32, argv: *const *const u8) -> i32 {\n"
+        "    if argc > 1 {\n"
+        "        let arg1: *const u8 = unsafe { argv.add(1 as usize).read() };\n"
+        "        let b: u8 = unsafe { *arg1 };\n"
+        "        return b as i32;\n"
+        "    }\n"
+        "    return argc;\n"
+        "}\n");
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    fixture_free(&fx);
+
+    /* Valid: fn main(argc: i32, argv: *const *const u8) -> () */
+    fixture_run(
+        &fx,
+        "fn main(argc: i32, argv: *const *const u8) {\n"
+        "    let _n: i32 = argc;\n"
+        "    let _p: *const *const u8 = argv;\n"
+        "}\n");
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    fixture_free(&fx);
+
+    /* Invalid: wrong parameter count (1 param) -> E0306 */
+    fixture_run(
+        &fx,
+        "fn main(argc: i32) -> i32 {\n"
+        "    return argc;\n"
+        "}\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0306");
+    fixture_free(&fx);
+
+    /* Invalid: wrong first parameter type -> E0304 */
+    fixture_run(
+        &fx,
+        "fn main(argc: usize, argv: *const *const u8) -> i32 {\n"
+        "    let _ = argc;\n"
+        "    let _ = argv;\n"
+        "    return 0;\n"
+        "}\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0304");
+    fixture_free(&fx);
+
+    /* Invalid: wrong second parameter type -> E0304 */
+    fixture_run(
+        &fx,
+        "fn main(argc: i32, argv: *const u8) -> i32 {\n"
+        "    let _ = argc;\n"
+        "    let _ = argv;\n"
+        "    return 0;\n"
+        "}\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0304");
+    fixture_free(&fx);
+
+    /* Invalid: wrong return type -> E0304 */
+    fixture_run(
+        &fx,
+        "fn main() -> bool {\n"
+        "    return true;\n"
+        "}\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0304");
+    fixture_free(&fx);
+
+    /* Invalid: lifetime params on main -> E0310 */
+    fixture_run(
+        &fx,
+        "fn main<'a>() -> i32 {\n"
+        "    return 0;\n"
+        "}\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0310");
+    fixture_free(&fx);
+}
+
+TEST(test_sema_enum_impl_inherent_trait_self_and_drop) {
+    SemaFixture fx;
+
+    /* Valid: inherent impl on enum with Self::Variant in exprs/calls/match,
+     * &self, &mut self, by-value self, associated constructor, fn drop, and
+     * trait impl. */
+    fixture_run(
+        &fx,
+        "trait Scorable {\n"
+        "    fn score(self: &Self) -> i32;\n"
+        "}\n"
+        "enum Shape {\n"
+        "    Empty,\n"
+        "    Circle(i32),\n"
+        "    Rect(i32, i32)\n"
+        "}\n"
+        "impl Shape {\n"
+        "    fn unit_circle() -> Self {\n"
+        "        return Self::Circle(1);\n"
+        "    }\n"
+        "    fn empty() -> Self {\n"
+        "        return Self::Empty;\n"
+        "    }\n"
+        "    fn area(self: &Self) -> i32 {\n"
+        "        return match self {\n"
+        "            Self::Empty => 0,\n"
+        "            Self::Circle(r) => (*r) * (*r),\n"
+        "            Self::Rect(w, h) => (*w) * (*h),\n"
+        "        };\n"
+        "    }\n"
+        "    fn reset(self: &mut Self) {\n"
+        "        *self = Self::Empty;\n"
+        "    }\n"
+        "    fn into_code(self: Self) -> i32 {\n"
+        "        return self.area();\n"
+        "    }\n"
+        "    fn drop(self: &mut Self) {\n"
+        "        let _ = self;\n"
+        "    }\n"
+        "}\n"
+        "impl Scorable for Shape {\n"
+        "    fn score(self: &Self) -> i32 {\n"
+        "        return self.area() + 1;\n"
+        "    }\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    var s: Shape = Shape::unit_circle();\n"
+        "    let a: i32 = s.area();\n"
+        "    let sc: i32 = s.score();\n"
+        "    s.reset();\n"
+        "    let e: Shape = Shape::empty();\n"
+        "    return a + sc + e.into_code();\n"
+        "}\n");
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    fixture_free(&fx);
+
+    /* Invalid: calling &mut self method on immutable enum -> E0305 */
+    fixture_run(
+        &fx,
+        "enum Mode { A, B }\n"
+        "impl Mode {\n"
+        "    fn flip(self: &mut Self) { *self = Self::B; }\n"
+        "}\n"
+        "fn main() {\n"
+        "    let m: Mode = Mode::A;\n"
+        "    m.flip();\n"
+        "}\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0305");
+    fixture_free(&fx);
+
+    /* Invalid: unknown method on enum -> E0308 */
+    fixture_run(
+        &fx,
+        "enum Mode { A, B }\n"
+        "fn main() -> i32 {\n"
+        "    let m: Mode = Mode::A;\n"
+        "    return m.missing();\n"
+        "}\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0308");
+    fixture_free(&fx);
+
+    /* Invalid: missing trait method in impl Trait for Enum -> E0308 */
+    fixture_run(
+        &fx,
+        "trait Foo { fn bar(self: &Self) -> i32; }\n"
+        "enum Mode { A, B }\n"
+        "impl Foo for Mode {}\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0308");
+    fixture_free(&fx);
+
+    /* Invalid: wrong drop signature on enum -> E0306 */
+    fixture_run(
+        &fx,
+        "enum Mode { A, B }\n"
+        "impl Mode {\n"
+        "    fn drop(self: &mut Self, extra: i32) { let _ = extra; }\n"
+        "}\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0306");
+    fixture_free(&fx);
+}
+
+TEST(test_sema_static_mut_unsafe_gating_and_places) {
+    SemaFixture fx;
+
+    /* Valid: static mut read, write, &mut, field mutation, array index,
+     * raw pointer & Option initializers inside unsafe block and unsafe fn */
+    fixture_run(
+        &fx,
+        "struct State { count: i32 }\n"
+        "impl State {\n"
+        "    fn bump(self: &mut Self) { self.count = self.count + 1; }\n"
+        "}\n"
+        "static mut COUNTER: i32 = 0;\n"
+        "static mut STATE: State = State { count: 0 };\n"
+        "static mut BUF: [u8; 4] = [0; 4];\n"
+        "static mut PTR: *mut u8 = (0 as usize) as *mut u8;\n"
+        "static mut OPT: Option<i32> = None;\n"
+        "unsafe fn bump_all() -> i32 {\n"
+        "    COUNTER = COUNTER + 1;\n"
+        "    STATE.count = STATE.count + 2;\n"
+        "    STATE.bump();\n"
+        "    BUF[0] = 7;\n"
+        "    PTR = (&mut BUF[0]) as *mut u8;\n"
+        "    OPT = Some(COUNTER);\n"
+        "    let r: &mut i32 = &mut COUNTER;\n"
+        "    *r = *r + 1;\n"
+        "    return *r + STATE.count;\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    return unsafe { bump_all() };\n"
+        "}\n");
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    fixture_free(&fx);
+
+    /* Invalid: reading static mut outside unsafe -> E0304 */
+    fixture_run(
+        &fx,
+        "static mut COUNTER: i32 = 0;\n"
+        "fn main() -> i32 { return COUNTER; }\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0304");
+    fixture_free(&fx);
+
+    /* Invalid: writing static mut outside unsafe -> E0304 */
+    fixture_run(
+        &fx,
+        "static mut COUNTER: i32 = 0;\n"
+        "fn main() { COUNTER = 1; }\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0304");
+    fixture_free(&fx);
+
+    /* Invalid: taking &mut of static mut outside unsafe -> E0304 */
+    fixture_run(
+        &fx,
+        "static mut COUNTER: i32 = 0;\n"
+        "fn main() { let _r: &mut i32 = &mut COUNTER; }\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0304");
+    fixture_free(&fx);
+
+    /* Invalid: mutating immutable static even inside unsafe -> E0305 */
+    fixture_run(
+        &fx,
+        "static IMMUT: i32 = 5;\n"
+        "fn main() { unsafe { IMMUT = 6; } }\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0305");
+    fixture_free(&fx);
+}
+
+TEST(test_sema_fn_pointer_types_calls_and_safety) {
+    SemaFixture fx;
+
+    /* Valid: safe fn ptr, unsafe fn ptr, extern "C" fn ptr, struct field fn
+     * ptr, Option<fn(...)>, associated fn ptr, safe->unsafe coercion, == */
+    fixture_run(
+        &fx,
+        "extern \"C\" fn puts(s: *const u8) -> i32;\n"
+        "struct Ops { f: fn(i32, i32) -> i32 }\n"
+        "impl Ops {\n"
+        "    fn sub(a: i32, b: i32) -> i32 { return a - b; }\n"
+        "}\n"
+        "fn add(a: i32, b: i32) -> i32 { return a + b; }\n"
+        "unsafe fn raw_op(x: i32) -> i32 { return x + 1; }\n"
+        "fn apply(cb: fn(i32, i32) -> i32, a: i32, b: i32) -> i32 {\n"
+        "    return cb(a, b);\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    let f1: fn(i32, i32) -> i32 = add;\n"
+        "    let f2: fn(i32, i32) -> i32 = Ops::sub;\n"
+        "    let same: bool = f1 == f2;\n"
+        "    let ops: Ops = Ops { f: f1 };\n"
+        "    let a: i32 = ops.f(10, 20);\n"
+        "    let b: i32 = (ops.f)(1, 2);\n"
+        "    let c: i32 = apply(f2, 10, 3);\n"
+        "    let opt: Option<fn(i32, i32) -> i32> = Some(add);\n"
+        "    let d: i32 = match opt {\n"
+        "        Some(g) => g(1, 2),\n"
+        "        None => 0,\n"
+        "    };\n"
+        "    let uf1: unsafe fn(i32) -> i32 = raw_op;\n"
+        "    let uf2: unsafe fn(i32, i32) -> i32 = add;\n"
+        "    let ef: unsafe fn(*const u8) -> i32 = puts;\n"
+        "    let e: i32 = unsafe { uf1(5) + uf2(1, 2) + ef(\"ok\") };\n"
+        "    if same { return 0; }\n"
+        "    return a + b + c + d + e;\n"
+        "}\n");
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    fixture_free(&fx);
+
+    /* Invalid: coercing unsafe fn to safe fn pointer -> E0304 */
+    fixture_run(
+        &fx,
+        "unsafe fn danger(x: i32) -> i32 { return x; }\n"
+        "fn main() { let _f: fn(i32) -> i32 = danger; }\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0304");
+    fixture_free(&fx);
+
+    /* Invalid: coercing extern "C" fn to safe fn pointer -> E0304 */
+    fixture_run(
+        &fx,
+        "extern \"C\" fn puts(s: *const u8) -> i32;\n"
+        "fn main() { let _f: fn(*const u8) -> i32 = puts; }\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0304");
+    fixture_free(&fx);
+
+    /* Invalid: calling unsafe fn pointer outside unsafe -> E0304 */
+    fixture_run(
+        &fx,
+        "unsafe fn danger(x: i32) -> i32 { return x; }\n"
+        "fn main() -> i32 {\n"
+        "    let f: unsafe fn(i32) -> i32 = danger;\n"
+        "    return f(1);\n"
+        "}\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0304");
+    fixture_free(&fx);
+
+    /* Invalid: wrong argument count on fn pointer call -> E0306 */
+    fixture_run(
+        &fx,
+        "fn add(a: i32, b: i32) -> i32 { return a + b; }\n"
+        "fn main() -> i32 {\n"
+        "    let f: fn(i32, i32) -> i32 = add;\n"
+        "    return f(1);\n"
+        "}\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0306");
+    fixture_free(&fx);
+
+    /* Invalid: mismatched fn pointer signature -> E0304 */
+    fixture_run(
+        &fx,
+        "fn inc(x: i32) -> i32 { return x + 1; }\n"
+        "fn main() { let _f: fn(u8) -> i32 = inc; }\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0304");
+    fixture_free(&fx);
+}
+
+TEST(test_sema_new_primitives_and_char_byte_float_literals) {
+    SemaFixture fx;
+
+    /* Valid: i8, i16, u16, f32, f64, char/byte/float literals, casts, match */
+    fixture_run(
+        &fx,
+        "extern \"C\" struct Packed {\n"
+        "    a: i8,\n"
+        "    b: i16,\n"
+        "    c: u16,\n"
+        "    d: f32,\n"
+        "    e: f64,\n"
+        "}\n"
+        "fn classify(b: u8, w: u16) -> i32 {\n"
+        "    let s8: i8 = -128;\n"
+        "    let p8: i8 = 127;\n"
+        "    let s16: i16 = -32768;\n"
+        "    let u16v: u16 = 65535;\n"
+        "    let f1: f32 = -1.5;\n"
+        "    let f2: f64 = 2.25;\n"
+        "    let sumf: f64 = (f1 as f64) + f2 * 2.0 - 0.5 / 2.0;\n"
+        "    let cmpf: bool = sumf > 1.0 && f1 < 0.0 && f2 == 2.25;\n"
+        "    let cp = 'a';\n"
+        "    let cp_u32: u32 = cp;\n"
+        "    let utf16: u16 = 'Z';\n"
+        "    let byte_v = b'\\n';\n"
+        "    let byte_u8: u8 = byte_v;\n"
+        "    let _p = Packed { a: s8 + (p8 - p8), b: s16, c: u16v, d: f1, e: f2 };\n"
+        "    if cmpf && b == b'a' && w == utf16 && byte_u8 == b'\\n' {\n"
+        "        return (cp_u32 as i32) + (sumf as i32);\n"
+        "    }\n"
+        "    match b {\n"
+        "        b'0' | b'9' => 1,\n"
+        "        b'\\t' => 2,\n"
+        "        _ => 0,\n"
+        "    }\n"
+        "}\n");
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    fixture_free(&fx);
+
+    /* Invalid: i8 literal overflow -> E0304 */
+    fixture_run(&fx, "fn main() { let _x: i8 = 128; }\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0304");
+    fixture_free(&fx);
+
+    /* Invalid: u16 literal overflow -> E0304 */
+    fixture_run(&fx, "fn main() { let _x: u16 = 65536; }\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0304");
+    fixture_free(&fx);
+
+    /* Invalid: bitwise op on float -> E0304 */
+    fixture_run(&fx, "fn main() { let _x: f64 = 1.0 & 2.0; }\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0304");
+    fixture_free(&fx);
+
+    /* Invalid: modulo on float -> E0304 */
+    fixture_run(&fx, "fn main() { let _x: f64 = 5.0 % 2.0; }\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0304");
+    fixture_free(&fx);
+
+    /* Invalid: byte literal assigned to i32 without cast -> E0304 */
+    fixture_run(&fx, "fn main() { let _x: i32 = b'a'; }\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0304");
+    fixture_free(&fx);
+
+    /* Invalid: non-ASCII char literal into u8 -> E0304 */
+    fixture_run(&fx, "fn main() { let _x: u8 = '\xCE\xBB'; }\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0304");
+    fixture_free(&fx);
+
+    /* Invalid: bool cast to f64 -> E0304 */
+    fixture_run(&fx, "fn main() { let _x: f64 = true as f64; }\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0304");
+    fixture_free(&fx);
+}
+
+TEST(test_sema_explicit_array_literals_valid_and_invalid) {
+    SemaFixture fx;
+
+    /* Valid: inferred, annotated, empty, nested, trailing comma, non-Copy */
+    fixture_run(
+        &fx,
+        "struct Res { id: i32 }\n"
+        "impl Res { fn drop(self: &mut Self) {} }\n"
+        "static HEX: [u8; 4] = [b'0', b'1', b'a', b'f'];\n"
+        "const POW2: [i32; 4] = [1, 2, 4, 8];\n"
+        "fn main() -> i32 {\n"
+        "    let a = [10, 20, 30];\n"
+        "    let b: [u8; 3] = [1, 2, 3,];\n"
+        "    let _empty: [i32; 0] = [];\n"
+        "    let grid: [[i32; 2]; 2] = [[1, 2], [3, 4]];\n"
+        "    let _owned: [Res; 2] = [Res { id: 1 }, Res { id: 2 }];\n"
+        "    let _h: u8 = HEX[2];\n"
+        "    return a[0] + (b[1] as i32) + grid[1][0] + POW2[3];\n"
+        "}\n");
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    fixture_free(&fx);
+
+    /* Invalid: mismatched element types -> E0304 */
+    fixture_run(&fx, "fn main() { let _a = [1, true]; }\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0304");
+    fixture_free(&fx);
+
+    /* Invalid: wrong array length -> E0304 */
+    fixture_run(&fx, "fn main() { let _a: [i32; 4] = [1, 2, 3]; }\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0304");
+    fixture_free(&fx);
+
+    /* Invalid: empty array without type annotation -> E0304 */
+    fixture_run(&fx, "fn main() { let _a = []; }\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0304");
+    fixture_free(&fx);
+}
+
+TEST(test_sema_type_aliases_valid_chains_constructors_and_errors) {
+    SemaFixture fx;
+
+    /* Valid: primitive, struct, enum, fn-ptr, Option/Result, chained, impl */
+    fixture_run(
+        &fx,
+        "type Byte = u8;\n"
+        "type MyInt = AliasInt;\n"
+        "type AliasInt = i32;\n"
+        "type Op = fn(MyInt, AliasInt) -> i32;\n"
+        "type OptInt = Option<MyInt>;\n"
+        "struct Point { x: MyInt, y: MyInt }\n"
+        "impl Point {\n"
+        "    fn origin() -> Self { return Self { x: 0, y: 0 }; }\n"
+        "}\n"
+        "type Pt = Point;\n"
+        "enum Color { Red, Rgb(Byte, Byte, Byte) }\n"
+        "type Col = Color;\n"
+        "trait Measure { fn val(self: &Self) -> i32; }\n"
+        "impl Measure for Pt {\n"
+        "    fn val(self: &Self) -> i32 { return self.x + self.y; }\n"
+        "}\n"
+        "fn add(a: i32, b: i32) -> i32 { return a + b; }\n"
+        "fn main() -> i32 {\n"
+        "    let p1: Pt = Pt { x: 3, y: 4 };\n"
+        "    let p2: Point = Pt::origin();\n"
+        "    let f: Op = add;\n"
+        "    let o: OptInt = Some(f(p1.val(), p2.x));\n"
+        "    let c: Col = Col::Rgb(1, 2, 3);\n"
+        "    let cv: i32 = match c {\n"
+        "        Col::Red => 0,\n"
+        "        Col::Rgb(r, g, b) => (r as i32) + (g as i32) + (b as i32),\n"
+        "    };\n"
+        "    let ov: i32 = match o { Some(v) => v, None => 0 };\n"
+        "    return ov + cv;\n"
+        "}\n");
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    fixture_free(&fx);
+
+    /* Invalid: direct cyclic type alias -> E0302 */
+    fixture_run(&fx, "type Loop = Loop;\nfn main() {}\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0302");
+    fixture_free(&fx);
+
+    /* Invalid: mutually cyclic type aliases -> E0302 */
+    fixture_run(&fx, "type A = B;\ntype B = A;\nfn main() {}\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0302");
+    fixture_free(&fx);
+
+    /* Invalid: duplicate type alias colliding with struct -> E0301 */
+    fixture_run(&fx, "struct Foo { x: i32 }\ntype Foo = i32;\nfn main() {}\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0301");
+    fixture_free(&fx);
+}
+
 int main(void) {
     RUN_TEST(test_sema_valid_program_with_while_and_forward_call);
     RUN_TEST(test_sema_valid_extern_c_strings_u8_and_unit);
@@ -1123,5 +1654,12 @@ int main(void) {
     RUN_TEST(test_sema_v02_should_fail_slice_errors);
     RUN_TEST(test_sema_v02_unsafe_blocks_fn_and_raw_ptr_ops_valid);
     RUN_TEST(test_sema_v02_should_fail_unsafe_violations);
+    RUN_TEST(test_sema_main_argc_argv_valid_and_invalid);
+    RUN_TEST(test_sema_enum_impl_inherent_trait_self_and_drop);
+    RUN_TEST(test_sema_static_mut_unsafe_gating_and_places);
+    RUN_TEST(test_sema_fn_pointer_types_calls_and_safety);
+    RUN_TEST(test_sema_new_primitives_and_char_byte_float_literals);
+    RUN_TEST(test_sema_explicit_array_literals_valid_and_invalid);
+    RUN_TEST(test_sema_type_aliases_valid_chains_constructors_and_errors);
     return TEST_REPORT("sema");
 }

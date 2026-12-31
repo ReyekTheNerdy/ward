@@ -383,13 +383,30 @@ static void elaborate_drop_place(MirModule *mir, MirFn *fn, MirBlockId start_bb,
                 }
             }
         }
+        MirBlockId cur_enum_bb = start_bb;
+        if (e->has_drop) {
+            MirBlockId after_self = (drop_var_count > 0)
+                                        ? drop_new_block(arena, fn)
+                                        : next_bb;
+            MirTerminator dt;
+            memset(&dt, 0, sizeof(dt));
+            dt.kind = MIR_TERM_DROP;
+            dt.span = span;
+            dt.as.drop.place = place;
+            dt.as.drop.drop_fn_id = e->drop_fn_id;
+            dt.as.drop.target = after_self;
+            fn->blocks[cur_enum_bb].term = dt;
+            cur_enum_bb = after_self;
+        }
         if (drop_var_count == 0) {
-            drop_emit_goto(fn, start_bb, next_bb, span);
+            if (!e->has_drop) {
+                drop_emit_goto(fn, cur_enum_bb, next_bb, span);
+            }
             return;
         }
 
-        MirLocalId tag_loc = drop_emit_discr(arena, fn, start_bb, place, span);
-        MirBlockId test_bb = start_bb;
+        MirLocalId tag_loc = drop_emit_discr(arena, fn, cur_enum_bb, place, span);
+        MirBlockId test_bb = cur_enum_bb;
         size_t seen_vars = 0;
 
         for (size_t v = 0; v < e->variant_count; v++) {
@@ -555,6 +572,15 @@ static void transfer_term(uint8_t *st, size_t local_count,
         if (term->as.call_dyn.dest.proj_count == 0 &&
             term->as.call_dyn.dest.local < local_count) {
             st[term->as.call_dyn.dest.local] = DS_INIT;
+        }
+    } else if (term->kind == MIR_TERM_CALL_INDIRECT) {
+        transfer_operand(st, local_count, &term->as.call_indirect.callee);
+        for (size_t i = 0; i < term->as.call_indirect.arg_count; i++) {
+            transfer_operand(st, local_count, &term->as.call_indirect.args[i]);
+        }
+        if (term->as.call_indirect.dest.proj_count == 0 &&
+            term->as.call_indirect.dest.local < local_count) {
+            st[term->as.call_indirect.dest.local] = DS_INIT;
         }
     } else if (term->kind == MIR_TERM_SWITCH_INT) {
         transfer_operand(st, local_count, &term->as.switch_int.discr);
@@ -762,6 +788,12 @@ static void elaborate_fn(MirModule *mir, MirFn *fn, Interner *interner) {
             case MIR_TERM_CALL_DYN:
                 if (join_into_succ(in_st, reachable, orig_locals,
                                    blk->term.as.call_dyn.target, cur_st)) {
+                    changed = true;
+                }
+                break;
+            case MIR_TERM_CALL_INDIRECT:
+                if (join_into_succ(in_st, reachable, orig_locals,
+                                   blk->term.as.call_indirect.target, cur_st)) {
                     changed = true;
                 }
                 break;
@@ -1006,6 +1038,17 @@ static void elaborate_fn(MirModule *mir, MirFn *fn, Interner *interner) {
                 clear_flag_for_operand(mir->arena, fn, cur_bb, flag_local,
                                        orig_locals,
                                        &orig_term.as.call_dyn.args[i],
+                                       orig_term.span);
+            }
+        } else if (orig_term.kind == MIR_TERM_CALL_INDIRECT) {
+            clear_flag_for_operand(mir->arena, fn, cur_bb, flag_local,
+                                   orig_locals,
+                                   &orig_term.as.call_indirect.callee,
+                                   orig_term.span);
+            for (size_t i = 0; i < orig_term.as.call_indirect.arg_count; i++) {
+                clear_flag_for_operand(mir->arena, fn, cur_bb, flag_local,
+                                       orig_locals,
+                                       &orig_term.as.call_indirect.args[i],
                                        orig_term.span);
             }
         } else if (orig_term.kind == MIR_TERM_SWITCH_INT) {

@@ -8,6 +8,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 typedef struct CtCtx CtCtx;
 typedef struct CtVal CtVal;
@@ -15,6 +16,9 @@ typedef struct CtVal CtVal;
 typedef struct ComptimeConfig {
     const char *const *enabled_features;
     size_t enabled_feature_count;
+    const char *target_os;     /* NULL -> host default */
+    const char *target_arch;   /* NULL -> host default */
+    uint32_t target_ptr_width; /* 0 -> host default (sizeof(void *) * 8) */
 } ComptimeConfig;
 
 /* Callback invoked when comptime AST expansion encounters a call to a generic

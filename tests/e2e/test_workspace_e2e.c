@@ -293,7 +293,7 @@ TEST(test_e2e_virtual_workspace_check_build_run_clean) {
     int emit_rc = run_cmd_in_dir(ws_dir, NULL, emit_argv, out, sizeof(out), err,
                                  sizeof(err));
     ASSERT_EQ_INT(emit_rc, 0);
-    ASSERT_STR_CONTAINS(out, "int main(void)");
+    ASSERT_STR_CONTAINS(out, "int main(int argc, char **argv)");
 
     /* 5. `ward clean` removes <ws>/.ward/ */
     const char *clean_argv[] = {ward_bin, "clean", NULL};

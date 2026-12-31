@@ -516,11 +516,23 @@ static MirOperand lower_discriminant(MirBuilder *b, MirLocalId scrut_local,
     return make_copy_place_op(base);
 }
 
+static MirOperand make_float_const(double val, TypeId ty) {
+    MirOperand op;
+    memset(&op, 0, sizeof(op));
+    op.kind = MIR_OP_CONST;
+    op.as.constant.kind = MIR_CONST_FLOAT;
+    op.as.constant.type = ty;
+    op.as.constant.as.float_val = val;
+    return op;
+}
+
 static int64_t pat_match_val(const SemaModule *sema, const AstPattern *pat) {
     switch (pat->kind) {
     case AST_PAT_BOOL:
         return pat->bool_val ? 1 : 0;
     case AST_PAT_INT:
+    case AST_PAT_CHAR:
+    case AST_PAT_BYTE:
         return pat->int_val;
     case AST_PAT_NONE:
         return 0;
@@ -864,6 +876,38 @@ static MirPlace lower_place(MirBuilder *b, const AstExpr *expr) {
         if (sema_expr_var(b->sema, expr, &var_id)) {
             return make_local_place(var_id + 1);
         }
+        uint32_t const_id = 0;
+        bool is_static = false;
+        if (sema_expr_const(b->sema, expr, &const_id, &is_static)) {
+            const SemaConst *sc = sema_get_const(b->sema, const_id);
+            if (sc != NULL) {
+                if (is_static) {
+                    TypeId ref_ty =
+                        sema_find_ref_type(b->sema, sc->is_mut, sc->type);
+                    MirLocalId ref_tmp = mir_alloc_temp(b, ref_ty);
+                    MirOperand sref;
+                    memset(&sref, 0, sizeof(sref));
+                    sref.kind = MIR_OP_CONST;
+                    sref.as.constant.kind = MIR_CONST_NAMED_STATIC_REF;
+                    sref.as.constant.type = ref_ty;
+                    sref.as.constant.as.str_sym = sc->name;
+                    emit_assign_op(b, ref_tmp, sref, expr->span);
+                    MirPlace p = make_local_place(ref_tmp);
+                    MirProj dp;
+                    memset(&dp, 0, sizeof(dp));
+                    dp.kind = MIR_PROJ_DEREF;
+                    dp.field_type = sc->type;
+                    return place_append_proj(b, p, dp);
+                }
+                if (sc->ast != NULL && sc->ast->init_expr != NULL) {
+                    MirOperand op = lower_expr(b, sc->ast->init_expr);
+                    MirLocalId tmp = mir_alloc_temp(b, sc->type);
+                    emit_assign_op(b, tmp, op, expr->span);
+                    scope_register_droppable(b, tmp, expr->span);
+                    return make_local_place(tmp);
+                }
+            }
+        }
         return make_local_place(0);
     }
 
@@ -979,7 +1023,11 @@ static MirOperand lower_expr_inner(MirBuilder *b, const AstExpr *expr) {
 
     switch (expr->kind) {
     case AST_EXPR_INT_LIT:
+    case AST_EXPR_CHAR_LIT:
+    case AST_EXPR_BYTE_LIT:
         return make_int_const((int64_t)expr->as.int_val, ty);
+    case AST_EXPR_FLOAT_LIT:
+        return make_float_const(expr->as.float_val, ty);
     case AST_EXPR_BOOL_LIT:
         return make_bool_const(expr->as.bool_val);
     case AST_EXPR_STR_LIT:
@@ -1014,12 +1062,32 @@ static MirOperand lower_expr_inner(MirBuilder *b, const AstExpr *expr) {
                 }
             }
         }
+        uint32_t fn_val_id = 0;
+        if (sema_expr_fn_val(b->sema, expr, &fn_val_id)) {
+            MirOperand op;
+            memset(&op, 0, sizeof(op));
+            op.kind = MIR_OP_CONST;
+            op.as.constant.kind = MIR_CONST_FN_PTR;
+            op.as.constant.type = ty;
+            op.as.constant.as.rodata_id = fn_val_id;
+            return op;
+        }
         return make_unit_const();
     }
     case AST_EXPR_PATH: {
         bool is_some = false;
         if (sema_expr_option_ctor(b->sema, expr, &is_some) && !is_some) {
             return make_none_const(ty);
+        }
+        uint32_t fn_val_id = 0;
+        if (sema_expr_fn_val(b->sema, expr, &fn_val_id)) {
+            MirOperand op;
+            memset(&op, 0, sizeof(op));
+            op.kind = MIR_OP_CONST;
+            op.as.constant.kind = MIR_CONST_FN_PTR;
+            op.as.constant.type = ty;
+            op.as.constant.as.rodata_id = fn_val_id;
+            return op;
         }
         uint32_t enum_id = 0;
         uint32_t tag = 0;
@@ -1096,9 +1164,37 @@ static MirOperand lower_expr_inner(MirBuilder *b, const AstExpr *expr) {
         emit_assign(b, tmp, rv, expr->span);
         return make_use_op(b, tmp, ty);
     }
+    case AST_EXPR_ARRAY_LIT: {
+        size_t n = expr->as.array_lit.elem_count;
+        MirOperand *elems = NULL;
+        if (n > 0) {
+            elems = ARENA_NEW_ARRAY(b->arena, MirOperand, n);
+            for (size_t i = 0; i < n; i++) {
+                elems[i] = lower_expr(b, expr->as.array_lit.elems[i]);
+            }
+        }
+        MirLocalId tmp = mir_alloc_temp(b, ty);
+        MirRvalue rval;
+        memset(&rval, 0, sizeof(rval));
+        rval.kind = MIR_RVAL_AGGREGATE;
+        rval.as.aggregate.kind = MIR_AGGR_ARRAY;
+        rval.as.aggregate.type = ty;
+        rval.as.aggregate.fields = elems;
+        rval.as.aggregate.field_count = n;
+        emit_assign(b, tmp, rval, expr->span);
+        return make_use_op(b, tmp, ty);
+    }
     case AST_EXPR_UNARY: {
         if (expr->as.unary.op == AST_UN_NEG &&
             expr->as.unary.operand->kind == AST_EXPR_INT_LIT) {
+            if (ty == TYPE_I8 &&
+                expr->as.unary.operand->as.int_val == 128ULL) {
+                return make_int_const(-128LL, TYPE_I8);
+            }
+            if (ty == TYPE_I16 &&
+                expr->as.unary.operand->as.int_val == 32768ULL) {
+                return make_int_const(-32768LL, TYPE_I16);
+            }
             if (ty == TYPE_I32 &&
                 expr->as.unary.operand->as.int_val == 2147483648ULL) {
                 return make_int_const(-2147483648LL, TYPE_I32);
@@ -1108,7 +1204,12 @@ static MirOperand lower_expr_inner(MirBuilder *b, const AstExpr *expr) {
                 return make_int_const(INT64_MIN, ty);
             }
         }
-        if (expr->as.unary.op == AST_UN_REF &&
+        if (expr->as.unary.op == AST_UN_NEG &&
+            expr->as.unary.operand->kind == AST_EXPR_FLOAT_LIT) {
+            return make_float_const(-expr->as.unary.operand->as.float_val, ty);
+        }
+        if ((expr->as.unary.op == AST_UN_REF ||
+             expr->as.unary.op == AST_UN_REF_MUT) &&
             expr->as.unary.operand->kind == AST_EXPR_IDENT) {
             uint32_t const_id = 0;
             bool is_static = false;
@@ -1608,6 +1709,34 @@ static MirOperand lower_expr_inner(MirBuilder *b, const AstExpr *expr) {
 
             b->cur_bb = next_bb;
             return make_use_op(b, dest, callee_fn->ret_type);
+        }
+
+        if (sema_expr_indirect_call(b->sema, expr)) {
+            MirOperand callee_op = lower_expr(b, expr->as.call.callee);
+            size_t argc = expr->as.call.arg_count;
+            MirOperand *args = NULL;
+            if (argc > 0) {
+                args = ARENA_NEW_ARRAY(b->arena, MirOperand, argc);
+                for (size_t i = 0; i < argc; i++) {
+                    args[i] = lower_expr(b, expr->as.call.args[i]);
+                }
+            }
+            MirLocalId dest = mir_alloc_temp(b, ty);
+            MirBlockId next_bb = mir_new_block(b);
+            MirTerminator t;
+            memset(&t, 0, sizeof(t));
+            t.kind = MIR_TERM_CALL_INDIRECT;
+            t.span = expr->span;
+            t.as.call_indirect.callee = callee_op;
+            t.as.call_indirect.ret_type = ty;
+            t.as.call_indirect.args = args;
+            t.as.call_indirect.arg_count = argc;
+            t.as.call_indirect.dest = make_local_place(dest);
+            t.as.call_indirect.target = next_bb;
+            set_term(b, t);
+
+            b->cur_bb = next_bb;
+            return make_use_op(b, dest, ty);
         }
 
         uint32_t callee_id = 0;
@@ -2386,9 +2515,13 @@ MirModule *mir_lower_module(const SemaModule *sema, Arena *arena,
         memset(&init_c, 0, sizeof(init_c));
         init_c.type = sc->type;
         const AstExpr *ie = sc->ast->init_expr;
-        if (ie->kind == AST_EXPR_INT_LIT) {
+        if (ie->kind == AST_EXPR_INT_LIT || ie->kind == AST_EXPR_CHAR_LIT ||
+            ie->kind == AST_EXPR_BYTE_LIT) {
             init_c.kind = MIR_CONST_INT;
             init_c.as.int_val = (int64_t)ie->as.int_val;
+        } else if (ie->kind == AST_EXPR_FLOAT_LIT) {
+            init_c.kind = MIR_CONST_FLOAT;
+            init_c.as.float_val = ie->as.float_val;
         } else if (ie->kind == AST_EXPR_UNARY &&
                    ie->as.unary.op == AST_UN_NEG &&
                    ie->as.unary.operand != NULL &&
@@ -2396,6 +2529,12 @@ MirModule *mir_lower_module(const SemaModule *sema, Arena *arena,
             init_c.kind = MIR_CONST_INT;
             init_c.as.int_val =
                 (int64_t)(0ULL - ie->as.unary.operand->as.int_val);
+        } else if (ie->kind == AST_EXPR_UNARY &&
+                   ie->as.unary.op == AST_UN_NEG &&
+                   ie->as.unary.operand != NULL &&
+                   ie->as.unary.operand->kind == AST_EXPR_FLOAT_LIT) {
+            init_c.kind = MIR_CONST_FLOAT;
+            init_c.as.float_val = -ie->as.unary.operand->as.float_val;
         } else if (ie->kind == AST_EXPR_BOOL_LIT) {
             init_c.kind = MIR_CONST_BOOL;
             init_c.as.bool_val = ie->as.bool_val;
@@ -2421,7 +2560,9 @@ MirModule *mir_lower_module(const SemaModule *sema, Arena *arena,
             mod->statics[mod->static_count].id = sc->id;
             mod->statics[mod->static_count].name = sc->name;
             mod->statics[mod->static_count].type = sc->type;
+            mod->statics[mod->static_count].is_mut = sc->is_mut;
             mod->statics[mod->static_count].init = init_c;
+            mod->statics[mod->static_count].init_expr = sc->ast->init_expr;
             mod->static_count++;
         }
     }
@@ -2675,6 +2816,9 @@ static void dump_operand(MirWriter *w, const MirOperand *op) {
         case MIR_CONST_INT:
             mw_printf(w, "%" PRId64, op->as.constant.as.int_val);
             break;
+        case MIR_CONST_FLOAT:
+            mw_printf(w, "%.17g", op->as.constant.as.float_val);
+            break;
         case MIR_CONST_STR:
             mw_escaped_str(w, op->as.constant.as.str_sym);
             break;
@@ -2694,6 +2838,11 @@ static void dump_operand(MirWriter *w, const MirOperand *op) {
                       interner_cstr(w->mod->interner,
                                     op->as.constant.as.str_sym));
             break;
+        case MIR_CONST_FN_PTR: {
+            const MirFn *f = &w->mod->fns[op->as.constant.as.rodata_id];
+            mw_printf(w, "fn(%s)", interner_cstr(w->mod->interner, f->name));
+            break;
+        }
         }
         break;
     }
@@ -2758,6 +2907,15 @@ static void dump_rvalue(MirWriter *w, const MirRvalue *rval) {
                 dump_operand(w, &rval->as.aggregate.fields[0]);
             }
             mw_putc(w, ')');
+        } else if (rval->as.aggregate.kind == MIR_AGGR_ARRAY) {
+            mw_putc(w, '[');
+            for (size_t i = 0; i < rval->as.aggregate.field_count; i++) {
+                if (i > 0) {
+                    mw_puts(w, ", ");
+                }
+                dump_operand(w, &rval->as.aggregate.fields[i]);
+            }
+            mw_putc(w, ']');
         } else {
             const SemaEnum *e =
                 sema_get_enum(w->mod->sema, rval->as.aggregate.def_id);
@@ -2897,6 +3055,16 @@ static void dump_terminator(MirWriter *w, const MirTerminator *term) {
             dump_operand(w, &term->as.call_dyn.args[i]);
         }
         mw_printf(w, ") -> bb%" PRIu32 ";", term->as.call_dyn.target);
+        break;
+    case MIR_TERM_CALL_INDIRECT:
+        dump_place(w, &term->as.call_indirect.dest);
+        mw_puts(w, " = call_indirect(");
+        dump_operand(w, &term->as.call_indirect.callee);
+        for (size_t i = 0; i < term->as.call_indirect.arg_count; i++) {
+            mw_puts(w, ", ");
+            dump_operand(w, &term->as.call_indirect.args[i]);
+        }
+        mw_printf(w, ") -> bb%" PRIu32 ";", term->as.call_indirect.target);
         break;
     case MIR_TERM_DROP:
         mw_puts(w, "drop(");

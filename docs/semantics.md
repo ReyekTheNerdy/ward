@@ -21,8 +21,8 @@ Source (.wd)
 
 ### File-Based Modules (`mod`, `pub`, `use`)
 - **`mod foo;` / `pub mod foo;`:** Resolves `foo.wd` or `foo/mod.wd` relative to the declaring file's directory (for non-`mod.wd` child modules `a.wd`, checks `<dir>/a/foo.wd` and `<dir>/a/foo/mod.wd` before sibling `<dir>/foo.wd`). Missing, ambiguous, or circular module declarations fail with `E0312`.
-- **Visibility (`pub`):** All items (`fn`, `struct`, `enum`, `trait`, `const`, `static`, `mod`, `use`), struct fields, and inherent `impl` methods (including fields and methods of `comptime`-generated anonymous structs) are **private** to their defining module by default. Marking them `pub` exports them to external modules; trait `impl` methods follow the trait's interface. Accessing a private item, module, field, struct initializer with private fields, or method from another module fails with `E0311`.
-- **Imports (`use`) & Qualified Paths:** `use foo::Bar;`, `use foo::{A, B};`, nested `use a::b::C;`, `pub use` re-exports, `super::` / `scroll::` prefixes (where `scroll::` refers to the current scroll's root module), external scroll dependencies declared in `scroll.toml` (`use <dep>::Item;`, `<dep>::sub::fn()`), and direct qualified paths (`foo::bar()`, `foo::Point { ... }`, `foo::Color::Red`) resolve against module export tables with full visibility checks.
+- **Visibility (`pub`):** All items (`fn`, `struct`, `enum`, `trait`, `type`, `const`, `static`, `mod`, `use`), struct fields, and inherent `impl` methods (including fields and methods of `comptime`-generated anonymous structs) are **private** to their defining module by default. Marking them `pub` exports them to external modules; trait `impl` methods follow the trait's interface. Accessing a private item, module, field, struct initializer with private fields, or method from another module fails with `E0311`.
+- **Imports (`use`) & Qualified Paths:** `use foo::Bar;`, `use foo::Bar as LocalBar;`, `use foo::{A as X, B};`, nested `use a::b::C;`, `pub use` re-exports (including renamed `pub use a::Foo as Bar;`), `super::` / `scroll::` prefixes (where `scroll::` refers to the current scroll's root module), external scroll dependencies declared in `scroll.toml` (`use <dep>::Item;`, `use <dep>::Item as LocalName;`, `<dep>::sub::fn()`), and direct qualified paths (`foo::bar()`, `foo::Point { ... }`, `foo::Color::Red`) resolve against module export tables with full visibility checks. Importing two distinct items under the same unaliased local name reports `E0301` (use `as` to rename).
 - **Module-Qualified Mangling:** Non-root modules and dependency scrolls receive qualified canonical names (`<mod>__<name>` or `<dep>__<name>`, lowering to `ward_<mod>__<name>` in C11) so distinct modules and dependency scrolls may define helpers or types with identical names without collision. `extern "C"` declarations remain unmangled and are deduplicated across modules and scrolls.
 
 ---
@@ -31,7 +31,7 @@ Source (.wd)
 
 The `mono_module` / `comptime_eval_module` pass runs **after** Parsing and **before** Sema, MIR lowering, Borrow Checking, Drop Elaboration, and C11 Codegen:
 
-- **Comptime Blocks & Control Flow:** `comptime { ... }` evaluates integer/boolean arithmetic, bitwise operations, `as` casts, local `let`/`var` bindings, `if`/`else`, `while`, range `for x in start..end`, `break`/`continue`, references, and pure helper function calls at compile time. Division or modulo by zero reports `E0503`; exceeding step or call-depth limits reports `E0504`.
+- **Comptime Blocks & Control Flow:** `comptime { ... }` evaluates integer, floating-point, and boolean arithmetic, bitwise operations, `as` casts, local `let`/`var` bindings, `if`/`else`, `while`, range `for x in start..end`, `break`/`continue`, references, and pure helper function calls at compile time. Division or modulo by zero reports `E0503`; exceeding step or call-depth limits reports `E0504`.
 - **Boundary Promotion:**
   - Plain scalar, string, and unit values promote to runtime constant expressions.
   - Shared references `&T` promote to `&'static T` static constants in `.rodata` (`static const <T> ward_rodata_<id> = ...;`).
@@ -54,8 +54,12 @@ The `mono_module` / `comptime_eval_module` pass runs **after** Parsing and **bef
   - `T.is_result()` — returns `true` for `Result<U, E>`.
   - `T.ok_type()` / `T.err_type()` — extracts `U` or `E` from `Result<U, E>` (reports `E0504` on non-`Result` types).
   - `T.implements(Trait)` — returns `true` if `T` has an `impl Trait for T` (evaluated after `comptime` struct layouts freeze; reports `E0504` on unknown trait names).
-- **Feature Flags (`config.feature("...")`):**
-  - `config.feature("name")` evaluates to `true` or `false` at compile time based on the enabled `[features]` in `scroll.toml` (see [scroll.md](scroll.md)) and composes with `comptime if` dead-branch pruning.
+- **Feature Flags & Target Queries (`config.*`):**
+  - `config.feature("name")` evaluates to `true` or `false` at compile time based on the enabled `[features]` in `scroll.toml` (see [scroll.md](scroll.md)).
+  - `config.target_os()` returns the canonical lowercase target OS string (`"linux"`, `"macos"`, `"windows"`, `"freebsd"`, `"openbsd"`, `"netbsd"`, or `"unknown"`).
+  - `config.target_arch()` returns the canonical lowercase target architecture string (`"x86_64"`, `"aarch64"`, `"x86"`, `"arm"`, `"riscv64"`, `"riscv32"`, `"wasm32"`, `"wasm64"`, or `"unknown"`).
+  - `config.target_ptr_width()` returns the target pointer width in bits (`64` or `32`).
+  - All `config.*` queries compose with `const`, `comptime assert`, `comptime if` dead-branch pruning (allowing platform-specific POSIX vs. Win32 FFI selection), and direct runtime expressions (folding to string/integer/boolean literals). Wrong argument counts report `E0504`.
 - **On-Demand Monomorphization & Bounded `comptime` (`mono.c`):**
   - Generic runtime functions **and inherent `impl` methods** (including inline methods inside `comptime`-generated `struct { ... }` blocks, capturing outer `comptime` bindings) with `comptime` parameters (e.g., `fn max(comptime T: type, a: T, b: T) -> T`, `arena.alloc(Point, val)`, `Arena::size_of(Point)`) are specialized on demand per unique `(fn_sym, comptime_args)` or `(struct_sym, method_sym, comptime_args)` tuple into concrete functions/methods with deterministic mangled C symbols (e.g., `ward_max__i32`, `ward_BumpArena__alloc__Point`, `ward_Holder__i32__size_sum__u8`).
   - **Trait-bounded `comptime` parameters** (`comptime T: Trait`) verify at specialization time that the supplied type `T` implements `Trait` (reporting `E0504` otherwise).
@@ -68,11 +72,13 @@ The `mono_module` / `comptime_eval_module` pass runs **after** Parsing and **bef
 ### Types
 - `()` — unit type (Zero-Sized Type / ZST).
 - `bool` — boolean (`true` / `false`).
-- Signed integers: `i32` (`int32_t`, default literal type), `i64` (`int64_t`), `isize` (`ptrdiff_t`).
-- Unsigned integers: `u8` (`uint8_t`), `u32` (`uint32_t`), `u64` (`uint64_t`), `usize` (`size_t`, used for array indexing and lengths).
-- `[T; N]` — fixed-size array of length `N` (constructed via `[elem; N]`; `[None; N]` is allowed for non-`Copy` `Option<T>`).
+- Signed integers: `i8` (`int8_t`), `i16` (`int16_t`), `i32` (`int32_t`, default integer literal type), `i64` (`int64_t`), `isize` (`ptrdiff_t`).
+- Unsigned integers: `u8` (`uint8_t`, type of byte literals `b'a'`), `u16` (`uint16_t`), `u32` (`uint32_t`, default character literal type for `'a'`/`'λ'`, adapting to expected integer types when in range), `u64` (`uint64_t`), `usize` (`size_t`, used for array indexing and lengths).
+- Floating-point numbers: `f32` (`float`), `f64` (`double`, default floating-point literal type, adapting to `f32` when checked against `f32`).
+- `[T; N]` — fixed-size array of length `N` (constructed via explicit element lists `[e1, e2, ...]`, empty `[]` with an expected `[T; 0]` type, or repeat syntax `[elem; N]`; `[None; N]` is allowed for non-`Copy` `Option<T>`, and explicit element lists `[e1, e2, ...]` support owned/non-`Copy` elements as well as `const` / `static` / `static mut` lookup tables).
 - `&[T]` / `&mut [T]` / `&str` — borrowed slices (`&str` is a UTF-8 `&[u8]` slice). String literals default to `&str`, and adapt to `*const u8` when checked against an expected `*const u8` type (such as `extern "C"` C-string parameters). Slices support `.len()`, `.is_empty()`, `.as_ptr()`, `.as_mut_ptr()` (mutable slices/arrays), bounds-checked indexing `s[i]`, and bounds-checked sub-slicing `s[start..end]` / `s[..end]` / `s[start..]` / `s[..]`. Fixed-size array references coerce implicitly (`&[T; N]` → `&[T]`, `&mut [T; N]` → `&mut [T]` / `&[T]`), and `&mut [T]` coerces to `&[T]`. Like `&dyn Trait`, `Option<&[T]>` / `Option<&mut [T]>` / `Option<&str>` do **not** use NPO.
 - `*const T` / `*mut T` — raw FFI pointers.
+- `fn(T1, T2) -> R` / `unsafe fn(T1, T2) -> R` (and optional `extern "C"` ABI prefix) — non-null, `Copy`, C-ABI function pointer types. Native functions and associated functions coerce directly to matching function pointer types; safe functions also coerce to `unsafe fn(...)`, while `unsafe fn` and `extern "C" fn` require an `unsafe fn(...)` pointer type (`E0304`) and calling an `unsafe fn(...)` pointer requires `unsafe` (`E0304`). Function pointers support equality (`==`/`!=`), struct-field invocation (`vt.alloc(n)` or `(vt.alloc)(n)`), static initializers, and Null Pointer Optimization inside `Option<fn(...)>`.
 - `&T` / `&mut T` — non-null shared and mutable references (enforced by the MIR lexical borrow checker).
 - `&dyn Trait` / `&mut dyn Trait` — opt-in dynamic dispatch fat pointers (non-NPO; `&dyn Trait` is `Copy`, `&mut dyn Trait` is move-only).
 - `trait` / `impl Trait for Type` — nominal trait interfaces and implementations. Every `impl Trait for Type` is validated for trait existence (`E0302`), duplicate impls (`E0301`), missing required methods (`E0308`), extra unknown methods (`E0308`), parameter count (`E0306`), and exact parameter/return type matching with `Self = Type` (`E0304`).
@@ -80,10 +86,11 @@ The `mono_module` / `comptime_eval_module` pass runs **after** Parsing and **bef
 - `enum` — nominal tagged sum types with unit variants (`Enum::A`) and tuple payload variants (`Enum::B(T1, T2)`).
 - `Option<T>` — built-in generic optional type with constructors `Some(val)` / `Option::Some(val)`, `None` / `Option::None`, and built-in method `opt.take()` (`&mut Option<T> -> Option<T>`, replacing the slot with `None`).
 - `Result<T, E>` — built-in generic result type with constructors `Ok(val)` / `Result::Ok(val)` and `Err(err)` / `Result::Err(err)` (inferred from expected `Result<T, E>` context).
+- `[pub] type Alias[<'a, ...>] = TargetType;` — transparent top-level type alias (resolved through chains and `comptime` type calls such as `type IntPair = Pair(i32);`). Type aliases are interchangeable with their underlying type (including in `comptime` reflection and `==`), support struct literals (`Alias { ... }`), associated functions (`Alias::new()`), enum variants/patterns (`Alias::Variant`), and `impl` blocks. Duplicate alias names report `E0301`; direct or mutual cycles report `E0302`.
 
 ### Scoping, Places & Mutability
 - Top-level `struct`, `extern "C" struct`, `enum`, `trait`, `const`, `static`, `fn`, `extern "C" fn`, and `impl` declarations are resolved across multiple passes, supporting arbitrary forward references.
-- Top-level `const NAME: T = expr;` is evaluated at compile time via `comptime`, available in compile-time expressions/array lengths, and inlined with exact type `T` at runtime use sites. Top-level `static NAME: T = expr;` is evaluated at compile time and emitted as file-scope C11 `static const` storage (`ward_static_<NAME>`); `&NAME` yields a `'static` reference. Both `const` and `static` are immutable (`E0305` on assignment).
+- Top-level `const NAME: T = expr;` is evaluated at compile time via `comptime`, available in compile-time expressions/array lengths, and inlined with exact type `T` at runtime use sites (including `const` array lookup tables). Top-level `static NAME: T = expr;` and `static mut NAME: T = expr;` evaluate constant initializers (scalars, strings, raw-pointer casts, `Option` `None`/`Some`, `[val; N]` / `[e1, e2, ...]` arrays, `struct` literals, and `enum` variants) and emit file-scope C11 `static const` / `static` storage (`ward_static_<NAME>`). Taking `&NAME` (or `&mut NAME` on `static mut`) yields a `'static` reference. Both `const` and immutable `static` are immutable (`E0305` on assignment); any read, write, borrow, field/index access, or method call on `static mut` requires an `unsafe` block or `unsafe fn` (`E0304`).
 - Local variables live in lexically nested block scopes. Redeclaring a binding in the same block is an error (`E0301`); shadowing in an inner block is allowed.
 - `let` bindings and function parameters are **immutable**; only `var` bindings (or places accessed through `&mut T` / `*mut T`) may be mutated or mutably borrowed (`&mut`) (`E0305`).
 - Field access (`base.field`) and array indexing (`base[idx]`) automatically dereference `&T` and `&mut T` references.
@@ -91,15 +98,16 @@ The `mono_module` / `comptime_eval_module` pass runs **after** Parsing and **bef
 - Valid assignment targets (`lhs = rhs;`) are mutable places: `var` identifiers, mutable struct fields (`p.x`), mutable array elements (`arr[i]`), auto-deref fields/elements on `&mut` references, and dereferences of `&mut T` / `*mut T` (`*r`).
 
 ### Operator & Control-Flow Type Rules
-- `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`: both operands must have the same integer type (`i32`, `i64`, `isize`, `u8`, `u32`, `u64`, `usize`); result has that type.
+- `+`, `-`, `*`, `/`: both operands must have the same numeric type (integer or floating-point `f32`/`f64`); result has that type.
+- `%`, `&`, `|`, `^`: both operands must have the same integer type (`i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, `u32`, `u64`, `usize`); result has that type.
 - `<<`, `>>`: both operands must be integer types (RHS may be any integer type); result has the LHS type. Left shifts lower through unsigned width in C11 to avoid signed-shift UB.
-- `<`, `<=`, `>`, `>=`: both operands must have the same integer type; result is `bool`.
-- `==`, `!=`: both operands must have identical types and support equality (`()`, `bool`, integer types, raw pointers, `Option<T>`, and unit-only `enum`s); result is `bool`.
+- `<`, `<=`, `>`, `>=`: both operands must have the same numeric type (integer or floating-point); result is `bool`.
+- `==`, `!=`: both operands must have identical types and support equality (`()`, `bool`, integer and floating-point types, raw pointers, function pointers, `Option<T>`, and unit-only `enum`s); result is `bool`.
 - `&&`, `||`, `!`: operands must be `bool`; result is `bool`. `&&` and `||` short-circuit in MIR.
-- Unary `-`: operand must be a signed integer (`i32`, `i64`, `isize`); result has that type.
+- Unary `-`: operand must be a signed integer (`i8`, `i16`, `i32`, `i64`, `isize`) or floating-point (`f32`, `f64`); result has that type.
 - Unary `~`: operand must be any integer type; result has that type.
 - Unary `*`: operand must be `&T`, `&mut T`, `*const T`, or `*mut T`; result is `T`. Dereferencing `*const T` or `*mut T` requires an `unsafe` block or `unsafe fn` (`E0304`).
-- Explicit casts (`expr as Type`): allowed for integer-to-integer, `bool`-to-integer, raw pointer-to-raw pointer, raw pointer ↔ `usize`/`isize`/`u64`, `&T`/`&mut T` → compatible raw pointer, and (inside `unsafe` only) `*const T`/`*mut T` → `&T` and `*mut T` → `&mut T`. Invalid or unguarded unsafe casts report `E0304`.
+- Explicit casts (`expr as Type`): allowed for numeric-to-numeric (integer ↔ integer, integer ↔ float, float ↔ float), `bool`-to-integer, raw pointer-to-raw pointer, raw pointer ↔ `usize`/`isize`/`u64`, `&T`/`&mut T` → compatible raw pointer, and (inside `unsafe` only) `*const T`/`*mut T` → `&T` and `*mut T` → `&mut T`. Invalid or unguarded unsafe casts report `E0304`.
 - **`unsafe` Blocks, `unsafe fn`, & Raw Pointer Operations:**
   - `unsafe { ... }` blocks (usable as expressions or statements) and `unsafe fn` (free functions and `impl` methods) establish an unsafe context.
   - The following operations require an `unsafe` block or `unsafe fn` (`E0304` outside `unsafe`):
@@ -107,6 +115,7 @@ The `mono_module` / `comptime_eval_module` pass runs **after** Parsing and **bef
     2. Raw pointer operations: pointer arithmetic (`ptr.add(n)` / `ptr.sub(n)` where `n: usize`), constructing slices from raw pointers (`ptr.as_slice(len)` → `&[T]`, `ptr.as_mut_slice(len)` → `&mut [T]` on `*mut T`), raw reads (`ptr.read()` → `T`, transferring ownership out of `*const T`/`*mut T` even for non-`Copy` `T`), uninitialized raw writes (`ptr.write(val)` on `*mut T`, moving `val` without dropping the previous slot contents), and in-place destruction (`ptr.drop_in_place()` on `*mut T`, running `T`'s full destructor or a no-op if `T` does not need drop). Calling `as_mut_slice`, `write`, or `drop_in_place` on `*const T` reports `E0305`.
     3. Casting raw pointers to safe references (`ptr as &T`, `mut_ptr as &mut T`).
     4. Calling any `extern "C"` function or `unsafe fn`.
+    5. Reading, writing, borrowing, or mutating any `static mut` global variable.
 - Array and slice indexing `base[idx]`: `idx` must have type `usize`; result has element type `T`. Out-of-bounds indices abort cleanly at runtime (`ward_bounds_check`).
 - Sub-slicing `base[start..end]` (with optional `start` defaulting to `0` and optional `end` defaulting to `base.len()`): bounds must have type `usize`; `&arr[a..b]` / `&mut arr[a..b]` borrow an array as `&[T]` / `&mut [T]`, and `s[a..b]` reborrows a slice. Invalid ranges (`start > end` or `end > len`) abort cleanly at runtime (`ward_slice_check`).
 - Struct literals (`Struct { ... }` and `Self { ... }`) must initialize every declared field exactly once with matching types (`E0301`, `E0304`, `E0308`); field initializers are evaluated left-to-right in source order.
@@ -118,6 +127,7 @@ The `mono_module` / `comptime_eval_module` pass runs **after** Parsing and **bef
 - `if let Pattern = Expr { ... } [else ...]` binds pattern variables inside the `then` block scope when the pattern matches (also supporting borrowing on `&Expr`).
 - `?` unwraps `Option<T>` → `T` inside functions returning `Option<U>` (early-returning `None`), and unwraps `Result<T, E>` → `T` inside functions returning `Result<U, E>` with matching error type `E` (early-returning `Err(e)`) (`E0304`).
 - Non-unit functions must return a value of their declared return type on all control-flow paths (`E0307`).
+- **Entry Point (`fn main`):** A root-module `fn main` must declare no lifetime parameters (`E0310`), take either `0` parameters or `(argc: i32, argv: *const *const u8)` (`E0306` for wrong arity, `E0304` for wrong parameter types), and return either `()` or `i32` (`E0304`).
 
 ---
 
@@ -129,11 +139,11 @@ The `mono_module` / `comptime_eval_module` pass runs **after** Parsing and **bef
 - **Borrow Checking on `dyn` and Slice References:** `MIR_RVAL_UNSIZE`, `MIR_RVAL_SLICE_FROM_ARRAY`, and `MIR_RVAL_SUBSLICE` propagate active loans and lifetime origins from the source array/reference/slice to the fat pointer, enforcing identical aliasing (`E0403`), mutation-while-borrowed (`E0404`), and dangling-reference (`E0405`) rules as concrete references.
 
 ### `impl` Blocks, `Self`, and `Copy` vs Move
-- `impl StructName { ... }` associates methods with a declared `struct`. Inside an `impl` block, `Self` resolves to the enclosing struct type (in types, `Self { ... }` literals, and `Self::method(...)` calls).
-- **Destructor hook:** `fn drop(self: &mut Self)` (returning `()`) registers a deterministic destructor on the struct. Any `fn drop` with a different parameter count/type or non-unit return type is rejected (`E0304`, `E0306`).
+- `impl TypeName { ... }` associates inherent methods and associated functions with a declared `struct` or `enum` (and `impl Trait for TypeName { ... }` implements traits on structs, enums, or primitive types). Inside an `impl` block, `Self` resolves to the enclosing type (in type annotations, `Self { ... }` struct literals, `Self::Variant` / `Self::Variant(...)` enum constructors and `match` patterns, and `Self::method(...)` calls).
+- **Destructor hook:** `fn drop(self: &mut Self)` (returning `()`) registers a deterministic destructor on a `struct` or `enum`. Any `fn drop` with a different parameter count/type or non-unit return type is rejected (`E0304`, `E0306`).
 - **Copy vs Move classification:**
-  - `Copy`: primitives (`()`, `bool`, `i32`, `u8`, `usize`), raw pointers (`*const T`, `*mut T`), shared references (`&T`), arrays `[T; N]` of `Copy` elements, and composite types (`struct`, `enum`, `Option<T>`, `Result<T, E>`) that have no `drop` hook and contain only `Copy` fields/payloads.
-  - Non-`Copy` / Owned: mutable references (`&mut T`), structs with a `drop` method, and any composite/array type transitively containing a droppable field, element, or payload.
+  - `Copy`: primitives (`()`, `bool`, `i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, `u32`, `u64`, `usize`, `f32`, `f64`), raw pointers (`*const T`, `*mut T`), function pointers, shared references (`&T`), arrays `[T; N]` of `Copy` elements, and composite types (`struct`, `enum`, `Option<T>`, `Result<T, E>`) that have no `drop` hook and contain only `Copy` fields/payloads.
+  - Non-`Copy` / Owned: mutable references (`&mut T`), structs or enums with a `drop` method, and any composite/array type transitively containing a droppable field, element, or payload.
 
 ### MIR Scope Markers & Lexical Borrow Checker (`borrowck.c`)
 MIR lowering emits `StorageLive(_x)` / `StorageDead(_x)` at lexical block boundaries for all user locals (and ref scrutinees) and records each local's lexical `scope_depth`. Before Drop Elaboration and C11 codegen, `borrowck_check_module` runs three CFG dataflow passes on every concrete function (including monomorphized specializations):
@@ -146,25 +156,27 @@ MIR lowering emits `StorageLive(_x)` / `StorageDead(_x)` at lexical block bounda
 - MIR operands on non-`Copy` places are tagged `move` (vs `copy` for `Copy` places).
 - After borrow checking and before C11 codegen, a forward 3-state dataflow pass (`INIT` / `MOVED` / `MAYBE`) elaborates lexical scope exits, reassignments, loop `break`/`continue` exits, early `return`s, and `?` error paths into explicit `drop(<place>) -> bbN;` terminators in **reverse declaration order** (preserving `StorageLive` / `StorageDead` in `--emit=mir`).
 - Conditionally moved locals (reaching a scope drop in `MAYBE` state) receive a hidden `bool` drop flag (`_drop_<name>`) set on initialization, cleared on `move`, and checked via `switchInt` before running `drop`.
-- Composite drops run `Self::drop` (if defined) followed by droppable fields; arrays `[T; N]` emit a MIR index loop (`0..N-1`) dropping each element; `Option<T>`, `Result<T, E>`, and `enum` values switch on `discriminant(...)` so destructors only run on the active variant.
+- Composite drops run `Self::drop` (if defined on the `struct` or `enum`) followed by droppable fields or active variant payloads; arrays `[T; N]` emit a MIR index loop (`0..N-1`) dropping each element; `Option<T>`, `Result<T, E>`, and `enum` values switch on `discriminant(...)` so payload destructors only run on the active variant.
 
 ---
 
 ## 5. C11 Lowering Conventions
 
-- **Native & monomorphized functions:** mangled as `static <ret> ward_<name>(...)` (with monomorphized suffixes like `ward_max__i32`, `ward_unwrap_or__opt_i32`) with forward declarations; a C `int main(void)` wrapper invokes `ward_main()`.
+- **Native & monomorphized functions:** mangled as `static <ret> ward_<name>(...)` (with monomorphized suffixes like `ward_max__i32`, `ward_unwrap_or__opt_i32`) with forward declarations. For binaries defining root `fn main`, a C `int main(int argc, char **argv)` wrapper saves `argc`/`argv` into internal static storage exposed via C-linkage runtime accessors (`int32_t ward_argc(void)` and `const uint8_t *const *ward_argv(void)`, usable from library code via `extern "C"`) and invokes `ward_main()` (or `ward_main((int32_t)argc, (const uint8_t *const *)argv)` when `main` takes two parameters).
 - **`extern "C"` items:** `extern "C" fn` and `extern "C" struct` are emitted unmangled to preserve C ABI compatibility.
-- **Comptime `.rodata` statics:** shared references promoted from `comptime` blocks emit `static const <T> ward_rodata_<id> = <init>;` and lower to `(&ward_rodata_<id>)`.
+- **Multi-level pointers & references:** `*const T` / `*mut T` (and `&T` / `&mut T`) place `const` after the inner `*` when the pointee is itself a C pointer (e.g., `*const *const u8` → `const uint8_t *const *`, `*const *mut u8` → `uint8_t *const *`, `*mut *const u8` → `const uint8_t **`).
+- **Comptime `.rodata` & Named `static` / `static mut`:** shared references promoted from `comptime` blocks emit `static const <T> ward_rodata_<id> = <init>;` and lower to `(&ward_rodata_<id>)`. Named `static` items emit `static const` storage (`ward_static_<Name>`); named `static mut` items emit mutable file-scope `static` storage (`ward_static_<Name>`) with strict ISO C11 brace/zero initializers (e.g., `{0}` for zero-filled arrays, `NULL` for null raw pointers / NPO `None`, `{ .field = ... }` for structs).
 - **Native & generated `struct`:** emitted as `ward_struct_<Name>` (e.g., `ward_struct_RingBuffer__i32__3`). ZST fields are omitted; an empty/all-ZST struct gets a single `uint8_t _zst;` dummy member for ISO C11 compliance.
 - **Fixed-size arrays `[T; N]`:** wrapped in `typedef struct ward_arr_<N>_<T>_t { <T> data[N]; } ward_arr_<N>_<T>_t;` so arrays support C11 value assignment, struct embedding, and by-value passing/return cleanly without C array-decay restrictions.
 - **Slices (`&[T]` / `&mut [T]` / `&str`):** lowered to fat pointer structs `typedef struct ward_slice_<T>_ref_t { const <T> *ptr; size_t len; } ward_slice_<T>_ref_t;` and `typedef struct ward_slice_<T>_mut_t { <T> *ptr; size_t len; } ward_slice_<T>_mut_t;` (with `&str` as `ward_slice_u8_ref_t`). Runtime indexing and sub-slicing validate indices via `static inline` `ward_bounds_check` / `ward_slice_check` helpers that call `abort()` on out-of-bounds access.
 - **Tagged `enum`:** emitted as `ward_enum_<Name>` with `uint32_t tag;` and, when at least one variant has non-ZST payloads, a `union { struct { ... } v<tag>; } data;` omitting ZST-only variants and ZST payload fields.
 - **References (`&T` / `&mut T`):** lowered to `const T *` / `T *`.
+- **Function Pointers (`fn(T1, ...) -> R`):** each distinct signature emits a C11 `typedef <ret> (*ward_fn_<id>_t)(<params...>);` (with `(void)` for 0 params). Native function references emit `ward_<name>` and `extern "C"` function references emit unmangled `<name>`; indirect calls (`MIR_TERM_CALL_INDIRECT`) lower to `(callee)(args...)`.
 - **Dynamic Dispatch VTables & Fat Pointers (`&dyn Trait` / `&mut dyn Trait`):**
   - Each `trait Name` emits `typedef struct ward_VTable_<Name> { size_t size; size_t align; void (*drop_in_place)(void *); ...method_ptrs... } ward_VTable_<Name>;` and fat pointer structs `ward_dyn_<Name>_ref_t` (`const void *data; const ward_VTable_<Name> *vtable;`) / `ward_dyn_<Name>_mut_t` (`void *data; const ward_VTable_<Name> *vtable;`).
   - Each `(Trait, ConcreteType)` pair used in an `Unsize` coercion emits a `drop_in_place` shim (invoking `ward_<Type>__drop` if defined), type-safe `static` method thunks (avoiding undefined function-pointer casts under strict C11/UBSan), and a `static const ward_VTable_<Trait> ward_vtable_<Trait>__<Type>` instance using `sizeof` and `_Alignof`.
   - Dynamic calls lower directly to `recv.vtable->method(recv.data, ...)`.
-- **`Option<T>` Null Pointer Optimization (NPO):** `Option<&T>` and `Option<&mut T>` (for concrete non-`dyn`, non-slice `T`) lower directly to `const T *` / `T *` (zero wrapper struct; `sizeof(Option<&T>) == sizeof(void *)`), with `None` represented as `NULL` and `== None` / `!= None` lowered to direct `== NULL` / `!= NULL` checks. `Option<&dyn Trait>`, `Option<&[T]>`, `Option<&mut [T]>`, and `Option<&str>` use the tagged struct representation.
+- **`Option<T>` Null Pointer Optimization (NPO):** `Option<&T>`, `Option<&mut T>` (for concrete non-`dyn`, non-slice `T`), and `Option<fn(...) -> ...>` lower directly to `const T *` / `T *` / `ward_fn_<id>_t` (zero wrapper struct), with `None` represented as `NULL` and `== None` / `!= None` lowered to direct `== NULL` / `!= NULL` checks. `Option<&dyn Trait>`, `Option<&[T]>`, `Option<&mut [T]>`, and `Option<&str>` use the tagged struct representation.
 - **Non-NPO `Option<T>`:** emitted as `ward_opt_<T>_t { bool is_some; <T> value; }`. When `T` is a ZST (e.g. `Option<()>`), the `value` field is elided (`{ bool is_some; }`).
 - **`Result<T, E>`:** emitted as `ward_res_<T>_<E>_t` with `uint8_t tag;` (`0` = `Ok`, `1` = `Err`) and ZST-safe payload layout:
   - Both `T` and `E` non-ZST: `union { <T> ok; <E> err; } data;`

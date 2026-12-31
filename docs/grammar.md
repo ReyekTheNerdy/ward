@@ -19,27 +19,31 @@ while  break  continue  return  true  false  const  static  as  mut  comptime
 type  unsafe  mod  pub  use
 ```
 
-> **Note:** Ward has **no `null` keyword** (`null` lexes as a normal identifier). Primitive type names (`i32`, `i64`, `u8`, `u32`, `u64`, `usize`, `isize`, `bool`, `str`) and `assert` also lex as identifiers and are resolved by the parser, `comptime` evaluator, or type checker.
+> **Note:** Ward has **no `null` keyword** (`null` lexes as a normal identifier). Primitive type names (`i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, `u32`, `u64`, `usize`, `f32`, `f64`, `bool`, `str`) and `assert` also lex as identifiers and are resolved by the parser, `comptime` evaluator, or type checker.
 
 ### Identifiers & Lifetimes
 ```ebnf
 IDENT    ::= [A-Za-z_] [A-Za-z0-9_]*
 LIFETIME ::= "'" IDENT
 ```
-All identifiers, lifetimes (e.g. `'a`, `'static`), keywords, and unescaped string literals are interned into integer `SymId`s. A bare `'` not followed by an identifier start reports `E0101`.
+All identifiers, lifetimes (e.g. `'a`, `'static`), keywords, and unescaped string literals are interned into integer `SymId`s. A single-quote `'` followed by an identifier start and NOT closed by `'` lexes as a `LIFETIME`; single-quoted characters (`'a'`, `'\n'`, `'λ'`) lex as `CHAR_LIT`.
 
 ### Literals
 ```ebnf
-INT_LIT  ::= [0-9] [0-9_]*
-           | ( "0x" | "0X" ) [0-9a-fA-F_]+
-           | ( "0b" | "0B" ) [01_]+
-BOOL_LIT ::= "true" | "false"
-STR_LIT  ::= '"' ( CHAR | ESCAPE )* '"'
-ESCAPE   ::= '\n' | '\t' | '\r' | '\\' | '\"' | '\0'
+INT_LIT   ::= [0-9] [0-9_]*
+            | ( "0x" | "0X" ) [0-9a-fA-F_]+
+            | ( "0b" | "0B" ) [01_]+
+FLOAT_LIT ::= [0-9] [0-9_]* "." [0-9] [0-9_]* ( [eE] [+-]? [0-9] [0-9_]* )?
+            | [0-9] [0-9_]* [eE] [+-]? [0-9] [0-9_]*
+CHAR_LIT  ::= "'" ( UTF8_SCALAR | ESCAPE ) "'"
+BYTE_LIT  ::= "b'" ( ASCII_BYTE | ESCAPE ) "'"
+BOOL_LIT  ::= "true" | "false"
+STR_LIT   ::= '"' ( CHAR | ESCAPE )* '"'
+ESCAPE    ::= '\n' | '\t' | '\r' | '\\' | '\"' | "\'" | '\0' | '\x' HEX HEX
 ```
-- Unescaped newlines inside `STR_LIT` are rejected (`E0102`).
-- Unknown escape sequences are rejected (`E0103`).
-- Integer literals exceeding 64-bit unsigned range or missing digits after `0x`/`0b` fail lexing (`E0104`). Range checking against the target integer type (`i32`, `i64`, `u8`, `u32`, `u64`, `usize`, `isize`) happens during semantic analysis (`E0304`).
+- Unescaped newlines inside `STR_LIT`, `CHAR_LIT`, or `BYTE_LIT` are rejected (`E0102`).
+- Unknown escapes, malformed `\xHH` escapes, non-ASCII bytes in `BYTE_LIT`, or invalid UTF-8 in `CHAR_LIT` are rejected (`E0103`).
+- Integer literals exceeding 64-bit unsigned range, missing digits after `0x`/`0b`, malformed/overflowing floats, or empty/multi-character `CHAR_LIT`/`BYTE_LIT` fail lexing (`E0104`). Range checking against the target integer type (`i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, `u32`, `u64`, `usize`) happens during semantic analysis (`E0304`).
 
 ### Punctuation & Operators
 ```text
@@ -56,6 +60,7 @@ Module             ::= Item* EOF
 
 Item               ::= ModDecl
                      | UseDecl
+                     | TypeAliasDecl
                      | FnDecl
                      | ExternFnDecl
                      | ConstDecl
@@ -67,13 +72,15 @@ Item               ::= ModDecl
                      | ImplBlock
 
 ModDecl            ::= "pub"? "mod" IDENT ";"
-UseDecl            ::= "pub"? "use" IDENT ( "::" IDENT )* "::" ( IDENT | "{" IdentList "}" ) ";"
-IdentList          ::= IDENT ( "," IDENT )* ","?
+UseDecl            ::= "pub"? "use" IDENT ( "::" IDENT )* "::" ( UseItem | "{" UseItemList "}" ) ";"
+UseItemList        ::= UseItem ( "," UseItem )* ","?
+UseItem            ::= IDENT ( "as" IDENT )?
+TypeAliasDecl      ::= "pub"? "type" IDENT LifetimeParams? "=" Type ";"
 
 FnDecl             ::= "pub"? "unsafe"? "fn" IDENT LifetimeParams? "(" ParamList? ")" ( "->" Type )? Block
 ExternFnDecl       ::= "pub"? "extern" '"C"' "fn" IDENT LifetimeParams? "(" ParamList? ")" ( "->" Type )? ";"
 ConstDecl          ::= "pub"? "const" IDENT ":" Type "=" Expr ";"
-StaticDecl         ::= "pub"? "static" IDENT ":" Type "=" Expr ";"
+StaticDecl         ::= "pub"? "static" "mut"? IDENT ":" Type "=" Expr ";"
 
 StructDecl         ::= "pub"? "struct" IDENT LifetimeParams? "{" FieldDefList? "}"
 ExternStructDecl   ::= "pub"? "extern" '"C"' "struct" IDENT LifetimeParams? "{" FieldDefList? "}"
@@ -100,6 +107,7 @@ Param              ::= "&" LIFETIME? "mut"? "self"
 
 Type               ::= "(" ")"
                      | "type"
+                     | "unsafe"? ( "extern" '"C"' )? "fn" "(" TypeList? ")" ( "->" Type )?
                      | "dyn" QualIdent
                      | "[" Type ";" Expr "]"
                      | "[" Type "]"
@@ -107,6 +115,7 @@ Type               ::= "(" ")"
                      | "&" LIFETIME? "mut"? Type
                      | QualIdent "(" ArgList? ")" LifetimeParams?
                      | QualIdent ( "<" GenericArgList? ">" )?
+TypeList           ::= Type ( "," Type )* ","?
 QualIdent          ::= IDENT ( "::" IDENT )*
 
 Block              ::= "{" Stmt* Expr? "}"
@@ -147,6 +156,8 @@ Pattern            ::= AtomPattern ( "|" AtomPattern )*
 AtomPattern        ::= "_"
                      | "true" | "false"
                      | "-"? INT_LIT
+                     | CHAR_LIT
+                     | BYTE_LIT
                      | "None" | "Option" "::" "None"
                      | ( "Some" | "Option" "::" "Some" ) "(" PatBinding ")"
                      | ( "Ok" | "Result" "::" "Ok" | "Err" | "Result" "::" "Err" ) "(" PatBinding ")"
@@ -158,6 +169,7 @@ AnonStructExpr     ::= "struct" LifetimeParams? "{" ( FieldDef ","? | FnDecl ","
 InlineTraitImpl    ::= "impl" QualIdent "{" FnDecl* "}"
 ComptimeBlock      ::= "comptime" Block
 ArrayRepeatExpr    ::= "[" Expr ";" Expr "]"
+ArrayLitExpr       ::= "[" ( Expr ( "," Expr )* ","? )? "]"
 ```
 
 ### Parsing Notes
@@ -176,7 +188,7 @@ Expressions are parsed by a Pratt parser with the following precedence table, or
 
 | Precedence | Binding Power | Form | Description | Associativity |
 | :---: | :---: | :--- | :--- | :---: |
-| 1 (highest) | atom | `INT_LIT`, `BOOL_LIT`, `STR_LIT`, `()`, `type`, `IDENT`, `IDENT "::" IDENT`, `IDENT "{" FieldInitList? "}"`, `ArrayRepeatExpr`, `AnonStructExpr`, `ComptimeBlock`, `UnsafeBlock`, `Option<T>`, `Result<T, E>`, `MatchExpr`, `( Expr )` | Primary, type expressions, `comptime` / `unsafe` blocks, array repeat, struct literals, `match`, grouping | — |
+| 1 (highest) | atom | `INT_LIT`, `FLOAT_LIT`, `CHAR_LIT`, `BYTE_LIT`, `BOOL_LIT`, `STR_LIT`, `()`, `type`, `IDENT`, `IDENT "::" IDENT`, `IDENT "{" FieldInitList? "}"`, `ArrayRepeatExpr`, `ArrayLitExpr`, `AnonStructExpr`, `ComptimeBlock`, `UnsafeBlock`, `Option<T>`, `Result<T, E>`, `MatchExpr`, `( Expr )` | Primary, type expressions, `comptime` / `unsafe` blocks, array repeat/literals, struct literals, `match`, grouping | — |
 | 2 | `lbp 80` | `Expr "(" ArgList? ")"`, `Expr "." IDENT`, `Expr "[" Expr "]"`, `Expr "[" Expr? ".." Expr? "]"`, `Expr "?"` | Function / method / enum-variant call, field access, indexing, sub-slicing, `?` propagation | Left (postfix) |
 | 3 | `rbp 70` | `-Expr`, `!Expr`, `~Expr`, `&Expr`, `&mut Expr`, `*Expr` | Unary neg, logical NOT, bitwise NOT, borrow, mut borrow, deref | Right (prefix) |
 | 4 | `lbp 65` | `Expr "as" Type` | Explicit type cast | Left (postfix) |

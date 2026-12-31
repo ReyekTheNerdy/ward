@@ -194,14 +194,14 @@ TEST(test_e2e_ward_emit_modes) {
     fputs("fn main() {}\n", f);
     fclose(f);
 
-    char out[1024];
+    char out[2048];
     char err[512];
 
     const char *argv_c[] = {get_ward_bin(), "build", wd_path, "--emit=c", NULL};
     int rc_c = run_process_capture(argv_c, out, sizeof(out), err, sizeof(err));
     ASSERT_EQ_INT(rc_c, 0);
     ASSERT_STR_CONTAINS(out, "static void ward_main(void)");
-    ASSERT_STR_CONTAINS(out, "int main(void)");
+    ASSERT_STR_CONTAINS(out, "int main(int argc, char **argv)");
 
     const char *argv_ast[] = {get_ward_bin(), "build", wd_path, "--emit=ast",
                               NULL};

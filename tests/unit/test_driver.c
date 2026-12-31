@@ -261,6 +261,34 @@ TEST(test_cc_wrapper_compile_and_exec) {
     rmdir(dir);
 }
 
+TEST(test_parse_run_forwarded_args_after_double_dash) {
+    WardOptions opts;
+    char err[256];
+
+    const char *argv1[] = {"ward", "run", "main.wd", "--", "alpha", "-v",
+                           "--flag=1"};
+    ASSERT_TRUE(ward_parse_args(7, argv1, &opts, err, sizeof(err)));
+    ASSERT_EQ_INT(opts.cmd, WARD_CMD_RUN);
+    ASSERT_STREQ(opts.input_path, "main.wd");
+    ASSERT_EQ_UINT(opts.run_arg_count, 3);
+    ASSERT_STREQ(opts.run_args[0], "alpha");
+    ASSERT_STREQ(opts.run_args[1], "-v");
+    ASSERT_STREQ(opts.run_args[2], "--flag=1");
+
+    const char *argv2[] = {"ward", "run", "--", "--help", "beta"};
+    ASSERT_TRUE(ward_parse_args(5, argv2, &opts, err, sizeof(err)));
+    ASSERT_EQ_INT(opts.cmd, WARD_CMD_RUN);
+    ASSERT_NULL(opts.input_path);
+    ASSERT_EQ_UINT(opts.run_arg_count, 2);
+    ASSERT_STREQ(opts.run_args[0], "--help");
+    ASSERT_STREQ(opts.run_args[1], "beta");
+
+    /* '--' is rejected on non-run commands */
+    const char *argv_bad[] = {"ward", "build", "main.wd", "--", "alpha"};
+    ASSERT_FALSE(ward_parse_args(5, argv_bad, &opts, err, sizeof(err)));
+    ASSERT_STR_CONTAINS(err, "--");
+}
+
 int main(void) {
     RUN_TEST(test_parse_build_and_run_basic);
     RUN_TEST(test_parse_emit_flags_and_output_path);
@@ -268,5 +296,6 @@ int main(void) {
     RUN_TEST(test_parse_help_and_version_flags);
     RUN_TEST(test_driver_help_and_version_output);
     RUN_TEST(test_cc_wrapper_compile_and_exec);
+    RUN_TEST(test_parse_run_forwarded_args_after_double_dash);
     return TEST_REPORT("driver");
 }

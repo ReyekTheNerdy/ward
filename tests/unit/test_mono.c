@@ -789,6 +789,58 @@ TEST(test_mono_anon_struct_lifetimes_and_borrowck) {
     }
 }
 
+TEST(test_mono_enum_generic_methods_and_bounded_comptime) {
+    MonoFixture fx;
+    fixture_run(
+        &fx,
+        "trait Tag {\n"
+        "    fn tag_id(self: &Self) -> i32;\n"
+        "}\n"
+        "enum Val {\n"
+        "    Empty,\n"
+        "    Num(i32)\n"
+        "}\n"
+        "impl Val {\n"
+        "    fn from_const(comptime V: i32) -> Self {\n"
+        "        return Self::Num(V);\n"
+        "    }\n"
+        "    fn offset(self: &Self, comptime K: i32) -> i32 {\n"
+        "        return match self {\n"
+        "            Self::Empty => K,\n"
+        "            Self::Num(n) => (*n) + K,\n"
+        "        };\n"
+        "    }\n"
+        "}\n"
+        "impl Tag for Val {\n"
+        "    fn tag_id(self: &Self) -> i32 {\n"
+        "        return match self {\n"
+        "            Self::Empty => 1,\n"
+        "            Self::Num(_) => 2,\n"
+        "        };\n"
+        "    }\n"
+        "}\n"
+        "fn get_tag(comptime T: Tag, x: &T) -> i32 {\n"
+        "    return x.tag_id();\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    let p: Val = Val::from_const(25);\n"
+        "    let a: i32 = p.offset(10);\n"
+        "    let b: i32 = get_tag(Val, &p);\n"
+        "    let c: i32 = Val::Empty.offset(5);\n"
+        "    return a + b + c;\n"
+        "}\n");
+
+    ASSERT_TRUE(fx.mono_ok);
+    ASSERT_TRUE(fx.sema_ok);
+    ASSERT_TRUE(fx.borrowck_ok);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_NOT_NULL(fx.mir);
+
+    char c_buf[16384];
+    ASSERT_EQ_INT(compile_and_exec_mir(fx.mir, c_buf, sizeof(c_buf)), 42);
+    fixture_free(&fx);
+}
+
 int main(void) {
     RUN_TEST(test_mono_generic_max_i32_and_u8);
     RUN_TEST(test_mono_comptime_value_param_nested_and_recursive);
@@ -801,5 +853,6 @@ int main(void) {
     RUN_TEST(test_mono_generic_impl_methods);
     RUN_TEST(test_mono_anon_struct_trait_impls_and_dyn_dispatch);
     RUN_TEST(test_mono_anon_struct_lifetimes_and_borrowck);
+    RUN_TEST(test_mono_enum_generic_methods_and_bounded_comptime);
     return TEST_REPORT("mono");
 }

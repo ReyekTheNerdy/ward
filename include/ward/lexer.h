@@ -17,6 +17,9 @@ typedef enum TokenKind {
     TOK_IDENT,
     TOK_LIFETIME, /* 'a, 'static, etc. */
     TOK_INT_LIT,
+    TOK_FLOAT_LIT,
+    TOK_CHAR_LIT,
+    TOK_BYTE_LIT,
     TOK_STR_LIT,
 
     /* Keywords (note: no `null` keyword in Ward) */
@@ -96,7 +99,8 @@ typedef struct Token {
     TokenKind kind;
     Span span;
     SymId sym;        /* Interned text for TOK_IDENT, keywords, and unescaped TOK_STR_LIT */
-    uint64_t int_val; /* Parsed integer value for TOK_INT_LIT */
+    uint64_t int_val; /* Parsed integer / char / byte value */
+    double float_val; /* Parsed floating-point value for TOK_FLOAT_LIT */
 } Token;
 
 typedef struct Lexer {

@@ -851,6 +851,59 @@ TEST(test_borrowck_v02_positive_slices_and_lifetimes) {
     fixture_free(&fx);
 }
 
+TEST(test_borrowck_explicit_array_literals_moves_aliasing_and_lifetimes) {
+    BorrowckFixture fx;
+
+    /* 1. Use-after-move within an explicit array literal -> E0402 */
+    fixture_run(&fx,
+                "struct Res { id: i32 }\n"
+                "impl Res { fn drop(self: &mut Self) {} }\n"
+                "fn main() {\n"
+                "    let r = Res { id: 1 };\n"
+                "    let _arr = [r, r];\n"
+                "}\n");
+    ASSERT_FALSE(fx.ok);
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0402");
+    fixture_free(&fx);
+
+    /* 2. Conflicting &mut borrows in an array literal -> E0403 */
+    fixture_run(&fx,
+                "fn main() {\n"
+                "    var x: i32 = 1;\n"
+                "    let _arr = [&mut x, &mut x];\n"
+                "}\n");
+    ASSERT_FALSE(fx.ok);
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0403");
+    fixture_free(&fx);
+
+    /* 3. Returning array holding reference to local -> E0405 */
+    fixture_run(&fx,
+                "fn bad<'a>(x: &'a i32) -> [&'a i32; 2] {\n"
+                "    let local: i32 = 7;\n"
+                "    return [x, &local];\n"
+                "}\n");
+    ASSERT_FALSE(fx.ok);
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0405");
+    fixture_free(&fx);
+
+    /* 4. Valid: array of shared refs + moving two distinct owned structs */
+    fixture_run(&fx,
+                "struct Res { id: i32 }\n"
+                "impl Res { fn drop(self: &mut Self) {} }\n"
+                "fn ok<'a>(x: &'a i32, y: &'a i32) -> [&'a i32; 2] {\n"
+                "    let r1 = Res { id: 1 };\n"
+                "    let r2 = Res { id: 2 };\n"
+                "    let _owned = [r1, r2];\n"
+                "    return [x, y];\n"
+                "}\n");
+    ASSERT_TRUE(fx.ok);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    fixture_free(&fx);
+}
+
 int main(void) {
     RUN_TEST(test_borrowck_should_fail_use_after_move);
     RUN_TEST(test_borrowck_should_fail_move_in_if_branch_then_use);
@@ -871,5 +924,6 @@ int main(void) {
     RUN_TEST(test_borrowck_v02_for_ref_aliasing_and_release);
     RUN_TEST(test_borrowck_v02_should_fail_dangling_slices_and_aliasing);
     RUN_TEST(test_borrowck_v02_positive_slices_and_lifetimes);
+    RUN_TEST(test_borrowck_explicit_array_literals_moves_aliasing_and_lifetimes);
     return TEST_REPORT("borrowck");
 }
