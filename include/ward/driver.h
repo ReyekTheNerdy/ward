@@ -5,12 +5,18 @@
 #include <stddef.h>
 #include <stdio.h>
 
+#ifndef WARD_VERSION
+#define WARD_VERSION "0.2.0"
+#endif
+
 typedef enum WardCommand {
     WARD_CMD_NONE = 0,
     WARD_CMD_BUILD,
     WARD_CMD_RUN,
     WARD_CMD_CHECK,
-    WARD_CMD_CLEAN
+    WARD_CMD_CLEAN,
+    WARD_CMD_HELP,
+    WARD_CMD_VERSION
 } WardCommand;
 
 typedef enum WardEmitKind {
@@ -25,6 +31,7 @@ typedef struct WardOptions {
     WardEmitKind emit;
     const char *input_path;
     const char *output_path;
+    const char *package_name;
     const char *cc_path;
 } WardOptions;
 

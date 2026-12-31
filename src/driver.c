@@ -61,8 +61,21 @@ bool ward_parse_args(int argc, const char *const *argv, WardOptions *out_opts,
     if (argc < 2) {
         set_err(err_buf, err_buf_size,
                 "usage: ward <build|run|check|clean> [file.wd] "
-                "[--emit=ast|mir|c] [-o <out>]");
+                "[--emit=ast|mir|c] [-o <out>] (try 'ward --help')");
         return false;
+    }
+
+    if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
+        out_opts->cmd = WARD_CMD_HELP;
+        return true;
+    }
+    if (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0) {
+        if (argc > 2) {
+            set_err(err_buf, err_buf_size, "unexpected argument '%s'", argv[2]);
+            return false;
+        }
+        out_opts->cmd = WARD_CMD_VERSION;
+        return true;
     }
 
     if (strcmp(argv[1], "build") == 0) {
@@ -83,7 +96,10 @@ bool ward_parse_args(int argc, const char *const *argv, WardOptions *out_opts,
 
     for (int i = 2; i < argc; i++) {
         const char *arg = argv[i];
-        if (strncmp(arg, "--emit=", 7) == 0) {
+        if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
+            out_opts->cmd = WARD_CMD_HELP;
+            return true;
+        } else if (strncmp(arg, "--emit=", 7) == 0) {
             const char *val = arg + 7;
             if (strcmp(val, "ast") == 0) {
                 out_opts->emit = WARD_EMIT_AST;
@@ -103,6 +119,21 @@ bool ward_parse_args(int argc, const char *const *argv, WardOptions *out_opts,
                 return false;
             }
             out_opts->output_path = argv[++i];
+        } else if (strcmp(arg, "-p") == 0 || strcmp(arg, "--package") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                set_err(err_buf, err_buf_size,
+                        "missing package name after %s", arg);
+                return false;
+            }
+            out_opts->package_name = argv[++i];
+        } else if (strncmp(arg, "--package=", 10) == 0) {
+            const char *val = arg + 10;
+            if (val[0] == '\0') {
+                set_err(err_buf, err_buf_size,
+                        "missing package name after --package=");
+                return false;
+            }
+            out_opts->package_name = val;
         } else if (arg[0] == '-') {
             set_err(err_buf, err_buf_size, "unknown option '%s'", arg);
             return false;
@@ -264,12 +295,14 @@ typedef struct ScrollGraph {
 
     const char **visited_dirs;
     uint8_t *visit_state; /* 1=visiting, 2=done */
+    size_t *visited_scroll_idx;
     size_t visited_count;
     size_t visited_cap;
 
-    AstModule **modules;
-    size_t module_count;
-    size_t module_cap;
+    ModuleScrollSpec *scrolls;
+    size_t scroll_count;
+    size_t scroll_cap;
+    size_t root_scroll_idx;
 
     ScrollCDep *c_deps;
     size_t c_dep_count;
@@ -286,7 +319,8 @@ static const char *canonical_dir(Arena *arena, const char *dir) {
     return arena_strndup(arena, dir, strlen(dir));
 }
 
-static bool load_scroll_rec(ScrollGraph *g, const char *dir, bool is_root) {
+static bool load_scroll_rec(ScrollGraph *g, const char *dir, bool is_root,
+                            size_t *out_scroll_idx) {
     const char *canon = canonical_dir(g->arena, dir);
     for (size_t i = 0; i < g->visited_count; i++) {
         if (strcmp(g->visited_dirs[i], canon) == 0) {
@@ -294,6 +328,9 @@ static bool load_scroll_rec(ScrollGraph *g, const char *dir, bool is_root) {
                 diag_error(g->diags, "E0602", span_make(FILE_ID_INVALID, 0, 0),
                            "cyclic scroll dependency involving '%s'", canon);
                 return false;
+            }
+            if (out_scroll_idx != NULL) {
+                *out_scroll_idx = g->visited_scroll_idx[i];
             }
             return true; /* already loaded */
         }
@@ -303,12 +340,15 @@ static bool load_scroll_rec(ScrollGraph *g, const char *dir, bool is_root) {
         size_t ncap = g->visited_cap == 0 ? 8 : g->visited_cap * 2;
         const char **nd = ARENA_NEW_ARRAY(g->arena, const char *, ncap);
         uint8_t *ns = ARENA_NEW_ARRAY(g->arena, uint8_t, ncap);
+        size_t *ni = ARENA_NEW_ARRAY(g->arena, size_t, ncap);
         if (g->visited_count > 0) {
             memcpy(nd, g->visited_dirs, g->visited_count * sizeof(const char *));
             memcpy(ns, g->visit_state, g->visited_count * sizeof(uint8_t));
+            memcpy(ni, g->visited_scroll_idx, g->visited_count * sizeof(size_t));
         }
         g->visited_dirs = nd;
         g->visit_state = ns;
+        g->visited_scroll_idx = ni;
         g->visited_cap = ncap;
     }
     size_t v_idx = g->visited_count++;
@@ -319,33 +359,46 @@ static bool load_scroll_rec(ScrollGraph *g, const char *dir, bool is_root) {
     if (m == NULL) {
         return false;
     }
+    if (!m->has_scroll) {
+        diag_error(g->diags, "E0602", span_make(FILE_ID_INVALID, 0, 0),
+                   "scroll '%s' is a virtual workspace, not a package", canon);
+        return false;
+    }
     if (is_root) {
         g->root = m;
     }
 
+    ModuleScrollDepSpec *dep_specs =
+        m->dep_count > 0
+            ? ARENA_NEW_ARRAY(g->arena, ModuleScrollDepSpec, m->dep_count)
+            : NULL;
     for (size_t i = 0; i < m->dep_count; i++) {
-        if (!load_scroll_rec(g, m->deps[i].path, false)) {
+        size_t dep_idx = 0;
+        if (!load_scroll_rec(g, m->deps[i].path, false, &dep_idx)) {
             return false;
         }
+        dep_specs[i].alias = m->deps[i].name;
+        dep_specs[i].target_scroll = dep_idx;
     }
 
-    /* Load and resolve this scroll's entry `.wd` file and any child `mod`s */
-    AstModule *mod = module_load_root(m->entry, g->sm, g->arena, g->interner,
-                                      g->diags);
-    if (diag_has_errors(g->diags) || mod == NULL) {
-        return false;
-    }
-
-    if (g->module_count == g->module_cap) {
-        size_t ncap = g->module_cap == 0 ? 8 : g->module_cap * 2;
-        AstModule **nm = ARENA_NEW_ARRAY(g->arena, AstModule *, ncap);
-        if (g->module_count > 0) {
-            memcpy(nm, g->modules, g->module_count * sizeof(AstModule *));
+    if (g->scroll_count == g->scroll_cap) {
+        size_t ncap = g->scroll_cap == 0 ? 8 : g->scroll_cap * 2;
+        ModuleScrollSpec *ns =
+            ARENA_NEW_ARRAY(g->arena, ModuleScrollSpec, ncap);
+        if (g->scroll_count > 0) {
+            memcpy(ns, g->scrolls, g->scroll_count * sizeof(ModuleScrollSpec));
         }
-        g->modules = nm;
-        g->module_cap = ncap;
+        g->scrolls = ns;
+        g->scroll_cap = ncap;
     }
-    g->modules[g->module_count++] = mod;
+    size_t my_idx = g->scroll_count++;
+    g->scrolls[my_idx].name = m->name;
+    g->scrolls[my_idx].entry_path = m->entry;
+    g->scrolls[my_idx].deps = dep_specs;
+    g->scrolls[my_idx].dep_count = m->dep_count;
+    if (is_root) {
+        g->root_scroll_idx = my_idx;
+    }
 
     for (size_t i = 0; i < m->c_dep_count; i++) {
         if (g->c_dep_count == g->c_dep_cap) {
@@ -360,61 +413,12 @@ static bool load_scroll_rec(ScrollGraph *g, const char *dir, bool is_root) {
         g->c_deps[g->c_dep_count++] = m->c_deps[i];
     }
 
+    g->visited_scroll_idx[v_idx] = my_idx;
     g->visit_state[v_idx] = 2;
+    if (out_scroll_idx != NULL) {
+        *out_scroll_idx = my_idx;
+    }
     return true;
-}
-
-static AstModule *merge_modules(Arena *arena, AstModule *const *mods,
-                                size_t count) {
-    size_t total = 0;
-    for (size_t i = 0; i < count; i++) {
-        total += mods[i]->item_count;
-    }
-    AstModule *out = ARENA_NEW(arena, AstModule);
-    if (out == NULL) {
-        return NULL;
-    }
-    out->file_id = count > 0 ? mods[count - 1]->file_id : FILE_ID_INVALID;
-    out->item_count = 0;
-    if (total > 0) {
-        out->items = ARENA_NEW_ARRAY(arena, AstItem *, total);
-        SymId *seen_ext_fn = ARENA_NEW_ARRAY(arena, SymId, total);
-        size_t seen_ext_fn_count = 0;
-        SymId *seen_ext_st = ARENA_NEW_ARRAY(arena, SymId, total);
-        size_t seen_ext_st_count = 0;
-        for (size_t i = 0; i < count; i++) {
-            for (size_t j = 0; j < mods[i]->item_count; j++) {
-                AstItem *item = mods[i]->items[j];
-                if (item->kind == AST_ITEM_EXTERN_FN) {
-                    bool dup = false;
-                    for (size_t k = 0; k < seen_ext_fn_count; k++) {
-                        if (seen_ext_fn[k] == item->name) {
-                            dup = true;
-                            break;
-                        }
-                    }
-                    if (dup) {
-                        continue;
-                    }
-                    seen_ext_fn[seen_ext_fn_count++] = item->name;
-                } else if (item->kind == AST_ITEM_EXTERN_STRUCT) {
-                    bool dup = false;
-                    for (size_t k = 0; k < seen_ext_st_count; k++) {
-                        if (seen_ext_st[k] == item->name) {
-                            dup = true;
-                            break;
-                        }
-                    }
-                    if (dup) {
-                        continue;
-                    }
-                    seen_ext_st[seen_ext_st_count++] = item->name;
-                }
-                out->items[out->item_count++] = item;
-            }
-        }
-    }
-    return out;
 }
 
 static void append_env_cc_flags(Arena *arena, char **argv, size_t *argc,
@@ -462,6 +466,588 @@ static const char *detect_scroll_dir(Arena *arena, const char *input_path) {
     return NULL;
 }
 
+static bool mir_has_entry_main(const MirModule *mir) {
+    if (mir == NULL) {
+        return false;
+    }
+    for (size_t i = 0; i < mir->fn_count; i++) {
+        const MirFn *fn = &mir->fns[i];
+        if (fn->is_extern) {
+            continue;
+        }
+        const char *name = interner_cstr(mir->interner, fn->name);
+        if (name != NULL && strcmp(name, "main") == 0 && fn->param_count == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const char *find_enclosing_workspace(Arena *arena,
+                                            const char *scroll_dir) {
+    const char *target_canon = canonical_dir(arena, scroll_dir);
+    char cur[4096];
+    (void)snprintf(cur, sizeof(cur), "%s", target_canon);
+
+    for (;;) {
+        char *slash = strrchr(cur, '/');
+        if (slash == NULL) {
+            break;
+        }
+        if (slash == cur) {
+            if (cur[1] == '\0') {
+                break;
+            }
+            cur[1] = '\0';
+        } else {
+            *slash = '\0';
+        }
+
+        char probe[4200];
+        if (strcmp(cur, "/") == 0) {
+            (void)snprintf(probe, sizeof(probe), "/scroll.toml");
+        } else {
+            (void)snprintf(probe, sizeof(probe), "%s/scroll.toml", cur);
+        }
+        if (path_exists_file(probe)) {
+            Arena tmp_arena;
+            arena_init(&tmp_arena, 0);
+            SourceMap tmp_sm;
+            source_map_init(&tmp_sm, &tmp_arena);
+            DiagBag tmp_diags;
+            diag_bag_init(&tmp_diags, &tmp_arena);
+            ScrollManifest *wm =
+                scroll_manifest_load(cur, &tmp_sm, &tmp_arena, &tmp_diags);
+            bool matched = false;
+            if (wm != NULL && !diag_has_errors(&tmp_diags) &&
+                wm->is_workspace) {
+                for (size_t i = 0; i < wm->workspace_member_count; i++) {
+                    const char *mc =
+                        canonical_dir(&tmp_arena, wm->workspace_members[i]);
+                    if (strcmp(mc, target_canon) == 0) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            arena_free_all(&tmp_arena);
+            if (matched) {
+                return arena_strndup(arena, cur, strlen(cur));
+            }
+        }
+        if (strcmp(cur, "/") == 0) {
+            break;
+        }
+    }
+    return NULL;
+}
+
+static int run_single_scroll(const WardOptions *opts, const char *scroll_dir,
+                             const char *build_root_dir, bool execute_if_run,
+                             FILE *out_stream, FILE *err_stream,
+                             bool *out_has_main, char *out_bin_path,
+                             size_t out_bin_size) {
+    if (out_has_main != NULL) {
+        *out_has_main = false;
+    }
+    if (out_bin_path != NULL && out_bin_size > 0) {
+        out_bin_path[0] = '\0';
+    }
+
+    Arena arena;
+    arena_init(&arena, 0);
+
+    SourceMap sm;
+    source_map_init(&sm, &arena);
+
+    DiagBag bag;
+    diag_bag_init(&bag, &arena);
+
+    Interner interner;
+    interner_init(&interner, &arena, 128);
+
+    ScrollGraph graph;
+    memset(&graph, 0, sizeof(graph));
+    graph.arena = &arena;
+    graph.sm = &sm;
+    graph.interner = &interner;
+    graph.diags = &bag;
+
+    if (!load_scroll_rec(&graph, scroll_dir, true, NULL) ||
+        diag_has_errors(&bag) || graph.root == NULL) {
+        emit_diag_bag(&sm, &bag, err_stream);
+        arena_free_all(&arena);
+        return 1;
+    }
+
+    AstModule *mod = module_load_scrolls(graph.scrolls, graph.scroll_count,
+                                         graph.root_scroll_idx, &sm, &arena,
+                                         &interner, &bag);
+    if (diag_has_errors(&bag) || mod == NULL) {
+        emit_diag_bag(&sm, &bag, err_stream);
+        arena_free_all(&arena);
+        return 1;
+    }
+
+    if (opts->emit == WARD_EMIT_AST) {
+        if (out_stream != NULL) {
+            size_t needed = ast_dump_module(mod, &interner, NULL, 0);
+            char *ast_buf = arena_alloc_aligned(&arena, needed + 1, 1);
+            if (ast_buf != NULL) {
+                (void)ast_dump_module(mod, &interner, ast_buf, needed + 1);
+                fputs(ast_buf, out_stream);
+            }
+        }
+        arena_free_all(&arena);
+        return 0;
+    }
+
+    ComptimeConfig ct_cfg;
+    memset(&ct_cfg, 0, sizeof(ct_cfg));
+    ct_cfg.enabled_features = scroll_manifest_enabled_features(
+        graph.root, &arena, &ct_cfg.enabled_feature_count);
+
+    mod = mono_module_with_config(mod, &arena, &interner, &bag, &ct_cfg);
+    if (diag_has_errors(&bag) || mod == NULL) {
+        emit_diag_bag(&sm, &bag, err_stream);
+        arena_free_all(&arena);
+        return 1;
+    }
+
+    SemaModule *sema = sema_check_module(mod, &arena, &interner, &bag);
+    if (diag_has_errors(&bag) || sema == NULL) {
+        emit_diag_bag(&sm, &bag, err_stream);
+        arena_free_all(&arena);
+        return 1;
+    }
+
+    MirModule *mir = mir_lower_module(sema, &arena, &interner);
+    if (mir == NULL) {
+        diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
+                   "MIR lowering failed");
+        emit_diag_bag(&sm, &bag, err_stream);
+        arena_free_all(&arena);
+        return 1;
+    }
+
+    if (!borrowck_check_module(mir, &bag) || diag_has_errors(&bag)) {
+        emit_diag_bag(&sm, &bag, err_stream);
+        arena_free_all(&arena);
+        return 1;
+    }
+
+    bool has_main = mir_has_entry_main(mir);
+    if (out_has_main != NULL) {
+        *out_has_main = has_main;
+    }
+
+    if (opts->cmd == WARD_CMD_CHECK) {
+        arena_free_all(&arena);
+        return 0;
+    }
+
+    if (opts->cmd == WARD_CMD_RUN && execute_if_run && !has_main &&
+        opts->emit == WARD_EMIT_NONE) {
+        diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
+                   "cannot run scroll '%s': no runnable 'fn main' entry point",
+                   graph.root->name);
+        emit_diag_bag(&sm, &bag, err_stream);
+        arena_free_all(&arena);
+        return 1;
+    }
+
+    mir_drop_elaborate(mir, &interner);
+
+    if (opts->emit == WARD_EMIT_MIR) {
+        if (out_stream != NULL) {
+            size_t needed = mir_dump_module(mir, NULL, 0);
+            char *mir_buf = arena_alloc_aligned(&arena, needed + 1, 1);
+            if (mir_buf != NULL) {
+                (void)mir_dump_module(mir, mir_buf, needed + 1);
+                fputs(mir_buf, out_stream);
+            }
+        }
+        arena_free_all(&arena);
+        return 0;
+    }
+
+    size_t c_needed = codegen_c_module(mir, NULL, 0);
+    char *c_src = arena_alloc_aligned(&arena, c_needed + 1, 1);
+    if (c_src == NULL) {
+        diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
+                   "out of memory during C11 code generation");
+        emit_diag_bag(&sm, &bag, err_stream);
+        arena_free_all(&arena);
+        return 1;
+    }
+    (void)codegen_c_module(mir, c_src, c_needed + 1);
+
+    if (opts->emit == WARD_EMIT_C) {
+        if (out_stream != NULL) {
+            fputs(c_src, out_stream);
+        }
+        arena_free_all(&arena);
+        return 0;
+    }
+
+    const char *out_root =
+        (build_root_dir != NULL && build_root_dir[0] != '\0') ? build_root_dir
+                                                              : graph.root->dir;
+    char ward_dir[512];
+    char build_dir[544];
+    char c_path[640];
+    char default_bin[640];
+    char default_obj[640];
+    (void)snprintf(ward_dir, sizeof(ward_dir), "%s/.ward", out_root);
+    (void)snprintf(build_dir, sizeof(build_dir), "%s/build", ward_dir);
+    if (ensure_dir(ward_dir) != 0 || ensure_dir(build_dir) != 0) {
+        diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
+                   "failed to create build directory '%s': %s", build_dir,
+                   strerror(errno));
+        emit_diag_bag(&sm, &bag, err_stream);
+        arena_free_all(&arena);
+        return 1;
+    }
+    (void)snprintf(c_path, sizeof(c_path), "%s/%s.c", build_dir,
+                   graph.root->name);
+    (void)snprintf(default_bin, sizeof(default_bin), "%s/%s%s", build_dir,
+                   graph.root->name, WARD_EXE_SUFFIX);
+    (void)snprintf(default_obj, sizeof(default_obj), "%s/%s.o", build_dir,
+                   graph.root->name);
+    if (write_text_file(c_path, c_src) != 0) {
+        diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
+                   "failed to write generated C file '%s': %s", c_path,
+                   strerror(errno));
+        emit_diag_bag(&sm, &bag, err_stream);
+        arena_free_all(&arena);
+        return 1;
+    }
+
+    const char *cc = resolve_cc(opts->cc_path);
+    const char *obj_paths[128];
+    size_t obj_count = 0;
+
+    /* Compile each vendored C dependency source to `.o` */
+    for (size_t di = 0; di < graph.c_dep_count; di++) {
+        const ScrollCDep *cd = &graph.c_deps[di];
+        for (size_t si = 0; si < cd->source_count; si++) {
+            if (obj_count >= 128) {
+                break;
+            }
+            char obuf[640];
+            (void)snprintf(obuf, sizeof(obuf), "%s/%s_cdep_%zu_%zu.o",
+                           build_dir, graph.root->name, di, si);
+            const char *opath = arena_strndup(&arena, obuf, strlen(obuf));
+
+            char *argv[256];
+            size_t argc = 0;
+            argv[argc++] = (char *)cc;
+            argv[argc++] = (char *)"-std=c11";
+            append_env_cc_flags(&arena, argv, &argc, 250);
+            for (size_t ii = 0; ii < cd->include_count && argc + 2 < 250;
+                 ii++) {
+                char iflag[640];
+                (void)snprintf(iflag, sizeof(iflag), "-I%s", cd->includes[ii]);
+                argv[argc++] = arena_strndup(&arena, iflag, strlen(iflag));
+            }
+            for (size_t df = 0; df < cd->define_count && argc + 2 < 250; df++) {
+                char dflag[256];
+                (void)snprintf(dflag, sizeof(dflag), "-D%s", cd->defines[df]);
+                argv[argc++] = arena_strndup(&arena, dflag, strlen(dflag));
+            }
+            argv[argc++] = (char *)"-c";
+            argv[argc++] = (char *)cd->sources[si];
+            argv[argc++] = (char *)"-o";
+            argv[argc++] = (char *)opath;
+            argv[argc] = NULL;
+
+            char cc_err[1024];
+            int rc = run_cc_argv(cc, argv, cc_err, sizeof(cc_err));
+            if (rc != 0) {
+                diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
+                           "C dependency compilation failed (%s): %s",
+                           cd->sources[si],
+                           cc_err[0] != '\0' ? cc_err : "unknown error");
+                emit_diag_bag(&sm, &bag, err_stream);
+                arena_free_all(&arena);
+                return 1;
+            }
+            obj_paths[obj_count++] = opath;
+        }
+    }
+
+    if (!has_main) {
+        const char *obj_out =
+            (opts->output_path != NULL && opts->output_path[0] != '\0')
+                ? opts->output_path
+                : default_obj;
+        char *cc_argv[256];
+        size_t cc_argc = 0;
+        cc_argv[cc_argc++] = (char *)cc;
+        cc_argv[cc_argc++] = (char *)"-std=c11";
+        append_env_cc_flags(&arena, cc_argv, &cc_argc, 245);
+        cc_argv[cc_argc++] = (char *)"-c";
+        cc_argv[cc_argc++] = c_path;
+        cc_argv[cc_argc++] = (char *)"-o";
+        cc_argv[cc_argc++] = (char *)obj_out;
+        cc_argv[cc_argc] = NULL;
+
+        char cc_err[1024];
+        int cc_rc = run_cc_argv(cc, cc_argv, cc_err, sizeof(cc_err));
+        if (cc_rc != 0) {
+            diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
+                       "C compiler failed: %s",
+                       cc_err[0] != '\0' ? cc_err : "unknown error");
+            emit_diag_bag(&sm, &bag, err_stream);
+            arena_free_all(&arena);
+            return 1;
+        }
+        arena_free_all(&arena);
+        return 0;
+    }
+
+    const char *bin_path =
+        (opts->output_path != NULL && opts->output_path[0] != '\0')
+            ? opts->output_path
+            : default_bin;
+
+    char *link_argv[256];
+    size_t link_argc = 0;
+    link_argv[link_argc++] = (char *)cc;
+    link_argv[link_argc++] = (char *)"-std=c11";
+    append_env_cc_flags(&arena, link_argv, &link_argc, 240);
+    link_argv[link_argc++] = c_path;
+    for (size_t oi = 0; oi < obj_count && link_argc + 4 < 250; oi++) {
+        link_argv[link_argc++] = (char *)obj_paths[oi];
+    }
+    link_argv[link_argc++] = (char *)"-o";
+    link_argv[link_argc++] = (char *)bin_path;
+    for (size_t di = 0; di < graph.c_dep_count; di++) {
+        const ScrollCDep *cd = &graph.c_deps[di];
+        for (size_t li = 0; li < cd->link_count && link_argc + 1 < 255; li++) {
+            char lflag[128];
+            (void)snprintf(lflag, sizeof(lflag), "-l%s", cd->links[li]);
+            link_argv[link_argc++] =
+                arena_strndup(&arena, lflag, strlen(lflag));
+        }
+    }
+    link_argv[link_argc] = NULL;
+
+    char cc_err[1024];
+    int link_rc = run_cc_argv(cc, link_argv, cc_err, sizeof(cc_err));
+    if (link_rc != 0) {
+        diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
+                   "C compiler/linker failed: %s",
+                   cc_err[0] != '\0' ? cc_err : "unknown error");
+        emit_diag_bag(&sm, &bag, err_stream);
+        arena_free_all(&arena);
+        return 1;
+    }
+
+    if (out_bin_path != NULL && out_bin_size > 0) {
+        (void)snprintf(out_bin_path, out_bin_size, "%s", bin_path);
+    }
+
+    int result = 0;
+    if (opts->cmd == WARD_CMD_RUN && execute_if_run) {
+        int child_exit = 1;
+        int exec_rc = ward_exec_binary(bin_path, &child_exit);
+        if (exec_rc != 0) {
+            diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
+                       "failed to execute compiled binary");
+            emit_diag_bag(&sm, &bag, err_stream);
+            arena_free_all(&arena);
+            return 1;
+        }
+        result = child_exit;
+    }
+    arena_free_all(&arena);
+    return result;
+}
+
+typedef struct WorkspaceTarget {
+    const char *dir;
+    const char *name;
+} WorkspaceTarget;
+
+static int run_workspace(const WardOptions *opts, const ScrollManifest *ws,
+                         Arena *arena, SourceMap *sm, DiagBag *bag,
+                         FILE *out_stream, FILE *err_stream) {
+    const char *ws_canon = canonical_dir(arena, ws->dir);
+    size_t max_targets = ws->workspace_member_count + (ws->has_scroll ? 1 : 0);
+    WorkspaceTarget *targets =
+        max_targets > 0 ? ARENA_NEW_ARRAY(arena, WorkspaceTarget, max_targets)
+                        : NULL;
+    size_t target_count = 0;
+
+    const char **seen_member_canons =
+        ws->workspace_member_count > 0
+            ? ARENA_NEW_ARRAY(arena, const char *, ws->workspace_member_count)
+            : NULL;
+    size_t seen_member_count = 0;
+
+    if (ws->has_scroll) {
+        targets[target_count].dir = ws->dir;
+        targets[target_count].name = ws->name;
+        target_count++;
+    }
+
+    for (size_t i = 0; i < ws->workspace_member_count; i++) {
+        const char *mdir = ws->workspace_members[i];
+        char probe[1024];
+        (void)snprintf(probe, sizeof(probe), "%s/scroll.toml", mdir);
+        if (!path_exists_file(probe)) {
+            diag_error(bag, "E0602", span_make(FILE_ID_INVALID, 0, 0),
+                       "workspace member '%s' does not contain a scroll.toml",
+                       mdir);
+            emit_diag_bag(sm, bag, err_stream);
+            return 1;
+        }
+
+        const char *mcanon = canonical_dir(arena, mdir);
+        for (size_t j = 0; j < seen_member_count; j++) {
+            if (strcmp(seen_member_canons[j], mcanon) == 0) {
+                diag_error(bag, "E0602", span_make(FILE_ID_INVALID, 0, 0),
+                           "duplicate workspace member '%s'", mdir);
+                emit_diag_bag(sm, bag, err_stream);
+                return 1;
+            }
+        }
+        seen_member_canons[seen_member_count++] = mcanon;
+
+        if (ws->has_scroll && strcmp(mcanon, ws_canon) == 0) {
+            continue; /* root scroll already added */
+        }
+
+        ScrollManifest *mm = scroll_manifest_load(mdir, sm, arena, bag);
+        if (mm == NULL || diag_has_errors(bag)) {
+            emit_diag_bag(sm, bag, err_stream);
+            return 1;
+        }
+        if (!mm->has_scroll) {
+            diag_error(bag, "E0602", span_make(FILE_ID_INVALID, 0, 0),
+                       "workspace member '%s' must define [scroll] "
+                       "(nested virtual workspaces are not supported)",
+                       mdir);
+            emit_diag_bag(sm, bag, err_stream);
+            return 1;
+        }
+        targets[target_count].dir = mm->dir;
+        targets[target_count].name = mm->name;
+        target_count++;
+    }
+
+    if (opts->package_name != NULL) {
+        size_t found_idx = target_count;
+        for (size_t i = 0; i < target_count; i++) {
+            if (strcmp(targets[i].name, opts->package_name) == 0) {
+                found_idx = i;
+                break;
+            }
+        }
+        if (found_idx == target_count) {
+            diag_error(bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
+                       "workspace member '%s' not found", opts->package_name);
+            emit_diag_bag(sm, bag, err_stream);
+            return 1;
+        }
+        targets[0] = targets[found_idx];
+        target_count = 1;
+    }
+
+    if (target_count == 0) {
+        if (opts->cmd == WARD_CMD_RUN) {
+            diag_error(bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
+                       "no runnable member found in workspace");
+            emit_diag_bag(sm, bag, err_stream);
+            return 1;
+        }
+        return 0;
+    }
+
+    if (target_count == 1) {
+        return run_single_scroll(opts, targets[0].dir, ws->dir, true,
+                                 out_stream, err_stream, NULL, NULL, 0);
+    }
+
+    if (opts->output_path != NULL && opts->output_path[0] != '\0') {
+        diag_error(bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
+                   "-o cannot be used with multiple workspace members "
+                   "(use -p <name> to select one)");
+        emit_diag_bag(sm, bag, err_stream);
+        return 1;
+    }
+    if (opts->emit != WARD_EMIT_NONE) {
+        diag_error(bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
+                   "--emit cannot be used with multiple workspace members "
+                   "(use -p <name> to select one)");
+        emit_diag_bag(sm, bag, err_stream);
+        return 1;
+    }
+
+    if (opts->cmd == WARD_CMD_CHECK || opts->cmd == WARD_CMD_BUILD) {
+        for (size_t i = 0; i < target_count; i++) {
+            int rc = run_single_scroll(opts, targets[i].dir, ws->dir, false,
+                                       out_stream, err_stream, NULL, NULL, 0);
+            if (rc != 0) {
+                return rc;
+            }
+        }
+        return 0;
+    }
+
+    /* WARD_CMD_RUN with multiple targets: build all, run unique binary */
+    WardOptions build_opts = *opts;
+    build_opts.cmd = WARD_CMD_BUILD;
+
+    size_t runnable_count = 0;
+    char runnable_bin[640];
+    runnable_bin[0] = '\0';
+
+    for (size_t i = 0; i < target_count; i++) {
+        bool has_main = false;
+        char bin_buf[640];
+        int rc =
+            run_single_scroll(&build_opts, targets[i].dir, ws->dir, false,
+                              out_stream, err_stream, &has_main, bin_buf,
+                              sizeof(bin_buf));
+        if (rc != 0) {
+            return rc;
+        }
+        if (has_main) {
+            runnable_count++;
+            if (runnable_count == 1) {
+                (void)snprintf(runnable_bin, sizeof(runnable_bin), "%s",
+                               bin_buf);
+            }
+        }
+    }
+
+    if (runnable_count == 0) {
+        diag_error(bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
+                   "no runnable member found in workspace "
+                   "(no member defines 'fn main')");
+        emit_diag_bag(sm, bag, err_stream);
+        return 1;
+    }
+    if (runnable_count > 1) {
+        diag_error(bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
+                   "multiple runnable members found in workspace; "
+                   "specify one with '-p <name>'");
+        emit_diag_bag(sm, bag, err_stream);
+        return 1;
+    }
+
+    int child_exit = 1;
+    if (ward_exec_binary(runnable_bin, &child_exit) != 0) {
+        diag_error(bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
+                   "failed to execute compiled binary '%s'", runnable_bin);
+        emit_diag_bag(sm, bag, err_stream);
+        return 1;
+    }
+    return child_exit;
+}
+
 int ward_driver_run(const WardOptions *opts, FILE *out_stream,
                     FILE *err_stream) {
     if (opts == NULL) {
@@ -469,6 +1055,39 @@ int ward_driver_run(const WardOptions *opts, FILE *out_stream,
             fprintf(err_stream, "error: invalid driver options\n");
         }
         return 1;
+    }
+
+    if (opts->cmd == WARD_CMD_HELP) {
+        if (out_stream != NULL) {
+            fputs("Usage:\n"
+                  "  ward <command> [path] [options]\n"
+                  "  ward [options]\n"
+                  "\n"
+                  "Commands:\n"
+                  "  build [path]    Compile a .wd file or scroll.toml project\n"
+                  "  run   [path]    Build and execute a .wd file or "
+                  "scroll.toml project\n"
+                  "  check [path]    Type-check and borrow-check without "
+                  "generating code\n"
+                  "  clean [dir]     Remove the .ward build directory\n"
+                  "\n"
+                  "Options:\n"
+                  "  --emit=<kind>       Emit intermediate output "
+                  "(ast, mir, or c)\n"
+                  "  -o <path>           Write output binary to <path>\n"
+                  "  -p, --package <pkg> Select a workspace member by name\n"
+                  "  -h, --help          Print this help message and exit\n"
+                  "  -V, --version       Print version information and exit\n",
+                  out_stream);
+        }
+        return 0;
+    }
+
+    if (opts->cmd == WARD_CMD_VERSION) {
+        if (out_stream != NULL) {
+            fprintf(out_stream, "ward %s\n", WARD_VERSION);
+        }
+        return 0;
     }
 
     if (opts->cmd == WARD_CMD_CLEAN) {
@@ -485,6 +1104,29 @@ int ward_driver_run(const WardOptions *opts, FILE *out_stream,
             }
             return 1;
         }
+        /* If base is a workspace, also clean any member `.ward` directories. */
+        char probe[544];
+        (void)snprintf(probe, sizeof(probe), "%s/scroll.toml", base);
+        if (path_exists_file(probe)) {
+            Arena clean_arena;
+            arena_init(&clean_arena, 0);
+            SourceMap clean_sm;
+            source_map_init(&clean_sm, &clean_arena);
+            DiagBag clean_diags;
+            diag_bag_init(&clean_diags, &clean_arena);
+            ScrollManifest *wm = scroll_manifest_load(
+                base, &clean_sm, &clean_arena, &clean_diags);
+            if (wm != NULL && !diag_has_errors(&clean_diags) &&
+                wm->is_workspace) {
+                for (size_t i = 0; i < wm->workspace_member_count; i++) {
+                    char mward[640];
+                    (void)snprintf(mward, sizeof(mward), "%s/.ward",
+                                   wm->workspace_members[i]);
+                    (void)rm_rf(mward);
+                }
+            }
+            arena_free_all(&clean_arena);
+        }
         return 0;
     }
 
@@ -497,58 +1139,76 @@ int ward_driver_run(const WardOptions *opts, FILE *out_stream,
     DiagBag bag;
     diag_bag_init(&bag, &arena);
 
-    Interner interner;
-    interner_init(&interner, &arena, 128);
-
     const char *scroll_dir = detect_scroll_dir(&arena, opts->input_path);
-    ScrollGraph graph;
-    memset(&graph, 0, sizeof(graph));
-    AstModule *mod = NULL;
-    ComptimeConfig ct_cfg;
-    memset(&ct_cfg, 0, sizeof(ct_cfg));
-
     if (scroll_dir != NULL) {
-        graph.arena = &arena;
-        graph.sm = &sm;
-        graph.interner = &interner;
-        graph.diags = &bag;
-        if (!load_scroll_rec(&graph, scroll_dir, true) ||
-            diag_has_errors(&bag)) {
+        ScrollManifest *root_m =
+            scroll_manifest_load(scroll_dir, &sm, &arena, &bag);
+        if (root_m == NULL || diag_has_errors(&bag)) {
             emit_diag_bag(&sm, &bag, err_stream);
             arena_free_all(&arena);
             return 1;
         }
-        mod = merge_modules(&arena, graph.modules, graph.module_count);
-        ct_cfg.enabled_features = scroll_manifest_enabled_features(
-            graph.root, &arena, &ct_cfg.enabled_feature_count);
-    } else {
-        if (opts->input_path == NULL) {
-            diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
-                       "missing input file (and no scroll.toml found in "
-                       "current directory)");
-            emit_diag_bag(&sm, &bag, err_stream);
-            arena_free_all(&arena);
-            return 1;
-        }
-        if (opts->emit == WARD_EMIT_AST) {
-            size_t src_len = 0;
-            char *src = read_file_to_arena(&arena, opts->input_path, &src_len);
-            if (src == NULL) {
+        int rc = 0;
+        if (root_m->is_workspace) {
+            rc = run_workspace(opts, root_m, &arena, &sm, &bag, out_stream,
+                               err_stream);
+        } else {
+            if (opts->package_name != NULL &&
+                strcmp(opts->package_name, root_m->name) != 0) {
                 diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
-                           "could not read input file '%s': %s",
-                           opts->input_path, strerror(errno));
+                           "package '%s' not found (manifest defines '%s')",
+                           opts->package_name, root_m->name);
                 emit_diag_bag(&sm, &bag, err_stream);
                 arena_free_all(&arena);
                 return 1;
             }
-            FileId fid = source_map_add(&sm, opts->input_path, src, src_len);
-            Parser parser;
-            parser_init(&parser, fid, &sm, &arena, &interner, &bag);
-            mod = parser_parse_module(&parser);
-        } else {
-            mod = module_load_root(opts->input_path, &sm, &arena, &interner,
-                                   &bag);
+            const char *ws_root = find_enclosing_workspace(&arena, scroll_dir);
+            const char *build_root = ws_root != NULL ? ws_root : root_m->dir;
+            rc = run_single_scroll(opts, scroll_dir, build_root, true,
+                                   out_stream, err_stream, NULL, NULL, 0);
         }
+        arena_free_all(&arena);
+        return rc;
+    }
+
+    /* Single-file mode */
+    if (opts->package_name != NULL) {
+        diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
+                   "-p/--package can only be used with a scroll.toml manifest");
+        emit_diag_bag(&sm, &bag, err_stream);
+        arena_free_all(&arena);
+        return 1;
+    }
+    if (opts->input_path == NULL) {
+        diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
+                   "missing input file (and no scroll.toml found in "
+                   "current directory)");
+        emit_diag_bag(&sm, &bag, err_stream);
+        arena_free_all(&arena);
+        return 1;
+    }
+
+    Interner interner;
+    interner_init(&interner, &arena, 128);
+
+    AstModule *mod = NULL;
+    if (opts->emit == WARD_EMIT_AST) {
+        size_t src_len = 0;
+        char *src = read_file_to_arena(&arena, opts->input_path, &src_len);
+        if (src == NULL) {
+            diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
+                       "could not read input file '%s': %s", opts->input_path,
+                       strerror(errno));
+            emit_diag_bag(&sm, &bag, err_stream);
+            arena_free_all(&arena);
+            return 1;
+        }
+        FileId fid = source_map_add(&sm, opts->input_path, src, src_len);
+        Parser parser;
+        parser_init(&parser, fid, &sm, &arena, &interner, &bag);
+        mod = parser_parse_module(&parser);
+    } else {
+        mod = module_load_root(opts->input_path, &sm, &arena, &interner, &bag);
     }
 
     if (diag_has_errors(&bag) || mod == NULL) {
@@ -570,6 +1230,8 @@ int ward_driver_run(const WardOptions *opts, FILE *out_stream,
         return 0;
     }
 
+    ComptimeConfig ct_cfg;
+    memset(&ct_cfg, 0, sizeof(ct_cfg));
     mod = mono_module_with_config(mod, &arena, &interner, &bag, &ct_cfg);
     if (diag_has_errors(&bag) || mod == NULL) {
         emit_diag_bag(&sm, &bag, err_stream);
@@ -638,150 +1300,6 @@ int ward_driver_run(const WardOptions *opts, FILE *out_stream,
         return 0;
     }
 
-    /* Scroll manifest build/run -> build into <root>/.ward/build/ with [c-dependencies] */
-    if (scroll_dir != NULL && graph.root != NULL) {
-        char ward_dir[512];
-        char build_dir[544];
-        char c_path[640];
-        char default_bin[640];
-        (void)snprintf(ward_dir, sizeof(ward_dir), "%s/.ward", graph.root->dir);
-        (void)snprintf(build_dir, sizeof(build_dir), "%s/build", ward_dir);
-        if (ensure_dir(ward_dir) != 0 || ensure_dir(build_dir) != 0) {
-            diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
-                       "failed to create build directory '%s': %s", build_dir,
-                       strerror(errno));
-            emit_diag_bag(&sm, &bag, err_stream);
-            arena_free_all(&arena);
-            return 1;
-        }
-        (void)snprintf(c_path, sizeof(c_path), "%s/%s.c", build_dir,
-                       graph.root->name);
-        (void)snprintf(default_bin, sizeof(default_bin), "%s/%s%s", build_dir,
-                       graph.root->name, WARD_EXE_SUFFIX);
-        if (write_text_file(c_path, c_src) != 0) {
-            diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
-                       "failed to write generated C file '%s': %s", c_path,
-                       strerror(errno));
-            emit_diag_bag(&sm, &bag, err_stream);
-            arena_free_all(&arena);
-            return 1;
-        }
-
-        const char *cc = resolve_cc(opts->cc_path);
-        const char *obj_paths[128];
-        size_t obj_count = 0;
-
-        /* Compile each vendored C dependency source to `.o` */
-        for (size_t di = 0; di < graph.c_dep_count; di++) {
-            const ScrollCDep *cd = &graph.c_deps[di];
-            for (size_t si = 0; si < cd->source_count; si++) {
-                if (obj_count >= 128) {
-                    break;
-                }
-                char obuf[640];
-                (void)snprintf(obuf, sizeof(obuf), "%s/cdep_%zu_%zu.o",
-                               build_dir, di, si);
-                const char *opath = arena_strndup(&arena, obuf, strlen(obuf));
-
-                char *argv[256];
-                size_t argc = 0;
-                argv[argc++] = (char *)cc;
-                argv[argc++] = (char *)"-std=c11";
-                append_env_cc_flags(&arena, argv, &argc, 250);
-                for (size_t ii = 0; ii < cd->include_count && argc + 2 < 250;
-                     ii++) {
-                    char iflag[640];
-                    (void)snprintf(iflag, sizeof(iflag), "-I%s",
-                                   cd->includes[ii]);
-                    argv[argc++] =
-                        arena_strndup(&arena, iflag, strlen(iflag));
-                }
-                for (size_t df = 0; df < cd->define_count && argc + 2 < 250;
-                     df++) {
-                    char dflag[256];
-                    (void)snprintf(dflag, sizeof(dflag), "-D%s",
-                                   cd->defines[df]);
-                    argv[argc++] =
-                        arena_strndup(&arena, dflag, strlen(dflag));
-                }
-                argv[argc++] = (char *)"-c";
-                argv[argc++] = (char *)cd->sources[si];
-                argv[argc++] = (char *)"-o";
-                argv[argc++] = (char *)opath;
-                argv[argc] = NULL;
-
-                char cc_err[1024];
-                int rc = run_cc_argv(cc, argv, cc_err, sizeof(cc_err));
-                if (rc != 0) {
-                    diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
-                               "C dependency compilation failed (%s): %s",
-                               cd->sources[si],
-                               cc_err[0] != '\0' ? cc_err : "unknown error");
-                    emit_diag_bag(&sm, &bag, err_stream);
-                    arena_free_all(&arena);
-                    return 1;
-                }
-                obj_paths[obj_count++] = opath;
-            }
-        }
-
-        const char *bin_path =
-            (opts->output_path != NULL && opts->output_path[0] != '\0')
-                ? opts->output_path
-                : default_bin;
-
-        char *link_argv[256];
-        size_t link_argc = 0;
-        link_argv[link_argc++] = (char *)cc;
-        link_argv[link_argc++] = (char *)"-std=c11";
-        append_env_cc_flags(&arena, link_argv, &link_argc, 240);
-        link_argv[link_argc++] = c_path;
-        for (size_t oi = 0; oi < obj_count && link_argc + 4 < 250; oi++) {
-            link_argv[link_argc++] = (char *)obj_paths[oi];
-        }
-        link_argv[link_argc++] = (char *)"-o";
-        link_argv[link_argc++] = (char *)bin_path;
-        for (size_t di = 0; di < graph.c_dep_count; di++) {
-            const ScrollCDep *cd = &graph.c_deps[di];
-            for (size_t li = 0; li < cd->link_count && link_argc + 1 < 255;
-                 li++) {
-                char lflag[128];
-                (void)snprintf(lflag, sizeof(lflag), "-l%s", cd->links[li]);
-                link_argv[link_argc++] =
-                    arena_strndup(&arena, lflag, strlen(lflag));
-            }
-        }
-        link_argv[link_argc] = NULL;
-
-        char cc_err[1024];
-        int link_rc = run_cc_argv(cc, link_argv, cc_err, sizeof(cc_err));
-        if (link_rc != 0) {
-            diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
-                       "C compiler/linker failed: %s",
-                       cc_err[0] != '\0' ? cc_err : "unknown error");
-            emit_diag_bag(&sm, &bag, err_stream);
-            arena_free_all(&arena);
-            return 1;
-        }
-
-        int result = 0;
-        if (opts->cmd == WARD_CMD_RUN) {
-            int child_exit = 1;
-            int exec_rc = ward_exec_binary(bin_path, &child_exit);
-            if (exec_rc != 0) {
-                diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
-                           "failed to execute compiled binary");
-                emit_diag_bag(&sm, &bag, err_stream);
-                arena_free_all(&arena);
-                return 1;
-            }
-            result = child_exit;
-        }
-        arena_free_all(&arena);
-        return result;
-    }
-
-    /* Single-file mode */
     char tmp_dir[512];
     if (ward_plat_mkdtemp("ward_drv_", tmp_dir, sizeof(tmp_dir)) != 0) {
         diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),

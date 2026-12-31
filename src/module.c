@@ -27,20 +27,29 @@ typedef struct ModChild {
     Span span;
 } ModChild;
 
+typedef struct ModExtDep {
+    SymId alias;
+    uint32_t target_mod_id;
+} ModExtDep;
+
 typedef struct ModDef {
-    uint32_t id; /* 1-based; 1 == root */
-    SymId name;  /* SYM_INVALID for root */
+    uint32_t id;             /* 1-based unique ID across all loaded scrolls */
+    uint32_t scroll_root_id; /* ModDef.id of this module's own scroll root */
+    SymId name;              /* SYM_INVALID for root scroll root */
     const char *prefix;
     const char *file_path;
     const char *dir_path;
     bool is_mod_rs_style;
     FileId file_id;
     AstModule *ast;
-    uint32_t parent_id; /* 0 for root */
+    uint32_t parent_id; /* 0 for any scroll root */
 
     ModChild *children;
     size_t child_count;
     size_t child_cap;
+
+    ModExtDep *ext_deps; /* populated on scroll roots from [dependencies] */
+    size_t ext_dep_count;
 
     ModExport *exports;
     size_t export_count;
@@ -228,6 +237,37 @@ static const ModChild *mod_find_child(const ModDef *m, SymId name) {
     return NULL;
 }
 
+static const ModExtDep *mod_find_ext_dep(const ModDef *m, SymId alias) {
+    if (m == NULL) {
+        return NULL;
+    }
+    for (size_t i = 0; i < m->ext_dep_count; i++) {
+        if (m->ext_deps[i].alias == alias) {
+            return &m->ext_deps[i];
+        }
+    }
+    return NULL;
+}
+
+static const char *sanitize_scroll_prefix(Arena *arena, const char *name) {
+    if (name == NULL || name[0] == '\0') {
+        return "";
+    }
+    size_t len = strlen(name);
+    char *out = arena_alloc_aligned(arena, len + 1, 1);
+    if (out == NULL) {
+        return "";
+    }
+    for (size_t i = 0; i < len; i++) {
+        char c = name[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_';
+        out[i] = ok ? c : '_';
+    }
+    out[len] = '\0';
+    return out;
+}
+
 static void mod_add_child(Arena *arena, ModDef *m, SymId name, uint32_t mod_id,
                           bool is_pub, Span span) {
     if (m->child_count == m->child_cap) {
@@ -251,8 +291,7 @@ static void mod_add_child(Arena *arena, ModDef *m, SymId name, uint32_t mod_id,
 
 static SymId make_canonical_sym(ModLoader *ld, const ModDef *m,
                                 const AstItem *item) {
-    if (m->id == 1 || m->prefix[0] == '\0' ||
-        item->kind == AST_ITEM_EXTERN_FN ||
+    if (m->prefix[0] == '\0' || item->kind == AST_ITEM_EXTERN_FN ||
         item->kind == AST_ITEM_EXTERN_STRUCT) {
         return item->name;
     }
@@ -327,8 +366,8 @@ static bool resolve_child_file(ModLoader *ld, const ModDef *parent,
 
 static uint32_t load_module_rec(ModLoader *ld, const char *file_path,
                                 SymId mod_name, uint32_t parent_id,
-                                const char *prefix, bool is_mod_rs_style,
-                                Span decl_span) {
+                                uint32_t scroll_root_id, const char *prefix,
+                                bool is_mod_rs_style, Span decl_span) {
     const char *canon = canonical_path(ld->arena, file_path);
 
     for (size_t i = 0; i < ld->visiting_count; i++) {
@@ -396,6 +435,7 @@ static uint32_t load_module_rec(ModLoader *ld, const char *file_path,
     }
 
     m->id = (uint32_t)(ld->mod_count + 1);
+    m->scroll_root_id = scroll_root_id != 0 ? scroll_root_id : m->id;
     m->name = mod_name;
     m->prefix = prefix;
     m->file_path = canon;
@@ -451,7 +491,8 @@ static uint32_t load_module_rec(ModLoader *ld, const char *file_path,
         }
         const char *child_prefix = arena_strndup(ld->arena, pbuf, strlen(pbuf));
         uint32_t cid = load_module_rec(ld, child_path, item->name, m->id,
-                                       child_prefix, child_mod_rs, item->span);
+                                       m->scroll_root_id, child_prefix,
+                                       child_mod_rs, item->span);
         if (cid != 0) {
             mod_add_child(ld->arena, m, item->name, cid, item->is_pub,
                           item->span);
@@ -486,7 +527,11 @@ static bool seg_starts_module_in(const ModLoader *ld, const ModDef *from,
     if (seg == ld->sym_scroll) {
         return true;
     }
-    return mod_find_child(from, seg) != NULL;
+    if (mod_find_child(from, seg) != NULL) {
+        return true;
+    }
+    const ModDef *sroot = get_mod(ld, from->scroll_root_id);
+    return mod_find_ext_dep(sroot, seg) != NULL;
 }
 
 static ModDef *resolve_mod_path(ModLoader *ld, const ModDef *from,
@@ -505,11 +550,19 @@ static ModDef *resolve_mod_path(ModLoader *ld, const ModDef *from,
             continue;
         }
         if (i == 0 && s == ld->sym_scroll) {
-            cur = get_mod(ld, 1);
+            cur = get_mod(ld, from->scroll_root_id);
             continue;
         }
         const ModChild *ch = mod_find_child(cur, s);
         if (ch == NULL) {
+            if (i == 0) {
+                const ModDef *sroot = get_mod(ld, from->scroll_root_id);
+                const ModExtDep *ext = mod_find_ext_dep(sroot, s);
+                if (ext != NULL) {
+                    cur = get_mod(ld, ext->target_mod_id);
+                    continue;
+                }
+            }
             diag_error(ld->diags, "E0302", spans[i], "unresolved module '%s'",
                        interner_cstr(ld->interner, s));
             return NULL;
@@ -788,12 +841,22 @@ static void rw_path_expr(RewriteCtx *rc, AstExpr *e) {
                 continue;
             }
             if (idx == 0 && s == rc->ld->sym_scroll) {
-                cur = get_mod(rc->ld, 1);
+                cur = get_mod(rc->ld, rc->mod->scroll_root_id);
                 idx++;
                 continue;
             }
             const ModChild *ch = mod_find_child(cur, s);
             if (ch == NULL) {
+                if (idx == 0) {
+                    const ModDef *sroot =
+                        get_mod(rc->ld, rc->mod->scroll_root_id);
+                    const ModExtDep *ext = mod_find_ext_dep(sroot, s);
+                    if (ext != NULL) {
+                        cur = get_mod(rc->ld, ext->target_mod_id);
+                        idx++;
+                        continue;
+                    }
+                }
                 break;
             }
             if (!ch->is_pub &&
@@ -926,6 +989,25 @@ static void rw_expr(RewriteCtx *rc, AstExpr *e) {
         for (size_t i = 0; i < e->as.anon_struct.method_count; i++) {
             e->as.anon_struct.methods[i]->owner_mod_id = rc->mod->id;
             rw_fn_item(rc, e->as.anon_struct.methods[i], false);
+        }
+        for (size_t i = 0; i < e->as.anon_struct.trait_impl_count; i++) {
+            AstItem *ti = e->as.anon_struct.trait_impls[i];
+            ti->owner_mod_id = rc->mod->id;
+            if (ti->trait_mod_path_len > 0) {
+                ti->trait_name = rw_resolve_qualified(
+                    rc, ti->trait_mod_path, ti->trait_mod_path_spans,
+                    ti->trait_mod_path_len, ti->trait_name,
+                    ti->trait_name_span);
+                ti->trait_mod_path = NULL;
+                ti->trait_mod_path_spans = NULL;
+                ti->trait_mod_path_len = 0;
+            } else if (ti->trait_name != SYM_INVALID) {
+                ti->trait_name = rw_resolve_unqualified(rc, ti->trait_name);
+            }
+            for (size_t j = 0; j < ti->method_count; j++) {
+                ti->methods[j]->owner_mod_id = rc->mod->id;
+                rw_fn_item(rc, ti->methods[j], false);
+            }
         }
         return;
     case AST_EXPR_TYPE_LIT:
@@ -1099,8 +1181,27 @@ static void rewrite_module_ast(ModLoader *ld, ModDef *m) {
             break;
         }
         case AST_ITEM_IMPL:
-            item->name = rw_resolve_unqualified(&rc, item->name);
-            if (item->trait_name != SYM_INVALID) {
+            if (item->target_type != NULL) {
+                rw_type(&rc, item->target_type);
+            } else if (item->target_mod_path_len > 0) {
+                item->name = rw_resolve_qualified(
+                    &rc, item->target_mod_path, item->target_mod_path_spans,
+                    item->target_mod_path_len, item->name, item->name_span);
+                item->target_mod_path = NULL;
+                item->target_mod_path_spans = NULL;
+                item->target_mod_path_len = 0;
+            } else {
+                item->name = rw_resolve_unqualified(&rc, item->name);
+            }
+            if (item->trait_mod_path_len > 0) {
+                item->trait_name = rw_resolve_qualified(
+                    &rc, item->trait_mod_path, item->trait_mod_path_spans,
+                    item->trait_mod_path_len, item->trait_name,
+                    item->trait_name_span);
+                item->trait_mod_path = NULL;
+                item->trait_mod_path_spans = NULL;
+                item->trait_mod_path_len = 0;
+            } else if (item->trait_name != SYM_INVALID) {
                 item->trait_name =
                     rw_resolve_unqualified(&rc, item->trait_name);
             }
@@ -1122,10 +1223,30 @@ static void rewrite_module_ast(ModLoader *ld, ModDef *m) {
     }
 }
 
-AstModule *module_load_root(const char *root_file_path, SourceMap *sm,
-                            Arena *arena, Interner *interner,
-                            DiagBag *diags) {
-    if (root_file_path == NULL || sm == NULL || arena == NULL ||
+static void resolve_scroll_uses_dfs(ModLoader *ld,
+                                    const ModuleScrollSpec *scrolls,
+                                    const uint32_t *scroll_root_ids,
+                                    uint8_t *done, size_t idx) {
+    if (done[idx]) {
+        return;
+    }
+    done[idx] = 1;
+    for (size_t i = 0; i < scrolls[idx].dep_count; i++) {
+        size_t tgt = scrolls[idx].deps[i].target_scroll;
+        resolve_scroll_uses_dfs(ld, scrolls, scroll_root_ids, done, tgt);
+    }
+    ModDef *sroot = get_mod(ld, scroll_root_ids[idx]);
+    if (sroot != NULL) {
+        resolve_uses_postorder(ld, sroot);
+    }
+}
+
+AstModule *module_load_scrolls(const ModuleScrollSpec *scrolls,
+                               size_t scroll_count, size_t root_scroll_idx,
+                               SourceMap *sm, Arena *arena, Interner *interner,
+                               DiagBag *diags) {
+    if (scrolls == NULL || scroll_count == 0 ||
+        root_scroll_idx >= scroll_count || sm == NULL || arena == NULL ||
         interner == NULL || diags == NULL) {
         return NULL;
     }
@@ -1139,15 +1260,83 @@ AstModule *module_load_root(const char *root_file_path, SourceMap *sm,
     ld.sym_super = interner_intern_cstr(interner, "super");
     ld.sym_scroll = interner_intern_cstr(interner, "scroll");
 
-    uint32_t root_id = load_module_rec(
-        &ld, root_file_path, SYM_INVALID, 0, "", true,
-        span_make(FILE_ID_INVALID, 0, 0));
-    if (root_id == 0 || diag_has_errors(diags)) {
+    uint32_t *scroll_root_ids = ARENA_NEW_ARRAY(arena, uint32_t, scroll_count);
+    const char **used_prefixes =
+        ARENA_NEW_ARRAY(arena, const char *, scroll_count);
+    if (scroll_root_ids == NULL || used_prefixes == NULL) {
         return NULL;
     }
 
-    ModDef *root = get_mod(&ld, root_id);
-    resolve_uses_postorder(&ld, root);
+    for (size_t s = 0; s < scroll_count; s++) {
+        const char *prefix = "";
+        SymId mod_name = SYM_INVALID;
+        if (s != root_scroll_idx) {
+            const char *base = sanitize_scroll_prefix(arena, scrolls[s].name);
+            if (base[0] == '\0') {
+                base = "scroll";
+            }
+            bool dup = false;
+            for (size_t k = 0; k < s; k++) {
+                if (used_prefixes[k] != NULL &&
+                    strcmp(used_prefixes[k], base) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                char pbuf[256];
+                (void)snprintf(pbuf, sizeof(pbuf), "%s_%zu", base, s);
+                prefix = arena_strndup(arena, pbuf, strlen(pbuf));
+            } else {
+                prefix = base;
+            }
+            used_prefixes[s] = prefix;
+            mod_name = scrolls[s].name != NULL
+                           ? interner_intern_cstr(interner, scrolls[s].name)
+                           : SYM_INVALID;
+        }
+        uint32_t rid = load_module_rec(
+            &ld, scrolls[s].entry_path, mod_name, 0, 0, prefix, true,
+            span_make(FILE_ID_INVALID, 0, 0));
+        if (rid == 0 || diag_has_errors(diags)) {
+            return NULL;
+        }
+        scroll_root_ids[s] = rid;
+    }
+
+    /* Mount declared [dependencies] aliases onto each scroll's root module */
+    for (size_t s = 0; s < scroll_count; s++) {
+        if (scrolls[s].dep_count == 0) {
+            continue;
+        }
+        ModDef *sroot = get_mod(&ld, scroll_root_ids[s]);
+        ModExtDep *exts =
+            ARENA_NEW_ARRAY(arena, ModExtDep, scrolls[s].dep_count);
+        if (sroot == NULL || exts == NULL) {
+            return NULL;
+        }
+        size_t cnt = 0;
+        for (size_t d = 0; d < scrolls[s].dep_count; d++) {
+            const ModuleScrollDepSpec *ds = &scrolls[s].deps[d];
+            if (ds->alias == NULL || ds->target_scroll >= scroll_count) {
+                continue;
+            }
+            exts[cnt].alias = interner_intern_cstr(interner, ds->alias);
+            exts[cnt].target_mod_id = scroll_root_ids[ds->target_scroll];
+            cnt++;
+        }
+        sroot->ext_deps = exts;
+        sroot->ext_dep_count = cnt;
+    }
+
+    /* Resolve `use` declarations in dependency-first order across scrolls */
+    uint8_t *done = ARENA_NEW_ARRAY(arena, uint8_t, scroll_count);
+    if (done == NULL) {
+        return NULL;
+    }
+    for (size_t s = 0; s < scroll_count; s++) {
+        resolve_scroll_uses_dfs(&ld, scrolls, scroll_root_ids, done, s);
+    }
     if (diag_has_errors(diags)) {
         return NULL;
     }
@@ -1166,11 +1355,12 @@ AstModule *module_load_root(const char *root_file_path, SourceMap *sm,
         max_items += ld.mods[i]->ast->item_count;
     }
 
+    ModDef *root = get_mod(&ld, scroll_root_ids[root_scroll_idx]);
     AstModule *out = ARENA_NEW(arena, AstModule);
     if (out == NULL) {
         return NULL;
     }
-    out->file_id = root->file_id;
+    out->file_id = root != NULL ? root->file_id : FILE_ID_INVALID;
     out->items = max_items > 0 ? ARENA_NEW_ARRAY(arena, AstItem *, max_items)
                                : NULL;
     out->item_count = 0;
@@ -1221,4 +1411,18 @@ AstModule *module_load_root(const char *root_file_path, SourceMap *sm,
     }
 
     return out;
+}
+
+AstModule *module_load_root(const char *root_file_path, SourceMap *sm,
+                            Arena *arena, Interner *interner,
+                            DiagBag *diags) {
+    if (root_file_path == NULL) {
+        return NULL;
+    }
+    ModuleScrollSpec spec;
+    spec.name = "";
+    spec.entry_path = root_file_path;
+    spec.deps = NULL;
+    spec.dep_count = 0;
+    return module_load_scrolls(&spec, 1, 0, sm, arena, interner, diags);
 }

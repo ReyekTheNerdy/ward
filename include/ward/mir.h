@@ -129,7 +129,8 @@ typedef enum MirRvalueKind {
     MIR_RVAL_SLICE_LEN,
     MIR_RVAL_SLICE_PTR,
     MIR_RVAL_PTR_OFFSET,
-    MIR_RVAL_SLICE_FROM_RAW
+    MIR_RVAL_SLICE_FROM_RAW,
+    MIR_RVAL_PTR_READ
 } MirRvalueKind;
 
 typedef struct MirRvalue {
@@ -218,6 +219,10 @@ typedef struct MirRvalue {
             TypeId elem_type;
             bool dst_is_mut;
         } slice_from_raw;
+        struct {
+            MirOperand ptr;
+            TypeId elem_type;
+        } ptr_read;
     } as;
 } MirRvalue;
 
@@ -225,7 +230,9 @@ typedef enum MirStmtKind {
     MIR_STMT_ASSIGN = 0,
     MIR_STMT_STORAGE_LIVE, /* Marks a local's lexical storage start */
     MIR_STMT_STORAGE_DEAD, /* Marks a local's lexical storage end */
-    MIR_STMT_SCOPE_DROP    /* Drop elaboration marker for scope exit / early return */
+    MIR_STMT_SCOPE_DROP,   /* Drop elaboration marker for scope exit / early return */
+    MIR_STMT_PTR_WRITE,    /* Raw pointer write without dropping prior slot contents */
+    MIR_STMT_DROP_IN_PLACE /* Explicit in-place destructor call through `*mut T` */
 } MirStmtKind;
 
 typedef struct MirStmt {
@@ -234,6 +241,16 @@ typedef struct MirStmt {
     MirPlace lhs;
     MirRvalue rhs;
     MirLocalId drop_local; /* For MIR_STMT_STORAGE_LIVE / MIR_STMT_SCOPE_DROP */
+    struct {
+        MirOperand ptr;
+        MirOperand val;
+        TypeId elem_type;
+    } ptr_write;
+    struct {
+        MirOperand ptr;
+        TypeId ptr_type;
+        TypeId elem_type;
+    } drop_in_place;
 } MirStmt;
 
 typedef enum MirTermKind {

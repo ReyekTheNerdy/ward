@@ -200,6 +200,10 @@ static void dump_type(AstWriter *w, const AstType *ty) {
             aw_putc(w, ' ');
             dump_expr(w, ty->as.type_call.args[i]);
         }
+        for (size_t i = 0; i < ty->as.type_call.lifetime_arg_count; i++) {
+            aw_putc(w, ' ');
+            aw_sym(w, ty->as.type_call.lifetime_args[i]);
+        }
         aw_putc(w, ')');
         break;
     case AST_TYPE_NAMED:
@@ -457,7 +461,14 @@ static void dump_expr(AstWriter *w, const AstExpr *expr) {
             dump_type(w, expr->as.anon_struct.fields[i].type);
             aw_putc(w, ')');
         }
-        aw_puts(w, "))");
+        aw_putc(w, ')');
+        for (size_t i = 0; i < expr->as.anon_struct.trait_impl_count; i++) {
+            const AstItem *ti = expr->as.anon_struct.trait_impls[i];
+            aw_puts(w, " (impl ");
+            aw_sym(w, ti->trait_name);
+            aw_putc(w, ')');
+        }
+        aw_putc(w, ')');
         break;
     case AST_EXPR_TYPE_LIT:
         aw_puts(w, "(type-lit ");
@@ -774,7 +785,11 @@ static void dump_item(AstWriter *w, const AstItem *item, int depth) {
             aw_sym(w, item->trait_name);
             aw_puts(w, " for ");
         }
-        aw_sym(w, item->name);
+        if (item->target_type != NULL) {
+            dump_type(w, item->target_type);
+        } else {
+            aw_sym(w, item->name);
+        }
         for (size_t i = 0; i < item->method_count; i++) {
             aw_putc(w, '\n');
             aw_indent(w, depth + 1);
@@ -889,6 +904,15 @@ static AstType *clone_type(Arena *arena, const AstType *ty) {
         out->as.ref.inner = clone_type(arena, ty->as.ref.inner);
         break;
     case AST_TYPE_CALL:
+        if (ty->as.type_call.mod_path_len > 0) {
+            size_t n = ty->as.type_call.mod_path_len;
+            out->as.type_call.mod_path = ARENA_NEW_ARRAY(arena, SymId, n);
+            out->as.type_call.mod_path_spans = ARENA_NEW_ARRAY(arena, Span, n);
+            memcpy(out->as.type_call.mod_path, ty->as.type_call.mod_path,
+                   n * sizeof(SymId));
+            memcpy(out->as.type_call.mod_path_spans,
+                   ty->as.type_call.mod_path_spans, n * sizeof(Span));
+        }
         if (ty->as.type_call.arg_count > 0) {
             size_t n = ty->as.type_call.arg_count;
             out->as.type_call.args = ARENA_NEW_ARRAY(arena, AstExpr *, n);
@@ -896,6 +920,16 @@ static AstType *clone_type(Arena *arena, const AstType *ty) {
                 out->as.type_call.args[i] =
                     clone_expr(arena, ty->as.type_call.args[i]);
             }
+        }
+        if (ty->as.type_call.lifetime_arg_count > 0) {
+            size_t n = ty->as.type_call.lifetime_arg_count;
+            out->as.type_call.lifetime_args = ARENA_NEW_ARRAY(arena, SymId, n);
+            out->as.type_call.lifetime_arg_spans =
+                ARENA_NEW_ARRAY(arena, Span, n);
+            memcpy(out->as.type_call.lifetime_args,
+                   ty->as.type_call.lifetime_args, n * sizeof(SymId));
+            memcpy(out->as.type_call.lifetime_arg_spans,
+                   ty->as.type_call.lifetime_arg_spans, n * sizeof(Span));
         }
         break;
     case AST_TYPE_ARRAY:
@@ -1010,6 +1044,17 @@ static AstExpr *clone_expr(Arena *arena, const AstExpr *expr) {
         out->as.comptime_block = clone_block(arena, expr->as.comptime_block);
         break;
     case AST_EXPR_ANON_STRUCT:
+        if (expr->as.anon_struct.lifetime_param_count > 0) {
+            size_t n = expr->as.anon_struct.lifetime_param_count;
+            out->as.anon_struct.lifetime_params =
+                ARENA_NEW_ARRAY(arena, SymId, n);
+            out->as.anon_struct.lifetime_param_spans =
+                ARENA_NEW_ARRAY(arena, Span, n);
+            memcpy(out->as.anon_struct.lifetime_params,
+                   expr->as.anon_struct.lifetime_params, n * sizeof(SymId));
+            memcpy(out->as.anon_struct.lifetime_param_spans,
+                   expr->as.anon_struct.lifetime_param_spans, n * sizeof(Span));
+        }
         if (expr->as.anon_struct.field_count > 0) {
             size_t n = expr->as.anon_struct.field_count;
             out->as.anon_struct.fields = ARENA_NEW_ARRAY(arena, AstFieldDef, n);
@@ -1026,6 +1071,26 @@ static AstExpr *clone_expr(Arena *arena, const AstExpr *expr) {
                 AstItem *m = expr->as.anon_struct.methods[i];
                 out->as.anon_struct.methods[i] =
                     ast_clone_fn_item(arena, m, m->name, false);
+            }
+        }
+        if (expr->as.anon_struct.trait_impl_count > 0) {
+            size_t n = expr->as.anon_struct.trait_impl_count;
+            out->as.anon_struct.trait_impls =
+                ARENA_NEW_ARRAY(arena, AstItem *, n);
+            for (size_t i = 0; i < n; i++) {
+                const AstItem *src_ti = expr->as.anon_struct.trait_impls[i];
+                AstItem *ti = ARENA_NEW(arena, AstItem);
+                *ti = *src_ti;
+                if (src_ti->method_count > 0) {
+                    ti->methods =
+                        ARENA_NEW_ARRAY(arena, AstItem *, src_ti->method_count);
+                    for (size_t j = 0; j < src_ti->method_count; j++) {
+                        AstItem *m = src_ti->methods[j];
+                        ti->methods[j] =
+                            ast_clone_fn_item(arena, m, m->name, false);
+                    }
+                }
+                out->as.anon_struct.trait_impls[i] = ti;
             }
         }
         break;
@@ -1186,7 +1251,9 @@ AstItem *ast_clone_fn_item(Arena *arena, const AstItem *fn, SymId new_name,
         for (size_t i = 0; i < fn->param_count; i++) {
             if (!strip_comptime_params || !fn->params[i].is_comptime) {
                 out->params[idx] = fn->params[i];
-                out->params[idx].is_comptime = false;
+                if (strip_comptime_params) {
+                    out->params[idx].is_comptime = false;
+                }
                 out->params[idx].type = clone_type(arena, fn->params[i].type);
                 idx++;
             }
@@ -1196,4 +1263,8 @@ AstItem *ast_clone_fn_item(Arena *arena, const AstItem *fn, SymId new_name,
     out->ret_type = clone_type(arena, fn->ret_type);
     out->body = clone_block(arena, fn->body);
     return out;
+}
+
+AstType *ast_clone_type(Arena *arena, const AstType *ty) {
+    return clone_type(arena, ty);
 }

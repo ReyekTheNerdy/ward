@@ -308,7 +308,7 @@ TEST(test_m5_e2e_multi_scroll_and_c_dependencies) {
         p,
         "extern \"C\" fn c_scaled_div(a: i32, b: i32, out_q: &mut i32) -> i32;\n"
         "\n"
-        "fn safe_scaled_div(a: i32, b: i32) -> Result<i32, i32> {\n"
+        "pub fn safe_scaled_div(a: i32, b: i32) -> Result<i32, i32> {\n"
         "    var q: i32 = 0;\n"
         "    let rc: i32 = unsafe { c_scaled_div(a, b, &mut q) };\n"
         "    if rc != 0 {\n"
@@ -317,7 +317,7 @@ TEST(test_m5_e2e_multi_scroll_and_c_dependencies) {
         "    return Ok(q);\n"
         "}\n"
         "\n"
-        "fn checked_div_opt(a: i32, b: i32) -> Option<i32> {\n"
+        "pub fn checked_div_opt(a: i32, b: i32) -> Option<i32> {\n"
         "    return match safe_scaled_div(a, b) {\n"
         "        Ok(v) => Some(v),\n"
         "        Err(_) => None,\n"
@@ -340,6 +340,7 @@ TEST(test_m5_e2e_multi_scroll_and_c_dependencies) {
     ASSERT_TRUE(write_text(
         p,
         "extern \"C\" fn puts(s: *const u8) -> i32;\n"
+        "use cwrapper::{safe_scaled_div, checked_div_opt};\n"
         "\n"
         "fn run_checks() -> Result<(), i32> {\n"
         "    let q: i32 = safe_scaled_div(42, 2)?;\n" /* (42/2)*2 = 42 */

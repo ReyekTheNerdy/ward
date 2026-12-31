@@ -1148,6 +1148,16 @@ static bool operand_is_const_none(const MirOperand *op) {
 }
 
 static void emit_stmt(CWriter *w, const MirFn *fn, const MirStmt *stmt) {
+    if (stmt->kind == MIR_STMT_PTR_WRITE) {
+        if (!sema_type_is_zst(w->mir->sema, stmt->ptr_write.elem_type)) {
+            cw_puts(w, "    *(");
+            emit_operand(w, fn, &stmt->ptr_write.ptr);
+            cw_puts(w, ") = ");
+            emit_operand(w, fn, &stmt->ptr_write.val);
+            cw_puts(w, ";\n");
+        }
+        return;
+    }
     if (stmt->kind != MIR_STMT_ASSIGN) {
         return;
     }
@@ -1606,6 +1616,21 @@ static void emit_stmt(CWriter *w, const MirFn *fn, const MirStmt *stmt) {
         cw_puts(w, " }");
         break;
     }
+    case MIR_RVAL_PTR_READ:
+        if (sema_type_is_zst(w->mir->sema, stmt->rhs.as.ptr_read.elem_type)) {
+            if (stmt->rhs.as.ptr_read.elem_type == TYPE_UNIT) {
+                cw_puts(w, "(ward_unit_t){0}");
+            } else {
+                cw_putc(w, '(');
+                emit_c_type(w, stmt->rhs.as.ptr_read.elem_type, false);
+                cw_puts(w, "){0}");
+            }
+        } else {
+            cw_puts(w, "(*(");
+            emit_operand(w, fn, &stmt->rhs.as.ptr_read.ptr);
+            cw_puts(w, "))");
+        }
+        break;
     case MIR_RVAL_ARRAY_REPEAT:
     case MIR_RVAL_OPTION_TAKE:
     case MIR_RVAL_SUBSLICE:

@@ -139,15 +139,11 @@ ScrollManifest *scroll_manifest_parse(FileId fid, const SourceMap *sm,
     }
 
     const TomlTable *scroll = toml_table_get_table(root, "scroll");
-    if (scroll == NULL) {
+    const TomlTable *workspace = toml_table_get_table(root, "workspace");
+    if (scroll == NULL && workspace == NULL) {
         diag_error(diags, "E0602", span_make(fid, 0, 0),
-                   "missing required [scroll] section in scroll.toml");
-        return NULL;
-    }
-    const char *name = toml_table_get_str(scroll, "name");
-    if (name == NULL || name[0] == '\0') {
-        diag_error(diags, "E0602", span_make(fid, 0, 0),
-                   "missing required 'name' string in [scroll]");
+                   "missing required [scroll] or [workspace] section in "
+                   "scroll.toml");
         return NULL;
     }
 
@@ -158,6 +154,57 @@ ScrollManifest *scroll_manifest_parse(FileId fid, const SourceMap *sm,
     m->dir = manifest_dir != NULL
                  ? arena_strndup(arena, manifest_dir, strlen(manifest_dir))
                  : ".";
+
+    /* [workspace] */
+    if (workspace != NULL) {
+        m->is_workspace = true;
+        const TomlVal *members_val = toml_table_get(workspace, "members");
+        if (members_val == NULL) {
+            diag_error(diags, "E0602", span_make(fid, 0, 0),
+                       "missing required 'members' array in [workspace]");
+            return NULL;
+        }
+        if (members_val->kind == TOML_ARRAY) {
+            for (size_t i = 0; i < members_val->as.array.count; i++) {
+                const TomlVal *elem = members_val->as.array.items[i];
+                if (elem->kind == TOML_STRING && elem->as.str[0] == '\0') {
+                    diag_error(diags, "E0602", elem->span,
+                               "workspace member path cannot be empty");
+                    return NULL;
+                }
+            }
+        }
+        if (!extract_str_array(workspace, "members", m->dir, arena, diags,
+                               &m->workspace_members,
+                               &m->workspace_member_count)) {
+            return NULL;
+        }
+    }
+
+    /* Virtual workspace (no [scroll]): reject package-only sections */
+    if (scroll == NULL) {
+        const char *pkg_sections[] = {"dependencies", "features",
+                                      "c-dependencies"};
+        for (size_t i = 0; i < 3; i++) {
+            const TomlVal *pv = toml_table_get(root, pkg_sections[i]);
+            if (pv != NULL) {
+                diag_error(diags, "E0602", pv->span,
+                           "virtual workspace manifest cannot define [%s] "
+                           "without [scroll]",
+                           pkg_sections[i]);
+                return NULL;
+            }
+        }
+        return m;
+    }
+
+    const char *name = toml_table_get_str(scroll, "name");
+    if (name == NULL || name[0] == '\0') {
+        diag_error(diags, "E0602", span_make(fid, 0, 0),
+                   "missing required 'name' string in [scroll]");
+        return NULL;
+    }
+    m->has_scroll = true;
     m->name = name;
     const char *ver = toml_table_get_str(scroll, "version");
     m->version = ver != NULL ? ver : "0.1.0";

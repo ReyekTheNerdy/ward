@@ -669,6 +669,44 @@ TEST(test_parse_v02_mod_pub_use_and_qualified_paths) {
     fixture_free(&fx);
 }
 
+TEST(test_parse_anon_struct_lifetimes_trait_impl_and_type_call_impl) {
+    ParseFixture fx;
+    fixture_init(
+        &fx,
+        "trait Display { fn fmt(self: &Self) -> i32; }\n"
+        "fn SliceIter(comptime T: type) -> type {\n"
+        "    return struct<'a> {\n"
+        "        slice: &'a [T],\n"
+        "        idx: usize,\n"
+        "        pub fn new(s: &'a [T]) -> Self {\n"
+        "            return Self { slice: s, idx: 0 };\n"
+        "        }\n"
+        "        impl Display {\n"
+        "            fn fmt(self: &Self) -> i32 { return 1; }\n"
+        "        }\n"
+        "    };\n"
+        "}\n"
+        "impl<'a> Display for SliceIter(i32)<'a> {\n"
+        "    fn fmt(self: &Self) -> i32 { return 2; }\n"
+        "}\n"
+        "fn make<'a>(s: &'a [i32]) -> Option<SliceIter(i32)<'a>> {\n"
+        "    return None;\n"
+        "}\n");
+
+    AstModule *mod = parser_parse_module(&fx.parser);
+    ASSERT_NOT_NULL(mod);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_EQ_SIZE(mod->item_count, 4);
+
+    char buf[4096];
+    ast_dump_module(mod, &fx.interner, buf, sizeof(buf));
+    ASSERT_STR_CONTAINS(buf, "(impl Display)");
+    ASSERT_STR_CONTAINS(buf, "(impl Display for (type-call SliceIter i32 'a)");
+    ASSERT_STR_CONTAINS(buf, "(Option (type-call SliceIter i32 'a))");
+
+    fixture_free(&fx);
+}
+
 int main(void) {
     RUN_TEST(test_parse_pratt_precedence_and_associativity);
     RUN_TEST(test_parse_extern_c_and_pointer_types);
@@ -690,5 +728,6 @@ int main(void) {
     RUN_TEST(test_parse_v02_slices_and_subslicing);
     RUN_TEST(test_parse_v02_unsafe_fn_and_blocks);
     RUN_TEST(test_parse_v02_mod_pub_use_and_qualified_paths);
+    RUN_TEST(test_parse_anon_struct_lifetimes_trait_impl_and_type_call_impl);
     return TEST_REPORT("parser");
 }

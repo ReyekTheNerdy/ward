@@ -504,6 +504,9 @@ static void transfer_rvalue(uint8_t *st, size_t local_count,
         transfer_operand(st, local_count, &rv->as.slice_from_raw.ptr);
         transfer_operand(st, local_count, &rv->as.slice_from_raw.len);
         break;
+    case MIR_RVAL_PTR_READ:
+        transfer_operand(st, local_count, &rv->as.ptr_read.ptr);
+        break;
     }
 }
 
@@ -517,6 +520,13 @@ static void transfer_stmt(uint8_t *st, size_t local_count,
         if (stmt->drop_local < local_count) {
             st[stmt->drop_local] = DS_MOVED;
         }
+        break;
+    case MIR_STMT_PTR_WRITE:
+        transfer_operand(st, local_count, &stmt->ptr_write.ptr);
+        transfer_operand(st, local_count, &stmt->ptr_write.val);
+        break;
+    case MIR_STMT_DROP_IN_PLACE:
+        transfer_operand(st, local_count, &stmt->drop_in_place.ptr);
         break;
     case MIR_STMT_ASSIGN:
         transfer_rvalue(st, local_count, &stmt->rhs);
@@ -638,6 +648,10 @@ static void clear_flags_for_rvalue(Arena *arena, MirFn *fn, MirBlockId bb,
         clear_flag_for_operand(arena, fn, bb, flag_local, orig_local_count,
                                &rv->as.slice_from_raw.len, span);
         break;
+    case MIR_RVAL_PTR_READ:
+        clear_flag_for_operand(arena, fn, bb, flag_local, orig_local_count,
+                               &rv->as.ptr_read.ptr, span);
+        break;
     }
 }
 
@@ -669,6 +683,17 @@ static void elaborate_fn(MirModule *mir, MirFn *fn, Interner *interner) {
         if (sema_type_needs_drop(mir->sema, fn->locals[i].type)) {
             any_droppable = true;
             break;
+        }
+    }
+    if (!any_droppable) {
+        for (size_t bb = 0; bb < fn->block_count && !any_droppable; bb++) {
+            const MirBlock *blk = &fn->blocks[bb];
+            for (size_t s = 0; s < blk->stmt_count; s++) {
+                if (blk->stmts[s].kind == MIR_STMT_DROP_IN_PLACE) {
+                    any_droppable = true;
+                    break;
+                }
+            }
         }
     }
     if (!any_droppable) {
@@ -800,7 +825,8 @@ static void elaborate_fn(MirModule *mir, MirFn *fn, Interner *interner) {
 
         if (!reachable[bb]) {
             for (size_t s = 0; s < orig_stmt_count; s++) {
-                if (orig_stmts[s].kind != MIR_STMT_SCOPE_DROP) {
+                if (orig_stmts[s].kind != MIR_STMT_SCOPE_DROP &&
+                    orig_stmts[s].kind != MIR_STMT_DROP_IN_PLACE) {
                     drop_push_stmt(mir->arena, fn, (MirBlockId)bb,
                                    orig_stmts[s]);
                 }
@@ -855,7 +881,49 @@ static void elaborate_fn(MirModule *mir, MirFn *fn, Interner *interner) {
                     elaborate_drop_place(mir, fn, cur_bb, drop_local_place(loc),
                                          fn->locals[loc].type, cont_bb,
                                          st->span);
-                } else {
+                } else if (st->kind == MIR_STMT_PTR_WRITE) {
+                drop_push_stmt(mir->arena, fn, cur_bb, *st);
+                clear_flag_for_operand(mir->arena, fn, cur_bb, flag_local,
+                                       orig_locals, &st->ptr_write.ptr,
+                                       st->span);
+                clear_flag_for_operand(mir->arena, fn, cur_bb, flag_local,
+                                       orig_locals, &st->ptr_write.val,
+                                       st->span);
+                transfer_stmt(cur_st, orig_locals, st);
+            } else if (st->kind == MIR_STMT_DROP_IN_PLACE) {
+                if (sema_type_needs_drop(mir->sema,
+                                         st->drop_in_place.elem_type)) {
+                    MirLocalId ptr_loc = 0;
+                    if (st->drop_in_place.ptr.kind == MIR_OP_COPY &&
+                        st->drop_in_place.ptr.as.place.proj_count == 0) {
+                        ptr_loc = st->drop_in_place.ptr.as.place.local;
+                    } else {
+                        ptr_loc = drop_add_local(mir->arena, fn,
+                                                 st->drop_in_place.ptr_type,
+                                                 SYM_INVALID, true);
+                        MirStmt ps;
+                        memset(&ps, 0, sizeof(ps));
+                        ps.kind = MIR_STMT_ASSIGN;
+                        ps.span = st->span;
+                        ps.lhs = drop_local_place(ptr_loc);
+                        ps.rhs.kind = MIR_RVAL_USE;
+                        ps.rhs.as.use_op = st->drop_in_place.ptr;
+                        drop_push_stmt(mir->arena, fn, cur_bb, ps);
+                    }
+                    MirProj dp;
+                    memset(&dp, 0, sizeof(dp));
+                    dp.kind = MIR_PROJ_DEREF;
+                    dp.field_type = st->drop_in_place.elem_type;
+                    MirPlace deref_place = drop_append_proj(
+                        mir->arena, drop_local_place(ptr_loc), dp);
+                    MirBlockId cont_bb = drop_new_block(mir->arena, fn);
+                    elaborate_drop_place(mir, fn, cur_bb, deref_place,
+                                         st->drop_in_place.elem_type, cont_bb,
+                                         st->span);
+                    cur_bb = cont_bb;
+                }
+                transfer_stmt(cur_st, orig_locals, st);
+            } else {
                     MirBlockId drop_bb = drop_new_block(mir->arena, fn);
                     drop_emit_switch(fn, cur_bb, flag_local[loc], 1, drop_bb,
                                      cont_bb, st->span);
@@ -867,6 +935,48 @@ static void elaborate_fn(MirModule *mir, MirFn *fn, Interner *interner) {
                                          st->span);
                 }
                 cur_bb = cont_bb;
+            } else if (st->kind == MIR_STMT_PTR_WRITE) {
+                drop_push_stmt(mir->arena, fn, cur_bb, *st);
+                clear_flag_for_operand(mir->arena, fn, cur_bb, flag_local,
+                                       orig_locals, &st->ptr_write.ptr,
+                                       st->span);
+                clear_flag_for_operand(mir->arena, fn, cur_bb, flag_local,
+                                       orig_locals, &st->ptr_write.val,
+                                       st->span);
+                transfer_stmt(cur_st, orig_locals, st);
+            } else if (st->kind == MIR_STMT_DROP_IN_PLACE) {
+                if (sema_type_needs_drop(mir->sema,
+                                         st->drop_in_place.elem_type)) {
+                    MirLocalId ptr_loc = 0;
+                    if (st->drop_in_place.ptr.kind == MIR_OP_COPY &&
+                        st->drop_in_place.ptr.as.place.proj_count == 0) {
+                        ptr_loc = st->drop_in_place.ptr.as.place.local;
+                    } else {
+                        ptr_loc = drop_add_local(mir->arena, fn,
+                                                 st->drop_in_place.ptr_type,
+                                                 SYM_INVALID, true);
+                        MirStmt ps;
+                        memset(&ps, 0, sizeof(ps));
+                        ps.kind = MIR_STMT_ASSIGN;
+                        ps.span = st->span;
+                        ps.lhs = drop_local_place(ptr_loc);
+                        ps.rhs.kind = MIR_RVAL_USE;
+                        ps.rhs.as.use_op = st->drop_in_place.ptr;
+                        drop_push_stmt(mir->arena, fn, cur_bb, ps);
+                    }
+                    MirProj dp;
+                    memset(&dp, 0, sizeof(dp));
+                    dp.kind = MIR_PROJ_DEREF;
+                    dp.field_type = st->drop_in_place.elem_type;
+                    MirPlace deref_place = drop_append_proj(
+                        mir->arena, drop_local_place(ptr_loc), dp);
+                    MirBlockId cont_bb = drop_new_block(mir->arena, fn);
+                    elaborate_drop_place(mir, fn, cur_bb, deref_place,
+                                         st->drop_in_place.elem_type, cont_bb,
+                                         st->span);
+                    cur_bb = cont_bb;
+                }
+                transfer_stmt(cur_st, orig_locals, st);
             } else {
                 drop_push_stmt(mir->arena, fn, cur_bb, *st);
                 clear_flags_for_rvalue(mir->arena, fn, cur_bb, flag_local,

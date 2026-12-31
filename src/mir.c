@@ -1341,6 +1341,42 @@ static MirOperand lower_expr_inner(MirBuilder *b, const AstExpr *expr) {
             TypeId elem_ty =
                 (bt != NULL && bt->kind == TY_PTR) ? bt->ptr_pointee : TYPE_U8;
             MirOperand ptr_val = lower_expr(b, base);
+            if (ptr_op == 4) {
+                /* ptr.read() -> T */
+                MirLocalId tmp = mir_alloc_temp(b, ty);
+                MirRvalue rv;
+                memset(&rv, 0, sizeof(rv));
+                rv.kind = MIR_RVAL_PTR_READ;
+                rv.as.ptr_read.ptr = ptr_val;
+                rv.as.ptr_read.elem_type = elem_ty;
+                emit_assign(b, tmp, rv, expr->span);
+                return make_use_op(b, tmp, ty);
+            }
+            if (ptr_op == 5) {
+                /* ptr.write(val) -> () */
+                MirOperand val_op = lower_expr(b, expr->as.call.args[0]);
+                MirStmt st;
+                memset(&st, 0, sizeof(st));
+                st.kind = MIR_STMT_PTR_WRITE;
+                st.span = expr->span;
+                st.ptr_write.ptr = ptr_val;
+                st.ptr_write.val = val_op;
+                st.ptr_write.elem_type = elem_ty;
+                emit_stmt(b, st);
+                return make_unit_const();
+            }
+            if (ptr_op == 6) {
+                /* ptr.drop_in_place() -> () */
+                MirStmt st;
+                memset(&st, 0, sizeof(st));
+                st.kind = MIR_STMT_DROP_IN_PLACE;
+                st.span = expr->span;
+                st.drop_in_place.ptr = ptr_val;
+                st.drop_in_place.ptr_type = base_ty;
+                st.drop_in_place.elem_type = elem_ty;
+                emit_stmt(b, st);
+                return make_unit_const();
+            }
             MirOperand arg_val = lower_expr(b, expr->as.call.args[0]);
             MirLocalId tmp = mir_alloc_temp(b, ty);
             MirRvalue rv;
@@ -1491,7 +1527,34 @@ static MirOperand lower_expr_inner(MirBuilder *b, const AstExpr *expr) {
             MirOperand *args = ARENA_NEW_ARRAY(b->arena, MirOperand, argc);
 
             if (self_mode == 0) {
-                args[0] = lower_expr(b, base);
+                const Type *p0 =
+                    sema_get_type(b->sema, callee_fn->param_types[0]);
+                if (p0 != NULL && p0->kind == TY_REF && p0->ref_is_mut &&
+                    (base->kind == AST_EXPR_IDENT ||
+                     base->kind == AST_EXPR_FIELD ||
+                     base->kind == AST_EXPR_INDEX ||
+                     (base->kind == AST_EXPR_UNARY &&
+                      base->as.unary.op == AST_UN_DEREF))) {
+                    /* Reborrow &mut T receiver as &mut (*base) without moving it */
+                    MirPlace bp = lower_place(b, base);
+                    MirProj dp;
+                    memset(&dp, 0, sizeof(dp));
+                    dp.kind = MIR_PROJ_DEREF;
+                    dp.field_type = p0->ref_inner;
+                    bp = place_append_proj(b, bp, dp);
+                    MirLocalId ref_tmp =
+                        mir_alloc_temp(b, callee_fn->param_types[0]);
+                    MirRvalue rrv;
+                    memset(&rrv, 0, sizeof(rrv));
+                    rrv.kind = MIR_RVAL_REF;
+                    rrv.as.ref.is_mut = true;
+                    rrv.as.ref.place = bp;
+                    emit_assign(b, ref_tmp, rrv, base->span);
+                    args[0] =
+                        make_use_op(b, ref_tmp, callee_fn->param_types[0]);
+                } else {
+                    args[0] = lower_expr(b, base);
+                }
             } else if (self_mode == 1 || self_mode == 2) {
                 MirPlace bp = lower_place(b, base);
                 MirLocalId ref_tmp =
@@ -2788,6 +2851,11 @@ static void dump_rvalue(MirWriter *w, const MirRvalue *rval) {
         dump_operand(w, &rval->as.slice_from_raw.len);
         mw_putc(w, ')');
         break;
+    case MIR_RVAL_PTR_READ:
+        mw_puts(w, "ptr_read(");
+        dump_operand(w, &rval->as.ptr_read.ptr);
+        mw_putc(w, ')');
+        break;
     }
 }
 
@@ -2896,6 +2964,16 @@ static void dump_fn(MirWriter *w, const MirFn *fn) {
             } else if (blk->stmts[s].kind == MIR_STMT_SCOPE_DROP) {
                 mw_printf(w, "ScopeDrop(_%" PRIu32 ");\n",
                           blk->stmts[s].drop_local);
+            } else if (blk->stmts[s].kind == MIR_STMT_PTR_WRITE) {
+                mw_puts(w, "ptr_write(");
+                dump_operand(w, &blk->stmts[s].ptr_write.ptr);
+                mw_puts(w, ", ");
+                dump_operand(w, &blk->stmts[s].ptr_write.val);
+                mw_puts(w, ");\n");
+            } else if (blk->stmts[s].kind == MIR_STMT_DROP_IN_PLACE) {
+                mw_puts(w, "drop_in_place(");
+                dump_operand(w, &blk->stmts[s].drop_in_place.ptr);
+                mw_puts(w, ");\n");
             } else {
                 dump_place(w, &blk->stmts[s].lhs);
                 mw_puts(w, " = ");

@@ -380,6 +380,8 @@ static AstType *make_unit_type(Parser *p, Span span) {
 static AstExpr *parse_expr(Parser *p, int min_bp);
 static AstItem *parse_fn_item(Parser *p, bool is_extern, SymId abi,
                               Span start_span);
+static bool parse_lifetime_params(Parser *p, SymId **out_syms,
+                                  Span **out_spans, size_t *out_count);
 
 static AstType *parse_type(Parser *p) {
     if (check(p, TOK_KW_TYPE)) {
@@ -603,12 +605,58 @@ static AstType *parse_type(Parser *p) {
             if (!expect(p, TOK_RPAREN, "E0202")) {
                 return NULL;
             }
+            Span tc_end = p->prev.span;
+            SymId *tc_lts = NULL;
+            Span *tc_lt_spans = NULL;
+            size_t tc_lt_count = 0;
+            size_t tc_lt_cap = 0;
+            if (match(p, TOK_LT)) {
+                if (!check_gt_or_shr(p)) {
+                    for (;;) {
+                        if (!expect(p, TOK_LIFETIME, "E0202")) {
+                            return NULL;
+                        }
+                        if (tc_lt_count == tc_lt_cap) {
+                            size_t ncap = tc_lt_cap == 0 ? 4 : tc_lt_cap * 2;
+                            SymId *ns =
+                                ARENA_NEW_ARRAY(p->arena, SymId, ncap);
+                            Span *nsp =
+                                ARENA_NEW_ARRAY(p->arena, Span, ncap);
+                            if (ns == NULL || nsp == NULL) {
+                                return NULL;
+                            }
+                            if (tc_lt_count > 0) {
+                                memcpy(ns, tc_lts,
+                                       tc_lt_count * sizeof(SymId));
+                                memcpy(nsp, tc_lt_spans,
+                                       tc_lt_count * sizeof(Span));
+                            }
+                            tc_lts = ns;
+                            tc_lt_spans = nsp;
+                            tc_lt_cap = ncap;
+                        }
+                        tc_lts[tc_lt_count] = p->prev.sym;
+                        tc_lt_spans[tc_lt_count] = p->prev.span;
+                        tc_lt_count++;
+                        if (!match(p, TOK_COMMA)) {
+                            break;
+                        }
+                        if (check_gt_or_shr(p)) {
+                            break;
+                        }
+                    }
+                }
+                if (!expect_gt_or_shr(p, "E0202")) {
+                    return NULL;
+                }
+                tc_end = p->prev.span;
+            }
             AstType *ty = ARENA_NEW(p->arena, AstType);
             if (ty == NULL) {
                 return NULL;
             }
             ty->kind = AST_TYPE_CALL;
-            ty->span = span_merge(tok.span, p->prev.span);
+            ty->span = span_merge(tok.span, tc_end);
             if (mod_count > 0) {
                 ty->as.type_call.mod_path =
                     ARENA_NEW_ARRAY(p->arena, SymId, mod_count);
@@ -624,6 +672,9 @@ static AstType *parse_type(Parser *p) {
             ty->as.type_call.callee_span = final_tok.span;
             ty->as.type_call.args = args;
             ty->as.type_call.arg_count = count;
+            ty->as.type_call.lifetime_args = tc_lts;
+            ty->as.type_call.lifetime_arg_spans = tc_lt_spans;
+            ty->as.type_call.lifetime_arg_count = tc_lt_count;
             return ty;
         }
 
@@ -923,6 +974,13 @@ static AstExpr *parse_prefix_expr(Parser *p) {
     }
     case TOK_KW_STRUCT: {
         advance(p);
+        SymId *lt_params = NULL;
+        Span *lt_param_spans = NULL;
+        size_t lt_param_count = 0;
+        if (!parse_lifetime_params(p, &lt_params, &lt_param_spans,
+                                   &lt_param_count)) {
+            return NULL;
+        }
         if (!expect(p, TOK_LBRACE, "E0201")) {
             return NULL;
         }
@@ -932,9 +990,116 @@ static AstExpr *parse_prefix_expr(Parser *p) {
         AstItem **methods = NULL;
         size_t mcount = 0;
         size_t mcap = 0;
+        AstItem **trait_impls = NULL;
+        size_t ticount = 0;
+        size_t ticap = 0;
 
         while (!check(p, TOK_RBRACE) && !check(p, TOK_EOF)) {
             Span mem_start = p->cur.span;
+            if (check(p, TOK_KW_IMPL)) {
+                advance(p); /* consume 'impl' */
+                if (!expect(p, TOK_IDENT, "E0201")) {
+                    return NULL;
+                }
+                SymId tsegs[16];
+                Span tspans[16];
+                size_t tcount = 0;
+                tsegs[tcount] = p->prev.sym;
+                tspans[tcount] = p->prev.span;
+                tcount++;
+                while (match(p, TOK_COLON_COLON)) {
+                    if (!expect(p, TOK_IDENT, "E0201")) {
+                        return NULL;
+                    }
+                    if (tcount < 16) {
+                        tsegs[tcount] = p->prev.sym;
+                        tspans[tcount] = p->prev.span;
+                        tcount++;
+                    }
+                }
+                if (!expect(p, TOK_LBRACE, "E0201")) {
+                    return NULL;
+                }
+                AstItem **tmeths = NULL;
+                size_t tmcount = 0;
+                size_t tmcap = 0;
+                while (!check(p, TOK_RBRACE) && !check(p, TOK_EOF)) {
+                    Span tmstart = p->cur.span;
+                    bool tm_pub = match(p, TOK_KW_PUB);
+                    bool tm_unsafe = match(p, TOK_KW_UNSAFE);
+                    if (!check(p, TOK_KW_FN)) {
+                        if (p->cur.kind != TOK_ERROR) {
+                            diag_error(
+                                p->diags, "E0201", p->cur.span,
+                                "expected 'fn' inside inline impl block, "
+                                "found %s",
+                                token_kind_name(p->cur.kind));
+                        }
+                        return NULL;
+                    }
+                    AstItem *tm =
+                        parse_fn_item(p, false, SYM_INVALID, tmstart);
+                    if (tm == NULL) {
+                        return NULL;
+                    }
+                    tm->is_pub = tm_pub;
+                    tm->is_unsafe = tm_unsafe;
+                    if (tmcount == tmcap) {
+                        size_t ncap = tmcap == 0 ? 4 : tmcap * 2;
+                        AstItem **next =
+                            ARENA_NEW_ARRAY(p->arena, AstItem *, ncap);
+                        if (next == NULL) {
+                            return NULL;
+                        }
+                        if (tmcount > 0) {
+                            memcpy(next, tmeths, tmcount * sizeof(AstItem *));
+                        }
+                        tmeths = next;
+                        tmcap = ncap;
+                    }
+                    tmeths[tmcount++] = tm;
+                }
+                if (!expect(p, TOK_RBRACE, "E0201")) {
+                    return NULL;
+                }
+                AstItem *ti = ARENA_NEW(p->arena, AstItem);
+                if (ti == NULL) {
+                    return NULL;
+                }
+                ti->kind = AST_ITEM_IMPL;
+                ti->span = span_merge(mem_start, p->prev.span);
+                ti->trait_name = tsegs[tcount - 1];
+                ti->trait_name_span = tspans[tcount - 1];
+                if (tcount > 1) {
+                    size_t mplen = tcount - 1;
+                    ti->trait_mod_path =
+                        ARENA_NEW_ARRAY(p->arena, SymId, mplen);
+                    ti->trait_mod_path_spans =
+                        ARENA_NEW_ARRAY(p->arena, Span, mplen);
+                    memcpy(ti->trait_mod_path, tsegs, mplen * sizeof(SymId));
+                    memcpy(ti->trait_mod_path_spans, tspans,
+                           mplen * sizeof(Span));
+                    ti->trait_mod_path_len = mplen;
+                }
+                ti->methods = tmeths;
+                ti->method_count = tmcount;
+                if (ticount == ticap) {
+                    size_t ncap = ticap == 0 ? 4 : ticap * 2;
+                    AstItem **next =
+                        ARENA_NEW_ARRAY(p->arena, AstItem *, ncap);
+                    if (next == NULL) {
+                        return NULL;
+                    }
+                    if (ticount > 0) {
+                        memcpy(next, trait_impls, ticount * sizeof(AstItem *));
+                    }
+                    trait_impls = next;
+                    ticap = ncap;
+                }
+                trait_impls[ticount++] = ti;
+                (void)match(p, TOK_COMMA);
+                continue;
+            }
             bool is_pub = match(p, TOK_KW_PUB);
             if (check(p, TOK_KW_FN) || check(p, TOK_KW_UNSAFE)) {
                 bool is_unsafe = false;
@@ -998,7 +1163,8 @@ static AstExpr *parse_prefix_expr(Parser *p) {
 
             if (!match(p, TOK_COMMA)) {
                 if (!check(p, TOK_RBRACE) && !check(p, TOK_KW_FN) &&
-                    !check(p, TOK_KW_PUB) && !check(p, TOK_KW_UNSAFE)) {
+                    !check(p, TOK_KW_PUB) && !check(p, TOK_KW_UNSAFE) &&
+                    !check(p, TOK_KW_IMPL)) {
                     break;
                 }
             }
@@ -1012,10 +1178,15 @@ static AstExpr *parse_prefix_expr(Parser *p) {
         }
         e->kind = AST_EXPR_ANON_STRUCT;
         e->span = span_merge(tok.span, p->prev.span);
+        e->as.anon_struct.lifetime_params = lt_params;
+        e->as.anon_struct.lifetime_param_spans = lt_param_spans;
+        e->as.anon_struct.lifetime_param_count = lt_param_count;
         e->as.anon_struct.fields = fields;
         e->as.anon_struct.field_count = fcount;
         e->as.anon_struct.methods = methods;
         e->as.anon_struct.method_count = mcount;
+        e->as.anon_struct.trait_impls = trait_impls;
+        e->as.anon_struct.trait_impl_count = ticount;
         return e;
     }
     case TOK_IDENT: {
@@ -2724,22 +2895,141 @@ static AstItem *parse_impl_item(Parser *p) {
     if (!expect(p, TOK_IDENT, "E0201")) {
         return NULL;
     }
-    SymId first_name = p->prev.sym;
-    Span first_span = p->prev.span;
-
-    SymId trait_name = SYM_INVALID;
-    Span trait_span = span_make(FILE_ID_INVALID, 0, 0);
-    SymId target = first_name;
-    Span target_span = first_span;
-
-    if (match(p, TOK_KW_FOR)) {
-        trait_name = first_name;
-        trait_span = first_span;
+    SymId first_segs[16];
+    Span first_spans[16];
+    size_t first_count = 0;
+    first_segs[first_count] = p->prev.sym;
+    first_spans[first_count] = p->prev.span;
+    first_count++;
+    while (match(p, TOK_COLON_COLON)) {
         if (!expect(p, TOK_IDENT, "E0201")) {
             return NULL;
         }
-        target = p->prev.sym;
-        target_span = p->prev.span;
+        if (first_count < 16) {
+            first_segs[first_count] = p->prev.sym;
+            first_spans[first_count] = p->prev.span;
+            first_count++;
+        }
+    }
+
+    SymId trait_name = SYM_INVALID;
+    Span trait_span = span_make(FILE_ID_INVALID, 0, 0);
+    SymId *trait_mod_path = NULL;
+    Span *trait_mod_path_spans = NULL;
+    size_t trait_mod_path_len = 0;
+
+    SymId target_segs[16];
+    Span target_spans[16];
+    size_t target_seg_count = 0;
+
+    if (match(p, TOK_KW_FOR)) {
+        trait_name = first_segs[first_count - 1];
+        trait_span = first_spans[first_count - 1];
+        if (first_count > 1) {
+            trait_mod_path_len = first_count - 1;
+            trait_mod_path =
+                ARENA_NEW_ARRAY(p->arena, SymId, trait_mod_path_len);
+            trait_mod_path_spans =
+                ARENA_NEW_ARRAY(p->arena, Span, trait_mod_path_len);
+            memcpy(trait_mod_path, first_segs,
+                   trait_mod_path_len * sizeof(SymId));
+            memcpy(trait_mod_path_spans, first_spans,
+                   trait_mod_path_len * sizeof(Span));
+        }
+        if (!expect(p, TOK_IDENT, "E0201")) {
+            return NULL;
+        }
+        target_segs[target_seg_count] = p->prev.sym;
+        target_spans[target_seg_count] = p->prev.span;
+        target_seg_count++;
+        while (match(p, TOK_COLON_COLON)) {
+            if (!expect(p, TOK_IDENT, "E0201")) {
+                return NULL;
+            }
+            if (target_seg_count < 16) {
+                target_segs[target_seg_count] = p->prev.sym;
+                target_spans[target_seg_count] = p->prev.span;
+                target_seg_count++;
+            }
+        }
+    } else {
+        target_seg_count = first_count;
+        memcpy(target_segs, first_segs, first_count * sizeof(SymId));
+        memcpy(target_spans, first_spans, first_count * sizeof(Span));
+    }
+
+    SymId target = target_segs[target_seg_count - 1];
+    Span target_span = target_spans[target_seg_count - 1];
+    SymId *target_mod_path = NULL;
+    Span *target_mod_path_spans = NULL;
+    size_t target_mod_path_len = 0;
+    if (target_seg_count > 1) {
+        target_mod_path_len = target_seg_count - 1;
+        target_mod_path =
+            ARENA_NEW_ARRAY(p->arena, SymId, target_mod_path_len);
+        target_mod_path_spans =
+            ARENA_NEW_ARRAY(p->arena, Span, target_mod_path_len);
+        memcpy(target_mod_path, target_segs,
+               target_mod_path_len * sizeof(SymId));
+        memcpy(target_mod_path_spans, target_spans,
+               target_mod_path_len * sizeof(Span));
+    }
+
+    AstType *target_type = NULL;
+    if (match(p, TOK_LPAREN)) {
+        AstExpr **args = NULL;
+        size_t acount = 0;
+        size_t acap = 0;
+        if (!check(p, TOK_RPAREN)) {
+            for (;;) {
+                bool saved = p->allow_struct_lit;
+                p->allow_struct_lit = true;
+                AstExpr *arg = parse_expr(p, 0);
+                p->allow_struct_lit = saved;
+                if (arg == NULL) {
+                    return NULL;
+                }
+                if (acount == acap) {
+                    size_t ncap = acap == 0 ? 4 : acap * 2;
+                    AstExpr **next =
+                        ARENA_NEW_ARRAY(p->arena, AstExpr *, ncap);
+                    if (next == NULL) {
+                        return NULL;
+                    }
+                    if (acount > 0) {
+                        memcpy(next, args, acount * sizeof(AstExpr *));
+                    }
+                    args = next;
+                    acap = ncap;
+                }
+                args[acount++] = arg;
+                if (!match(p, TOK_COMMA)) {
+                    break;
+                }
+                if (check(p, TOK_RPAREN)) {
+                    break;
+                }
+            }
+        }
+        if (!expect(p, TOK_RPAREN, "E0201")) {
+            return NULL;
+        }
+        target_type = ARENA_NEW(p->arena, AstType);
+        if (target_type == NULL) {
+            return NULL;
+        }
+        target_type->kind = AST_TYPE_CALL;
+        target_type->span = span_merge(target_spans[0], p->prev.span);
+        target_type->as.type_call.mod_path = target_mod_path;
+        target_type->as.type_call.mod_path_spans = target_mod_path_spans;
+        target_type->as.type_call.mod_path_len = target_mod_path_len;
+        target_type->as.type_call.callee = target;
+        target_type->as.type_call.callee_span = target_span;
+        target_type->as.type_call.args = args;
+        target_type->as.type_call.arg_count = acount;
+        target_mod_path = NULL;
+        target_mod_path_spans = NULL;
+        target_mod_path_len = 0;
     }
 
     SymId *target_lts = NULL;
@@ -2748,6 +3038,12 @@ static AstItem *parse_impl_item(Parser *p) {
     if (!parse_lifetime_params(p, &target_lts, &target_lt_spans,
                                &target_lt_count)) {
         return NULL;
+    }
+    if (target_type != NULL && target_lt_count > 0) {
+        target_type->as.type_call.lifetime_args = target_lts;
+        target_type->as.type_call.lifetime_arg_spans = target_lt_spans;
+        target_type->as.type_call.lifetime_arg_count = target_lt_count;
+        target_type->span = span_merge(target_type->span, p->prev.span);
     }
 
     if (!expect(p, TOK_LBRACE, "E0201")) {
@@ -2809,8 +3105,15 @@ static AstItem *parse_impl_item(Parser *p) {
     item->span = span_merge(start_span, p->prev.span);
     item->name = target;
     item->name_span = target_span;
+    item->target_mod_path = target_mod_path;
+    item->target_mod_path_spans = target_mod_path_spans;
+    item->target_mod_path_len = target_mod_path_len;
+    item->target_type = target_type;
     item->trait_name = trait_name;
     item->trait_name_span = trait_span;
+    item->trait_mod_path = trait_mod_path;
+    item->trait_mod_path_spans = trait_mod_path_spans;
+    item->trait_mod_path_len = trait_mod_path_len;
     item->lifetime_params = lt_params;
     item->lifetime_param_spans = lt_param_spans;
     item->lifetime_param_count = lt_param_count;

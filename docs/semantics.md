@@ -22,8 +22,8 @@ Source (.wd)
 ### File-Based Modules (`mod`, `pub`, `use`)
 - **`mod foo;` / `pub mod foo;`:** Resolves `foo.wd` or `foo/mod.wd` relative to the declaring file's directory (for non-`mod.wd` child modules `a.wd`, checks `<dir>/a/foo.wd` and `<dir>/a/foo/mod.wd` before sibling `<dir>/foo.wd`). Missing, ambiguous, or circular module declarations fail with `E0312`.
 - **Visibility (`pub`):** All items (`fn`, `struct`, `enum`, `trait`, `const`, `static`, `mod`, `use`), struct fields, and inherent `impl` methods (including fields and methods of `comptime`-generated anonymous structs) are **private** to their defining module by default. Marking them `pub` exports them to external modules; trait `impl` methods follow the trait's interface. Accessing a private item, module, field, struct initializer with private fields, or method from another module fails with `E0311`.
-- **Imports (`use`) & Qualified Paths:** `use foo::Bar;`, `use foo::{A, B};`, nested `use a::b::C;`, `pub use` re-exports, `super::` / `scroll::` prefixes, and direct qualified paths (`foo::bar()`, `foo::Point { ... }`, `foo::Color::Red`) resolve against module export tables with full visibility checks.
-- **Module-Qualified Mangling:** Non-root module items receive module-qualified canonical names (`<mod>__<name>`, lowering to `ward_<mod>__<name>` in C11) so distinct modules may define private helpers or types with identical names without collision. `extern "C"` declarations remain unmangled and are deduplicated across modules.
+- **Imports (`use`) & Qualified Paths:** `use foo::Bar;`, `use foo::{A, B};`, nested `use a::b::C;`, `pub use` re-exports, `super::` / `scroll::` prefixes (where `scroll::` refers to the current scroll's root module), external scroll dependencies declared in `scroll.toml` (`use <dep>::Item;`, `<dep>::sub::fn()`), and direct qualified paths (`foo::bar()`, `foo::Point { ... }`, `foo::Color::Red`) resolve against module export tables with full visibility checks.
+- **Module-Qualified Mangling:** Non-root modules and dependency scrolls receive qualified canonical names (`<mod>__<name>` or `<dep>__<name>`, lowering to `ward_<mod>__<name>` in C11) so distinct modules and dependency scrolls may define helpers or types with identical names without collision. `extern "C"` declarations remain unmangled and are deduplicated across modules and scrolls.
 
 ---
 
@@ -38,20 +38,26 @@ The `mono_module` / `comptime_eval_module` pass runs **after** Parsing and **bef
   - Returning `&mut T`, dangling references, or first-class `type` values to runtime is a compile error (`E0502`).
 - **`comptime assert(cond, msg)`:** Fails compilation with `E0501` and the exact source span if `cond` evaluates to `false`.
 - **`comptime if` Dead-Branch Pruning:** Untaken branches are completely pruned from the AST prior to Sema and Borrow Checking, so type or borrow errors in dead branches never fire.
-- **First-Class `type` Values & Memoized Struct Generation:**
+- **First-Class `type` Values, Lifetimes, & Memoized Struct Generation:**
   - Functions returning `-> type` (e.g., `fn RingBuffer(comptime T: type, comptime CAP: usize) -> type { return struct { ... }; }`) are memoized by `(fn_name, comptime_args)` so identical calls produce the same nominal `TypeId` (`Pair(i32) == Pair(i32)`, `Pair(i32) != Pair(u8)`).
-  - Anonymous `struct { ... }` expressions emit concrete `AST_ITEM_STRUCT` definitions (and `AST_ITEM_IMPL` blocks for any inline methods) with deterministic mangled names (e.g., `RingBuffer__i32__3`).
+  - Anonymous `struct<'a, ...> { ... }` expressions support lifetime parameters (usable via `SliceIter(T)<'a>` or `let It = SliceIter(T); let x: It<'a> = ...`), emit concrete `AST_ITEM_STRUCT` definitions (preserving field lifetimes), emit inherent `AST_ITEM_IMPL` blocks for inline methods, and emit trait `AST_ITEM_IMPL` blocks for inline `impl Trait { ... }` blocks with deterministic mangled names (e.g., `RingBuffer__i32__3`, `SliceIter__i32`).
+  - Top-level `impl [Trait for] TypeCall(...)` blocks (e.g., `impl Display for Wrapper(i32)` or `impl<'a> Iter for SliceIter(i32)<'a>`) resolve their target type during `comptime` evaluation before body checking and trait reflection.
 - **Type Reflection Intrinsics:**
   - `T.name()` — returns the formatted type name string (`*const u8`).
   - `T.size()` — returns C11-aligned size in bytes (`i32` / `usize`).
+  - `T.align()` — returns C11 alignment requirement in bytes (`i32` / `usize`).
   - `T.is_c_abi()` — returns `true` for C-ABI scalars, pointers, `extern "C" struct`, NPO `Option<&T>`, and arrays of C-ABI elements.
+  - `T.needs_drop()` — returns `true` if `T` defines `fn drop(&mut self)` or transitively contains any droppable field, element, or payload.
+  - `T.is_copy()` — returns `true` if `T` is `Copy` (returns `false` for `&mut T`, `&mut [T]`, droppable types, and composites containing non-`Copy` members).
   - `T.is_option()` — returns `true` for `Option<U>`.
   - `T.unwrap_type()` — extracts `U` from `Option<U>` (reports `E0504` on non-`Option` types).
+  - `T.is_result()` — returns `true` for `Result<U, E>`.
+  - `T.ok_type()` / `T.err_type()` — extracts `U` or `E` from `Result<U, E>` (reports `E0504` on non-`Result` types).
   - `T.implements(Trait)` — returns `true` if `T` has an `impl Trait for T` (evaluated after `comptime` struct layouts freeze; reports `E0504` on unknown trait names).
 - **Feature Flags (`config.feature("...")`):**
   - `config.feature("name")` evaluates to `true` or `false` at compile time based on the enabled `[features]` in `scroll.toml` (see [scroll.md](scroll.md)) and composes with `comptime if` dead-branch pruning.
 - **On-Demand Monomorphization & Bounded `comptime` (`mono.c`):**
-  - Generic runtime functions with `comptime` parameters (e.g., `fn max(comptime T: type, a: T, b: T) -> T`) are specialized on demand per unique `(fn_sym, comptime_args)` tuple into concrete functions with deterministic mangled C symbols (e.g., `ward_max__i32`, `ward_max__u8`, `ward_unwrap_or__opt_i32`).
+  - Generic runtime functions **and inherent `impl` methods** (including inline methods inside `comptime`-generated `struct { ... }` blocks, capturing outer `comptime` bindings) with `comptime` parameters (e.g., `fn max(comptime T: type, a: T, b: T) -> T`, `arena.alloc(Point, val)`, `Arena::size_of(Point)`) are specialized on demand per unique `(fn_sym, comptime_args)` or `(struct_sym, method_sym, comptime_args)` tuple into concrete functions/methods with deterministic mangled C symbols (e.g., `ward_max__i32`, `ward_BumpArena__alloc__Point`, `ward_Holder__i32__size_sum__u8`).
   - **Trait-bounded `comptime` parameters** (`comptime T: Trait`) verify at specialization time that the supplied type `T` implements `Trait` (reporting `E0504` otherwise).
   - Specializations are registered before body expansion so nested and recursive generic calls work cleanly, and every concrete specialization passes through Sema, MIR lowering, Borrow Checking, Drop Elaboration, and C11 Codegen.
 
@@ -81,7 +87,7 @@ The `mono_module` / `comptime_eval_module` pass runs **after** Parsing and **bef
 - Local variables live in lexically nested block scopes. Redeclaring a binding in the same block is an error (`E0301`); shadowing in an inner block is allowed.
 - `let` bindings and function parameters are **immutable**; only `var` bindings (or places accessed through `&mut T` / `*mut T`) may be mutated or mutably borrowed (`&mut`) (`E0305`).
 - Field access (`base.field`) and array indexing (`base[idx]`) automatically dereference `&T` and `&mut T` references.
-- Associated functions (`Type::method(args...)`, `Self::method(args...)`) and instance methods (`obj.method(args...)`, with automatic `&obj` / `&mut obj` receiver borrowing) resolve against `impl` blocks.
+- Associated functions (`Type::method(args...)`, `Self::method(args...)`) and instance methods (`obj.method(args...)`, with automatic `&obj` / `&mut obj` receiver borrowing and automatic `&mut (*self)` reborrowing when calling `&mut self` methods on an existing `&mut` reference) resolve against `impl` blocks.
 - Valid assignment targets (`lhs = rhs;`) are mutable places: `var` identifiers, mutable struct fields (`p.x`), mutable array elements (`arr[i]`), auto-deref fields/elements on `&mut` references, and dereferences of `&mut T` / `*mut T` (`*r`).
 
 ### Operator & Control-Flow Type Rules
@@ -98,7 +104,7 @@ The `mono_module` / `comptime_eval_module` pass runs **after** Parsing and **bef
   - `unsafe { ... }` blocks (usable as expressions or statements) and `unsafe fn` (free functions and `impl` methods) establish an unsafe context.
   - The following operations require an `unsafe` block or `unsafe fn` (`E0304` outside `unsafe`):
     1. Dereferencing raw pointers (`*p` / `*p = val` on `*const T` / `*mut T`).
-    2. Raw pointer arithmetic (`ptr.add(n)` / `ptr.sub(n)` where `n: usize`) and constructing slices from raw pointers (`ptr.as_slice(len)` → `&[T]`, `ptr.as_mut_slice(len)` → `&mut [T]` on `*mut T`).
+    2. Raw pointer operations: pointer arithmetic (`ptr.add(n)` / `ptr.sub(n)` where `n: usize`), constructing slices from raw pointers (`ptr.as_slice(len)` → `&[T]`, `ptr.as_mut_slice(len)` → `&mut [T]` on `*mut T`), raw reads (`ptr.read()` → `T`, transferring ownership out of `*const T`/`*mut T` even for non-`Copy` `T`), uninitialized raw writes (`ptr.write(val)` on `*mut T`, moving `val` without dropping the previous slot contents), and in-place destruction (`ptr.drop_in_place()` on `*mut T`, running `T`'s full destructor or a no-op if `T` does not need drop). Calling `as_mut_slice`, `write`, or `drop_in_place` on `*const T` reports `E0305`.
     3. Casting raw pointers to safe references (`ptr as &T`, `mut_ptr as &mut T`).
     4. Calling any `extern "C"` function or `unsafe fn`.
 - Array and slice indexing `base[idx]`: `idx` must have type `usize`; result has element type `T`. Out-of-bounds indices abort cleanly at runtime (`ward_bounds_check`).

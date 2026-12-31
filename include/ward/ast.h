@@ -68,6 +68,9 @@ struct AstType {
             Span callee_span;
             AstExpr **args;
             size_t arg_count;
+            SymId *lifetime_args;
+            Span *lifetime_arg_spans;
+            size_t lifetime_arg_count;
         } type_call;
         struct {
             AstType *elem;
@@ -240,10 +243,15 @@ struct AstExpr {
         AstBlock *comptime_block;
         AstBlock *unsafe_block;
         struct {
+            SymId *lifetime_params;
+            Span *lifetime_param_spans;
+            size_t lifetime_param_count;
             AstFieldDef *fields;
             size_t field_count;
             AstItem **methods;
             size_t method_count;
+            AstItem **trait_impls;
+            size_t trait_impl_count;
         } anon_struct;
         AstType *type_lit;
         struct {
@@ -393,8 +401,15 @@ struct AstItem {
     Span span;
     SymId name;
     Span name_span;
+    SymId *target_mod_path; /* optional module prefix for impl target */
+    Span *target_mod_path_spans;
+    size_t target_mod_path_len;
+    AstType *target_type; /* Non-NULL for `impl [Trait for] TypeCall(...)` */
     SymId trait_name; /* Non-SYM_INVALID for `impl Trait for Type` */
     Span trait_name_span;
+    SymId *trait_mod_path; /* optional module prefix for impl Trait */
+    Span *trait_mod_path_spans;
+    size_t trait_mod_path_len;
     SymId abi; /* For AST_ITEM_EXTERN_FN / AST_ITEM_EXTERN_STRUCT */
     SymId *use_path;        /* For AST_ITEM_USE module segments */
     Span *use_path_spans;
@@ -436,5 +451,6 @@ size_t ast_dump_module(const AstModule *mod, const Interner *interner,
  * stripping `comptime` parameters. */
 AstItem *ast_clone_fn_item(Arena *arena, const AstItem *fn, SymId new_name,
                            bool strip_comptime_params);
+AstType *ast_clone_type(Arena *arena, const AstType *ty);
 
 #endif /* WARD_AST_H */

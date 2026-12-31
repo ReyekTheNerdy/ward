@@ -453,7 +453,181 @@ TEST(test_v02_step6_self_host_mini_scroll_fixture) {
     (void)rmdir(proj_dir);
 }
 
+TEST(test_v02_stdlib_generic_impl_trait_and_lifetime_scroll_e2e) {
+    char ward_bin[PATH_MAX];
+    get_abs_ward(ward_bin, sizeof(ward_bin));
+
+    char dir_tmpl[] = "/tmp/ward_v02_stdlib_XXXXXX";
+    char *proj_dir = mkdtemp(dir_tmpl);
+    ASSERT_TRUE(proj_dir != NULL);
+
+    char src_dir[544];
+    (void)snprintf(src_dir, sizeof(src_dir), "%s/src", proj_dir);
+    ASSERT_EQ_INT(mkdir(src_dir, 0755), 0);
+
+    char p[640];
+    (void)snprintf(p, sizeof(p), "%s/scroll.toml", proj_dir);
+    ASSERT_TRUE(write_text(
+        p,
+        "[scroll]\n"
+        "name = \"stdlib_generics\"\n"
+        "version = \"0.2.0\"\n"));
+
+    (void)snprintf(p, sizeof(p), "%s/lib.wd", src_dir);
+    ASSERT_TRUE(write_text(
+        p,
+        "extern \"C\" fn malloc(size: usize) -> *mut u8;\n"
+        "extern \"C\" fn free(ptr: *mut u8);\n"
+        "\n"
+        "pub trait Summable {\n"
+        "    fn sum_all(self: &mut Self) -> i32;\n"
+        "}\n"
+        "\n"
+        "pub struct BumpArena {\n"
+        "    buf: *mut u8,\n"
+        "    cap: usize,\n"
+        "    pos: usize,\n"
+        "}\n"
+        "\n"
+        "impl BumpArena {\n"
+        "    pub fn new(cap: usize) -> Self {\n"
+        "        let raw: *mut u8 = unsafe { malloc(cap) };\n"
+        "        return Self { buf: raw, cap: cap, pos: 0 };\n"
+        "    }\n"
+        "\n"
+        "    fn alloc_raw(&mut self, sz: usize, align: usize) -> *mut u8 {\n"
+        "        let mask: usize = align - 1;\n"
+        "        let aligned: usize = (self.pos + mask) & ~mask;\n"
+        "        let ptr: *mut u8 = unsafe { self.buf.add(aligned) };\n"
+        "        self.pos = aligned + sz;\n"
+        "        return ptr;\n"
+        "    }\n"
+        "\n"
+        "    pub fn alloc(&mut self, comptime T: type, val: T) -> *mut T {\n"
+        "        let sz: usize = comptime { T.size() } as usize;\n"
+        "        let al: usize = comptime { T.align() } as usize;\n"
+        "        let raw: *mut u8 = self.alloc_raw(sz, al);\n"
+        "        let typed: *mut T = raw as *mut T;\n"
+        "        unsafe { typed.write(val); }\n"
+        "        return typed;\n"
+        "    }\n"
+        "\n"
+        "    fn drop(&mut self) {\n"
+        "        if (self.buf as usize) != 0 {\n"
+        "            unsafe { free(self.buf); }\n"
+        "            self.buf = (0 as usize) as *mut u8;\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "pub fn SliceIter(comptime T: type) -> type {\n"
+        "    return struct<'a> {\n"
+        "        slice: &'a [T],\n"
+        "        idx: usize,\n"
+        "\n"
+        "        pub fn new(s: &'a [T]) -> Self {\n"
+        "            return Self { slice: s, idx: 0 };\n"
+        "        }\n"
+        "\n"
+        "        pub fn next(&mut self) -> Option<&'a T> {\n"
+        "            if self.idx >= self.slice.len() {\n"
+        "                return Option::None;\n"
+        "            }\n"
+        "            let elem: &'a T = &self.slice[self.idx];\n"
+        "            self.idx = self.idx + 1;\n"
+        "            return Option::Some(elem);\n"
+        "        }\n"
+        "\n"
+        "        impl Summable {\n"
+        "            fn sum_all(self: &mut Self) -> i32 {\n"
+        "                var acc: i32 = 0;\n"
+        "                while true {\n"
+        "                    if let Some(v) = self.next() {\n"
+        "                        acc = acc + (*v as i32);\n"
+        "                    } else {\n"
+        "                        break;\n"
+        "                    }\n"
+        "                }\n"
+        "                return acc;\n"
+        "            }\n"
+        "        }\n"
+        "    };\n"
+        "}\n"));
+
+    (void)snprintf(p, sizeof(p), "%s/main.wd", src_dir);
+    ASSERT_TRUE(write_text(
+        p,
+        "mod lib;\n"
+        "use lib::{BumpArena, SliceIter, Summable};\n"
+        "\n"
+        "struct Pair { a: i32, b: i32 }\n"
+        "\n"
+        "fn sum_dyn(s: &mut dyn Summable) -> i32 {\n"
+        "    return s.sum_all();\n"
+        "}\n"
+        "\n"
+        "fn make_iter<'a>(s: &'a [i32]) -> SliceIter(i32)<'a> {\n"
+        "    let It = SliceIter(i32);\n"
+        "    return It::new(s);\n"
+        "}\n"
+        "\n"
+        "fn main() -> i32 {\n"
+        "    var arena = BumpArena::new(128);\n"
+        "    let p: *mut Pair = arena.alloc(Pair, Pair { a: 7, b: 8 });\n"
+        "    let n: *mut i32 = arena.alloc(i32, 5);\n"
+        "    let arena_sum: i32 = unsafe {\n"
+        "        let pv: Pair = p.read();\n"
+        "        let nv: i32 = n.read();\n"
+        "        pv.a + pv.b + nv\n" /* 7+8+5 = 20 */
+        "    };\n"
+        "    var nums: [i32; 3] = [0; 3];\n"
+        "    nums[0] = 4;\n"
+        "    nums[1] = 6;\n"
+        "    nums[2] = 7;\n"
+        "    var it = make_iter(&nums[..]);\n"
+        "    let iter_sum: i32 = sum_dyn(&mut it);\n" /* 17 */
+        "    var bytes: [u8; 2] = [0; 2];\n"
+        "    bytes[0] = 2;\n"
+        "    bytes[1] = 3;\n"
+        "    let ByteIt = SliceIter(u8);\n"
+        "    var bit = ByteIt::new(&bytes[..]);\n"
+        "    let byte_sum: i32 = sum_dyn(&mut bit);\n" /* 5 */
+        "    return arena_sum + iter_sum + byte_sum;\n" /* 20+17+5 = 42 */
+        "}\n"));
+
+    const char *san_flags =
+        "-fsanitize=address,undefined -fno-sanitize-recover=all "
+        "-Wall -Wextra -Werror -Wpedantic";
+
+    char out[4096];
+    char err[4096];
+    const char *run_argv[] = {ward_bin, "run", NULL};
+    int rc = run_cmd_in_dir(proj_dir, san_flags, run_argv, out, sizeof(out),
+                            err, sizeof(err));
+    if (rc != 42) {
+        fprintf(stderr, "stdlib generics e2e failed (rc=%d)\nout:\n%s\nerr:\n%s\n",
+                rc, out, err);
+    }
+    ASSERT_EQ_INT(rc, 42);
+
+    const char *cln_argv[] = {ward_bin, "clean", NULL};
+    rc = run_cmd_in_dir(proj_dir, NULL, cln_argv, out, sizeof(out), err,
+                        sizeof(err));
+    ASSERT_EQ_INT(rc, 0);
+
+    char rm_p[640];
+    (void)snprintf(rm_p, sizeof(rm_p), "%s/lib.wd", src_dir);
+    (void)unlink(rm_p);
+    (void)snprintf(rm_p, sizeof(rm_p), "%s/main.wd", src_dir);
+    (void)unlink(rm_p);
+    (void)rmdir(src_dir);
+    (void)snprintf(rm_p, sizeof(rm_p), "%s/scroll.toml", proj_dir);
+    (void)unlink(rm_p);
+    (void)rmdir(proj_dir);
+}
+
 int main(void) {
     RUN_TEST(test_v02_step6_self_host_mini_scroll_fixture);
+    RUN_TEST(test_v02_stdlib_generic_impl_trait_and_lifetime_scroll_e2e);
     return TEST_REPORT("v02_step6_e2e");
 }

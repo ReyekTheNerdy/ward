@@ -235,8 +235,145 @@ TEST(test_e2e_v02_step4_should_fail_raw_deref_and_ffi_outside_unsafe) {
     (void)rmdir(dir);
 }
 
+TEST(test_e2e_v02_step4_generic_vec_non_copy_ptr_read_write_drop_in_place) {
+    char tmpl[] = "/tmp/ward_v02_s4c_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    ASSERT_NOT_NULL(dir);
+
+    char src_path[256];
+    (void)snprintf(src_path, sizeof(src_path), "%s/vec_non_copy.wd", dir);
+
+    const char *src =
+        "extern \"C\" fn malloc(size: usize) -> *mut u8;\n"
+        "extern \"C\" fn free(ptr: *mut u8);\n"
+        "extern \"C\" fn puts(s: *const u8) -> i32;\n"
+        "\n"
+        "struct Res {\n"
+        "    id: i32,\n"
+        "}\n"
+        "impl Res {\n"
+        "    fn drop(self: &mut Self) {\n"
+        "        if self.id == 1 { unsafe { puts(\"drop:1\"); } }\n"
+        "        else if self.id == 2 { unsafe { puts(\"drop:2\"); } }\n"
+        "        else if self.id == 3 { unsafe { puts(\"drop:3\"); } }\n"
+        "        else if self.id == 4 { unsafe { puts(\"drop:4\"); } }\n"
+        "        else if self.id == 5 { unsafe { puts(\"drop:5\"); } }\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "fn Vec(comptime T: type) -> type {\n"
+        "    return struct {\n"
+        "        ptr: *mut T,\n"
+        "        len: usize,\n"
+        "        cap: usize,\n"
+        "\n"
+        "        pub fn with_capacity(c: usize) -> Self {\n"
+        "            let elem_sz: usize = comptime { T.size() } as usize;\n"
+        "            var raw: *mut u8 = (0 as usize) as *mut u8;\n"
+        "            if c > 0 && elem_sz > 0 {\n"
+        "                raw = unsafe { malloc(c * elem_sz) };\n"
+        "            }\n"
+        "            return Self { ptr: raw as *mut T, len: 0, cap: c };\n"
+        "        }\n"
+        "\n"
+        "        pub fn push(self: &mut Self, val: T) {\n"
+        "            unsafe { self.ptr.add(self.len).write(val); }\n"
+        "            self.len = self.len + 1;\n"
+        "        }\n"
+        "\n"
+        "        pub fn pop(self: &mut Self) -> Option<T> {\n"
+        "            if self.len == 0 {\n"
+        "                return None;\n"
+        "            }\n"
+        "            self.len = self.len - 1;\n"
+        "            let v: T = unsafe { self.ptr.add(self.len).read() };\n"
+        "            return Some(v);\n"
+        "        }\n"
+        "\n"
+        "        pub fn drop(self: &mut Self) {\n"
+        "            var i: usize = 0;\n"
+        "            while i < self.len {\n"
+        "                unsafe { self.ptr.add(i).drop_in_place(); }\n"
+        "                i = i + 1;\n"
+        "            }\n"
+        "            let raw: *mut u8 = self.ptr as *mut u8;\n"
+        "            if (raw as usize) != 0 {\n"
+        "                unsafe { free(raw); }\n"
+        "            }\n"
+        "        }\n"
+        "    };\n"
+        "}\n"
+        "\n"
+        "fn main() -> i32 {\n"
+        "    var total: i32 = 0;\n"
+        "    {\n"
+        "        let VRes = Vec(Res);\n"
+        "        var vr: Vec(Res) = VRes::with_capacity(4);\n"
+        "        vr.push(Res { id: 1 });\n"
+        "        vr.push(Res { id: 2 });\n"
+        "        vr.push(Res { id: 3 });\n"
+        "        if let Some(popped) = vr.pop() {\n"
+        "            total = total + popped.id;\n"
+        "        }\n"
+        "        // vr drops remaining [1, 2] -> drop:1, drop:2\n"
+        "    }\n"
+        "    // Also test Copy Vec(i32) and ZST Vec(())\n"
+        "    let VInt = Vec(i32);\n"
+        "    var vi: Vec(i32) = VInt::with_capacity(4);\n"
+        "    vi.push(19);\n"
+        "    vi.push(20);\n"
+        "    if let Some(a) = vi.pop() { total = total + a; }\n"
+        "    if let Some(b) = vi.pop() { total = total + b; }\n"
+        "    let VUnit = Vec(());\n"
+        "    var vu: Vec(()) = VUnit::with_capacity(2);\n"
+        "    vu.push(());\n"
+        "    let _u: Option<()> = vu.pop();\n"
+        "    // Test drop_in_place on heap Option<Res> (Some(4) and None)\n"
+        "    let osz: usize = comptime { Option<Res>.size() } as usize;\n"
+        "    let opt_raw: *mut u8 = unsafe { malloc(osz * 2) };\n"
+        "    let opt_ptr: *mut Option<Res> = opt_raw as *mut Option<Res>;\n"
+        "    unsafe {\n"
+        "        opt_ptr.write(Some(Res { id: 4 }));\n"
+        "        opt_ptr.add(1).write(None);\n"
+        "        opt_ptr.drop_in_place();\n"
+        "        opt_ptr.add(1).drop_in_place();\n"
+        "        free(opt_raw);\n"
+        "    }\n"
+        "    // Conditional write drops only when not moved\n"
+        "    let r5 = Res { id: 5 };\n"
+        "    if false {\n"
+        "        let dummy: *mut Res = (0 as usize) as *mut Res;\n"
+        "        unsafe { dummy.write(r5); }\n"
+        "    }\n"
+        "    return total;\n"
+        "}\n";
+
+    ASSERT_TRUE(write_text_file(src_path, src));
+
+    const char *argv[] = {get_ward_bin(), "run", src_path, NULL};
+    char out_buf[1024];
+    char err_buf[2048];
+    int rc = run_process_capture(argv, out_buf, sizeof(out_buf), err_buf,
+                                 sizeof(err_buf));
+    if (rc != 42) {
+        fprintf(stderr, "vec_non_copy failed (rc=%d):\nout:%s\nerr:%s\n", rc,
+                out_buf, err_buf);
+    }
+    ASSERT_EQ_INT(rc, 42);
+    ASSERT_STREQ(out_buf,
+                 "drop:3\n"
+                 "drop:1\n"
+                 "drop:2\n"
+                 "drop:4\n"
+                 "drop:5\n");
+
+    (void)unlink(src_path);
+    (void)rmdir(dir);
+}
+
 int main(void) {
     RUN_TEST(test_e2e_v02_step4_unsafe_malloc_ptr_arith_and_raw_slice);
     RUN_TEST(test_e2e_v02_step4_should_fail_raw_deref_and_ffi_outside_unsafe);
+    RUN_TEST(test_e2e_v02_step4_generic_vec_non_copy_ptr_read_write_drop_in_place);
     return TEST_REPORT("v02_step4_e2e");
 }

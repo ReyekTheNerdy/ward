@@ -27,6 +27,11 @@ typedef SymId (*ComptimeSpecializeFn)(void *user_data, CtCtx *ctx,
                                       size_t comptime_arg_count,
                                       Span call_span);
 
+typedef SymId (*ComptimeSpecializeMethodFn)(
+    void *user_data, CtCtx *ctx, SymId target_struct, const AstItem *impl_item,
+    const AstItem *method_template, const CtVal *comptime_args,
+    size_t comptime_arg_count, Span call_span);
+
 /* Evaluate comptime blocks, comptime asserts, type calls, and comptime if
  * dead-branch pruning on `ast`, returning a rewritten AstModule ready for
  * Sema. */
@@ -46,6 +51,13 @@ AstModule *comptime_eval_module_ex(AstModule *ast, Arena *arena,
                                    ComptimeSpecializeFn mono_cb,
                                    void *mono_user);
 
+AstModule *comptime_eval_module_full(AstModule *ast, Arena *arena,
+                                     Interner *interner, DiagBag *diags,
+                                     const ComptimeConfig *config,
+                                     ComptimeSpecializeFn mono_cb,
+                                     ComptimeSpecializeMethodFn mono_method_cb,
+                                     void *mono_user);
+
 /* Helpers exposed for the monomorphization pass (`src/mono.c`). */
 bool ct_val_arrays_equal(const CtVal *a, const CtVal *b, size_t count);
 CtVal *ct_val_clone_array(Arena *arena, const CtVal *vals, size_t count);
@@ -55,5 +67,11 @@ void ct_ctx_expand_specialized_fn(CtCtx *ctx, AstItem *spec_fn,
                                   const AstItem *fn_template,
                                   const CtVal *comptime_args,
                                   size_t comptime_arg_count);
+void ct_ctx_expand_specialized_method(CtCtx *ctx, SymId target_struct,
+                                      const AstItem *impl_item,
+                                      AstItem *spec_method,
+                                      const AstItem *method_template,
+                                      const CtVal *comptime_args,
+                                      size_t comptime_arg_count);
 
 #endif /* WARD_COMPTIME_H */

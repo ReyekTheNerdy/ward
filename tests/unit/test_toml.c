@@ -204,6 +204,133 @@ TEST(test_manifest_missing_scroll_name_should_fail) {
     fx_free(&fx);
 }
 
+TEST(test_manifest_virtual_workspace) {
+    TomlFixture fx;
+    fx_init(&fx,
+            "[workspace]\n"
+            "members = [\n"
+            "    \"libs/math\",\n"
+            "    \"apps/cli\",\n"
+            "]\n");
+
+    ScrollManifest *m =
+        scroll_manifest_parse(fx.fid, &fx.sm, "/work/ws", &fx.arena, &fx.diags);
+    ASSERT_NOT_NULL(m);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_TRUE(m->is_workspace);
+    ASSERT_FALSE(m->has_scroll);
+    ASSERT_NULL(m->name);
+    ASSERT_NULL(m->entry);
+    ASSERT_EQ_SIZE(m->workspace_member_count, 2);
+    ASSERT_STREQ(m->workspace_members[0], "/work/ws/libs/math");
+    ASSERT_STREQ(m->workspace_members[1], "/work/ws/apps/cli");
+    fx_free(&fx);
+}
+
+TEST(test_manifest_hybrid_scroll_and_workspace) {
+    TomlFixture fx;
+    fx_init(&fx,
+            "[scroll]\n"
+            "name = \"root_app\"\n"
+            "version = \"0.2.0\"\n"
+            "\n"
+            "[workspace]\n"
+            "members = [\"sub_a\", \"sub_b\"]\n");
+
+    ScrollManifest *m =
+        scroll_manifest_parse(fx.fid, &fx.sm, "/work/ws", &fx.arena, &fx.diags);
+    ASSERT_NOT_NULL(m);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_TRUE(m->has_scroll);
+    ASSERT_TRUE(m->is_workspace);
+    ASSERT_STREQ(m->name, "root_app");
+    ASSERT_STREQ(m->version, "0.2.0");
+    ASSERT_EQ_SIZE(m->workspace_member_count, 2);
+    ASSERT_STREQ(m->workspace_members[0], "/work/ws/sub_a");
+    ASSERT_STREQ(m->workspace_members[1], "/work/ws/sub_b");
+    fx_free(&fx);
+}
+
+TEST(test_manifest_workspace_validation_errors) {
+    /* Missing `members` in [workspace] */
+    {
+        TomlFixture fx;
+        fx_init(&fx, "[workspace]\n");
+        ScrollManifest *m = scroll_manifest_parse(fx.fid, &fx.sm, "/work/ws",
+                                                  &fx.arena, &fx.diags);
+        ASSERT_NULL(m);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0602");
+        fx_free(&fx);
+    }
+
+    /* Non-array `members` */
+    {
+        TomlFixture fx;
+        fx_init(&fx, "[workspace]\nmembers = \"app\"\n");
+        ScrollManifest *m = scroll_manifest_parse(fx.fid, &fx.sm, "/work/ws",
+                                                  &fx.arena, &fx.diags);
+        ASSERT_NULL(m);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0602");
+        fx_free(&fx);
+    }
+
+    /* Non-string element in `members` */
+    {
+        TomlFixture fx;
+        fx_init(&fx, "[workspace]\nmembers = [\"app\", 42]\n");
+        ScrollManifest *m = scroll_manifest_parse(fx.fid, &fx.sm, "/work/ws",
+                                                  &fx.arena, &fx.diags);
+        ASSERT_NULL(m);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0602");
+        fx_free(&fx);
+    }
+
+    /* Empty string element in `members` */
+    {
+        TomlFixture fx;
+        fx_init(&fx, "[workspace]\nmembers = [\"\"]\n");
+        ScrollManifest *m = scroll_manifest_parse(fx.fid, &fx.sm, "/work/ws",
+                                                  &fx.arena, &fx.diags);
+        ASSERT_NULL(m);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0602");
+        fx_free(&fx);
+    }
+
+    /* Virtual workspace with package-only [dependencies] */
+    {
+        TomlFixture fx;
+        fx_init(&fx,
+                "[workspace]\n"
+                "members = [\"app\"]\n"
+                "[dependencies]\n"
+                "foo = { path = \"../foo\" }\n");
+        ScrollManifest *m = scroll_manifest_parse(fx.fid, &fx.sm, "/work/ws",
+                                                  &fx.arena, &fx.diags);
+        ASSERT_NULL(m);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0602");
+        fx_free(&fx);
+    }
+
+    /* Empty `members = []` is allowed */
+    {
+        TomlFixture fx;
+        fx_init(&fx, "[workspace]\nmembers = []\n");
+        ScrollManifest *m = scroll_manifest_parse(fx.fid, &fx.sm, "/work/ws",
+                                                  &fx.arena, &fx.diags);
+        ASSERT_NOT_NULL(m);
+        ASSERT_FALSE(diag_has_errors(&fx.diags));
+        ASSERT_TRUE(m->is_workspace);
+        ASSERT_FALSE(m->has_scroll);
+        ASSERT_EQ_SIZE(m->workspace_member_count, 0);
+        fx_free(&fx);
+    }
+}
+
 TEST(test_comptime_config_feature_switching) {
     const char *src =
         "fn compute() -> i32 {\n"
@@ -288,6 +415,9 @@ int main(void) {
     RUN_TEST(test_toml_malformed_diagnostics);
     RUN_TEST(test_manifest_scroll_deps_features_and_c_deps);
     RUN_TEST(test_manifest_missing_scroll_name_should_fail);
+    RUN_TEST(test_manifest_virtual_workspace);
+    RUN_TEST(test_manifest_hybrid_scroll_and_workspace);
+    RUN_TEST(test_manifest_workspace_validation_errors);
     RUN_TEST(test_comptime_config_feature_switching);
     return TEST_REPORT("toml");
 }

@@ -1,6 +1,6 @@
 # Ward Documentation
 
-This directory contains the reference documentation for **Ward v0.1**, split into three focused documents matching the compiler's boundaries.
+This directory contains the reference documentation for **Ward v0.2**, split into three focused documents matching the compiler's boundaries.
 
 ## Reference Documents
 

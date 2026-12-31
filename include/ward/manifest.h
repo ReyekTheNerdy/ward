@@ -31,9 +31,14 @@ typedef struct ScrollCDep {
 
 typedef struct ScrollManifest {
     const char *dir;     /* directory containing scroll.toml */
-    const char *name;    /* [scroll] name */
+    bool has_scroll;     /* true when [scroll] is present */
+    const char *name;    /* [scroll] name (NULL for virtual workspace) */
     const char *version; /* [scroll] version (default "0.1.0") */
     const char *entry;   /* resolved path to entry .wd file */
+
+    bool is_workspace;              /* true when [workspace] is present */
+    const char **workspace_members; /* resolved paths to member directories */
+    size_t workspace_member_count;
 
     ScrollDep *deps;
     size_t dep_count;

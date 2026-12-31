@@ -50,6 +50,9 @@ typedef struct SemaCtx {
     SymId sym_sub;
     SymId sym_as_slice;
     SymId sym_as_mut_slice;
+    SymId sym_read;
+    SymId sym_write;
+    SymId sym_drop_in_place;
     SymId sym_lt_static;
 
     TypeId cur_self_type;
@@ -134,6 +137,26 @@ static void scan_ast_type_lifetimes(const SemaCtx *ctx, const AstType *ty,
         if (name == ctx->sym_option || name == ctx->sym_result) {
             for (size_t i = 0; i < ty->as.named.type_arg_count; i++) {
                 scan_ast_type_lifetimes(ctx, ty->as.named.type_args[i], out);
+            }
+            return;
+        }
+        if (name == ctx->sym_self_type && ctx->cur_self_type != TYPE_ERROR) {
+            const Type *st = sema_get_type(ctx->mod, ctx->cur_self_type);
+            if (st != NULL && st->kind == TY_STRUCT) {
+                const SemaStruct *s = sema_get_struct(ctx->mod, st->def_id);
+                if (s != NULL && s->lifetime_param_count > 0) {
+                    out->has_ref = true;
+                    if (ctx->cur_outer_lifetime_count > 0) {
+                        for (size_t k = 0; k < ctx->cur_outer_lifetime_count;
+                             k++) {
+                            lt_scan_add(out, ctx->cur_outer_lifetimes[k]);
+                        }
+                    } else {
+                        for (size_t k = 0; k < s->lifetime_param_count; k++) {
+                            lt_scan_add(out, s->lifetime_params[k]);
+                        }
+                    }
+                }
             }
             return;
         }
@@ -1506,15 +1529,66 @@ static TypeId check_call(SemaCtx *ctx, const AstExpr *expr, TypeId expected) {
             }
         }
 
-        /* Built-in raw pointer methods: .add(n), .sub(n), .as_slice(len), .as_mut_slice(len) */
+        /* Built-in raw pointer methods:
+         *   .add(n), .sub(n), .as_slice(len), .as_mut_slice(len),
+         *   .read(), .write(val), .drop_in_place() */
         if (bt->kind == TY_PTR &&
             (mname == ctx->sym_add || mname == ctx->sym_sub ||
-             mname == ctx->sym_as_slice || mname == ctx->sym_as_mut_slice)) {
+             mname == ctx->sym_as_slice || mname == ctx->sym_as_mut_slice ||
+             mname == ctx->sym_read || mname == ctx->sym_write ||
+             mname == ctx->sym_drop_in_place)) {
             if (ctx->unsafe_depth == 0) {
                 diag_error(ctx->diags, "E0304", expr->span,
                            "raw pointer operation '%s' requires unsafe block "
                            "or function",
                            interner_cstr(ctx->interner, mname));
+            }
+            if (mname == ctx->sym_read || mname == ctx->sym_drop_in_place) {
+                if (expr->as.call.arg_count != 0) {
+                    diag_error(ctx->diags, "E0306", expr->span,
+                               "pointer method '%s' expects 0 arguments, "
+                               "found %zu",
+                               interner_cstr(ctx->interner, mname),
+                               expr->as.call.arg_count);
+                    expr_map_put(ctx->mod, expr, TYPE_ERROR, 0, 0);
+                    return TYPE_ERROR;
+                }
+                if (mname == ctx->sym_drop_in_place && !bt->ptr_is_mut) {
+                    diag_error(ctx->diags, "E0305", base->span,
+                               "cannot call drop_in_place() on '*const' "
+                               "pointer");
+                    expr_map_put(ctx->mod, expr, TYPE_ERROR, 0, 0);
+                    return TYPE_ERROR;
+                }
+                uint32_t op_code = (mname == ctx->sym_read) ? 4 : 6;
+                TypeId ret_ty =
+                    (mname == ctx->sym_read) ? bt->ptr_pointee : TYPE_UNIT;
+                expr_map_put_ex(ctx->mod, expr, ret_ty, 0, op_code, 16, false);
+                return ret_ty;
+            }
+            if (mname == ctx->sym_write) {
+                if (!bt->ptr_is_mut) {
+                    diag_error(ctx->diags, "E0305", base->span,
+                               "cannot call write() on '*const' pointer");
+                    expr_map_put(ctx->mod, expr, TYPE_ERROR, 0, 0);
+                    return TYPE_ERROR;
+                }
+                if (expr->as.call.arg_count != 1) {
+                    diag_error(ctx->diags, "E0306", expr->span,
+                               "pointer method 'write' expects 1 argument, "
+                               "found %zu",
+                               expr->as.call.arg_count);
+                    expr_map_put(ctx->mod, expr, TYPE_ERROR, 0, 0);
+                    return TYPE_ERROR;
+                }
+                TypeId val_ty =
+                    check_expr(ctx, expr->as.call.args[0], bt->ptr_pointee);
+                if (val_ty != TYPE_ERROR && val_ty != bt->ptr_pointee) {
+                    report_type_mismatch(ctx, expr->as.call.args[0]->span,
+                                         bt->ptr_pointee, val_ty);
+                }
+                expr_map_put_ex(ctx->mod, expr, TYPE_UNIT, 0, 5, 16, false);
+                return TYPE_UNIT;
             }
             if (expr->as.call.arg_count != 1) {
                 diag_error(ctx->diags, "E0306", expr->span,
@@ -3512,6 +3586,9 @@ SemaModule *sema_check_module(const AstModule *mod, Arena *arena,
     ctx.sym_sub = interner_intern_cstr(interner, "sub");
     ctx.sym_as_slice = interner_intern_cstr(interner, "as_slice");
     ctx.sym_as_mut_slice = interner_intern_cstr(interner, "as_mut_slice");
+    ctx.sym_read = interner_intern_cstr(interner, "read");
+    ctx.sym_write = interner_intern_cstr(interner, "write");
+    ctx.sym_drop_in_place = interner_intern_cstr(interner, "drop_in_place");
     ctx.sym_lt_static = interner_intern_cstr(interner, "'static");
     ctx.cur_self_type = TYPE_ERROR;
 

@@ -127,6 +127,11 @@ TEST(test_comptime_constant_folding_and_fn_calls) {
                 "    return x;\n"
                 "}\n");
 
+    if (diag_has_errors(&fx.diags)) {
+        char dbuf[4096];
+        diag_format_all(&fx.sm, &fx.diags, dbuf, sizeof(dbuf));
+        fprintf(stderr, "reflection test diagnostics:\n%s\n", dbuf);
+    }
     ASSERT_FALSE(diag_has_errors(&fx.diags));
     ASSERT_TRUE(fx.ok);
 
@@ -192,6 +197,11 @@ TEST(test_comptime_if_dead_branch_pruning) {
                 "    return out;\n"
                 "}\n");
 
+    if (diag_has_errors(&fx.diags)) {
+        char dbuf[4096];
+        diag_format_all(&fx.sm, &fx.diags, dbuf, sizeof(dbuf));
+        fprintf(stderr, "reflection test diagnostics:\n%s\n", dbuf);
+    }
     ASSERT_FALSE(diag_has_errors(&fx.diags));
     ASSERT_TRUE(fx.ok);
 
@@ -215,6 +225,11 @@ TEST(test_comptime_boundary_shared_ref_rodata_promotion) {
                 "    return *p;\n"
                 "}\n");
 
+    if (diag_has_errors(&fx.diags)) {
+        char dbuf[4096];
+        diag_format_all(&fx.sm, &fx.diags, dbuf, sizeof(dbuf));
+        fprintf(stderr, "reflection test diagnostics:\n%s\n", dbuf);
+    }
     ASSERT_FALSE(diag_has_errors(&fx.diags));
     ASSERT_TRUE(fx.ok);
 
@@ -284,6 +299,11 @@ TEST(test_comptime_type_identity_memoization_and_anon_struct) {
                 "    return sum_pair(p);\n"
                 "}\n");
 
+    if (diag_has_errors(&fx.diags)) {
+        char dbuf[4096];
+        diag_format_all(&fx.sm, &fx.diags, dbuf, sizeof(dbuf));
+        fprintf(stderr, "reflection test diagnostics:\n%s\n", dbuf);
+    }
     ASSERT_FALSE(diag_has_errors(&fx.diags));
     ASSERT_TRUE(fx.ok);
 
@@ -323,6 +343,11 @@ TEST(test_comptime_reflection_intrinsics) {
         "    return sz;\n" /* 8 + 32 + 2 = 42 */
         "}\n");
 
+    if (diag_has_errors(&fx.diags)) {
+        char dbuf[4096];
+        diag_format_all(&fx.sm, &fx.diags, dbuf, sizeof(dbuf));
+        fprintf(stderr, "reflection test diagnostics:\n%s\n", dbuf);
+    }
     ASSERT_FALSE(diag_has_errors(&fx.diags));
     ASSERT_TRUE(fx.ok);
 
@@ -376,6 +401,11 @@ TEST(test_comptime_v02_bitwise_casts_const_static_and_codegen_exec) {
         "}\n");
 
     ASSERT_TRUE(fx.ok);
+    if (diag_has_errors(&fx.diags)) {
+        char dbuf[4096];
+        diag_format_all(&fx.sm, &fx.diags, dbuf, sizeof(dbuf));
+        fprintf(stderr, "reflection test diagnostics:\n%s\n", dbuf);
+    }
     ASSERT_FALSE(diag_has_errors(&fx.diags));
     ASSERT_NOT_NULL(fx.mir);
 
@@ -390,6 +420,157 @@ TEST(test_comptime_v02_bitwise_casts_const_static_and_codegen_exec) {
     fixture_free(&fx);
 }
 
+TEST(test_comptime_align_and_result_reflection) {
+    ComptimeFixture fx;
+    fixture_run(
+        &fx,
+        "struct Plain { a: u8, b: i64 }\n"
+        "fn main() -> i32 {\n"
+        "    comptime assert(().align() == 1, \"unit align\");\n"
+        "    comptime assert(u8.align() == 1, \"u8 align\");\n"
+        "    comptime assert(bool.align() == 1, \"bool align\");\n"
+        "    comptime assert(i32.align() == 4, \"i32 align\");\n"
+        "    comptime assert(u32.align() == 4, \"u32 align\");\n"
+        "    comptime assert(i64.align() == 8, \"i64 align\");\n"
+        "    comptime assert(u64.align() == 8, \"u64 align\");\n"
+        "    comptime assert(Plain.align() == 8, \"Plain align\");\n"
+        "    comptime assert([i32; 3].align() == 4, \"array align\");\n"
+        "    comptime assert(Option<i64>.align() == 8, \"Option<i64> align\");\n"
+        "    comptime assert(Option<()>.align() == 1, \"Option<()> align\");\n"
+        "    comptime assert(Result<u8, i32>.align() == 4, \"Result align\");\n"
+        "    comptime assert(Result<(), ()>.align() == 1, \"Result ZST align\");\n"
+        "    comptime assert(usize.align() == usize.size(), \"usize align\");\n"
+        "    comptime assert(!i32.is_result(), \"i32 !is_result\");\n"
+        "    comptime assert(!Option<i32>.is_result(), \"Option !is_result\");\n"
+        "    comptime assert(Result<i32, u8>.is_result(), \"Result is_result\");\n"
+        "    comptime assert(Result<i32, u8>.ok_type() == i32, \"ok_type\");\n"
+        "    comptime assert(Result<i32, u8>.err_type() == u8, \"err_type\");\n"
+        "    let v: i32 = comptime { Plain.align() + Result<u8, i32>.align() + i64.align() + 22 };\n"
+        "    return v;\n" /* 8 + 4 + 8 + 22 = 42 */
+        "}\n");
+
+    if (diag_has_errors(&fx.diags)) {
+        char dbuf[4096];
+        diag_format_all(&fx.sm, &fx.diags, dbuf, sizeof(dbuf));
+        fprintf(stderr, "align/result reflection diagnostics:\n%s\n", dbuf);
+    }
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_TRUE(fx.ok);
+
+    char c_buf[16384];
+    ASSERT_EQ_INT(compile_and_exec_mir(fx.mir, c_buf, sizeof(c_buf)), 42);
+    fixture_free(&fx);
+}
+
+TEST(test_comptime_needs_drop_and_is_copy_reflection) {
+    ComptimeFixture fx;
+    fixture_run(
+        &fx,
+        "struct Plain { a: u8, b: i64 }\n"
+        "struct Res { id: i32 }\n"
+        "impl Res {\n"
+        "    fn drop(self: &mut Self) {}\n"
+        "}\n"
+        "struct WrapRes { r: Res }\n"
+        "struct MutHolder<'a> { p: &'a mut i32 }\n"
+        "enum ERes { Have(Res), Empty }\n"
+        "enum EPlain { Num(i32), Empty }\n"
+        "fn Boxed(comptime T: type) -> type {\n"
+        "    return struct {\n"
+        "        val: T,\n"
+        "        fn drop(self: &mut Self) {}\n"
+        "    };\n"
+        "}\n"
+        "fn PairNoDrop(comptime T: type) -> type {\n"
+        "    return struct { a: T, b: T };\n"
+        "}\n"
+        "fn drop_tag(comptime T: type) -> i32 {\n"
+        "    comptime if T.needs_drop() {\n"
+        "        return 20;\n"
+        "    } else {\n"
+        "        return 2;\n"
+        "    }\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    comptime assert(!i32.needs_drop(), \"i32 !needs_drop\");\n"
+        "    comptime assert(i32.is_copy(), \"i32 is_copy\");\n"
+        "    comptime assert(!(&i32).needs_drop(), \"&i32 !needs_drop\");\n"
+        "    comptime assert((&i32).is_copy(), \"&i32 is_copy\");\n"
+        "    comptime assert(!(&mut i32).needs_drop(), \"&mut i32 !needs_drop\");\n"
+        "    comptime assert(!(&mut i32).is_copy(), \"&mut i32 !is_copy\");\n"
+        "    comptime assert(!Option<&mut i32>.needs_drop(), \"Option<&mut> !needs_drop\");\n"
+        "    comptime assert(!Option<&mut i32>.is_copy(), \"Option<&mut> !is_copy\");\n"
+        "    comptime assert(!Plain.needs_drop(), \"Plain !needs_drop\");\n"
+        "    comptime assert(Plain.is_copy(), \"Plain is_copy\");\n"
+        "    comptime assert(Res.needs_drop(), \"Res needs_drop\");\n"
+        "    comptime assert(!Res.is_copy(), \"Res !is_copy\");\n"
+        "    comptime assert(WrapRes.needs_drop(), \"WrapRes needs_drop\");\n"
+        "    comptime assert(!WrapRes.is_copy(), \"WrapRes !is_copy\");\n"
+        "    comptime assert(!MutHolder.needs_drop(), \"MutHolder !needs_drop\");\n"
+        "    comptime assert(!MutHolder.is_copy(), \"MutHolder !is_copy\");\n"
+        "    comptime assert(ERes.needs_drop(), \"ERes needs_drop\");\n"
+        "    comptime assert(!ERes.is_copy(), \"ERes !is_copy\");\n"
+        "    comptime assert(!EPlain.needs_drop(), \"EPlain !needs_drop\");\n"
+        "    comptime assert(EPlain.is_copy(), \"EPlain is_copy\");\n"
+        "    comptime assert(Option<Res>.needs_drop(), \"Option<Res> needs_drop\");\n"
+        "    comptime assert(Result<i32, Res>.needs_drop(), \"Result<i32, Res> needs_drop\");\n"
+        "    comptime assert([Res; 2].needs_drop(), \"[Res; 2] needs_drop\");\n"
+        "    comptime assert(![i32; 2].needs_drop(), \"[i32; 2] !needs_drop\");\n"
+        "    comptime assert([i32; 2].is_copy(), \"[i32; 2] is_copy\");\n"
+        "    comptime assert(Boxed(i32).needs_drop(), \"Boxed(i32) needs_drop\");\n"
+        "    comptime assert(!Boxed(i32).is_copy(), \"Boxed(i32) !is_copy\");\n"
+        "    comptime assert(!PairNoDrop(i32).needs_drop(), \"PairNoDrop(i32) !needs_drop\");\n"
+        "    comptime assert(PairNoDrop(i32).is_copy(), \"PairNoDrop(i32) is_copy\");\n"
+        "    comptime assert(PairNoDrop(Res).needs_drop(), \"PairNoDrop(Res) needs_drop\");\n"
+        "    comptime assert(!PairNoDrop(Res).is_copy(), \"PairNoDrop(Res) !is_copy\");\n"
+        "    let a: i32 = comptime { drop_tag(Res) };\n"
+        "    let b: i32 = comptime { drop_tag(Boxed(i32)) };\n"
+        "    let c: i32 = comptime { drop_tag(i32) };\n"
+        "    return a + b + c;\n" /* 20 + 20 + 2 = 42 */
+        "}\n");
+
+    if (diag_has_errors(&fx.diags)) {
+        char dbuf[4096];
+        diag_format_all(&fx.sm, &fx.diags, dbuf, sizeof(dbuf));
+        fprintf(stderr, "needs_drop/is_copy reflection diagnostics:\n%s\n", dbuf);
+    }
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_TRUE(fx.ok);
+
+    char c_buf[16384];
+    ASSERT_EQ_INT(compile_and_exec_mir(fx.mir, c_buf, sizeof(c_buf)), 42);
+    fixture_free(&fx);
+}
+
+TEST(test_comptime_should_fail_ok_err_type_on_non_result) {
+    {
+        ComptimeFixture fx;
+        fixture_run(&fx,
+                    "fn main() -> i32 {\n"
+                    "    comptime { let _t = i32.ok_type(); }\n"
+                    "    return 0;\n"
+                    "}\n");
+        ASSERT_FALSE(fx.ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0504");
+        ASSERT_STR_CONTAINS(fx.diags.items[0].message, "Result<T, E>");
+        fixture_free(&fx);
+    }
+    {
+        ComptimeFixture fx;
+        fixture_run(&fx,
+                    "fn main() -> i32 {\n"
+                    "    comptime { let _t = Option<i32>.err_type(); }\n"
+                    "    return 0;\n"
+                    "}\n");
+        ASSERT_FALSE(fx.ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0504");
+        ASSERT_STR_CONTAINS(fx.diags.items[0].message, "Result<T, E>");
+        fixture_free(&fx);
+    }
+}
+
 int main(void) {
     RUN_TEST(test_comptime_constant_folding_and_fn_calls);
     RUN_TEST(test_comptime_assert_pass_and_fail_with_exact_span);
@@ -401,5 +582,8 @@ int main(void) {
     RUN_TEST(test_comptime_reflection_intrinsics);
     RUN_TEST(test_comptime_should_fail_unwrap_non_option_type);
     RUN_TEST(test_comptime_v02_bitwise_casts_const_static_and_codegen_exec);
+    RUN_TEST(test_comptime_align_and_result_reflection);
+    RUN_TEST(test_comptime_needs_drop_and_is_copy_reflection);
+    RUN_TEST(test_comptime_should_fail_ok_err_type_on_non_result);
     return TEST_REPORT("comptime");
 }

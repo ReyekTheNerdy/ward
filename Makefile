@@ -1,5 +1,5 @@
 CC ?= cc
-VERSION ?= 0.1.0
+VERSION ?= 0.2.0
 
 # Optional cross-compilation target name (e.g. TARGET=x86_64-w64-mingw32,
 # TARGET=aarch64-linux-musl, TARGET=aarch64-macos). When set, build artifacts
@@ -72,7 +72,7 @@ DEPS := $(LIB_OBJS:.o=.d) $(MAIN_OBJ:.o=.d) \
         $(LIB_SAN_OBJS:.o=.d) $(MAIN_SAN_OBJ:.o=.d) \
         $(UNIT_BINS:=.d) $(E2E_BINS:=.d)
 
-BASE_CFLAGS  := $(STD_FLAGS) $(WARN_FLAGS) $(PLATFORM_FLAGS) $(INC_FLAGS) $(DEP_FLAGS) $(EXTRA_CFLAGS)
+BASE_CFLAGS  := $(STD_FLAGS) $(WARN_FLAGS) $(PLATFORM_FLAGS) $(INC_FLAGS) $(DEP_FLAGS) -DWARD_VERSION=\"$(VERSION)\" $(EXTRA_CFLAGS)
 TEST_CFLAGS  := $(BASE_CFLAGS) $(SAN_FLAGS) -Itests
 
 .PHONY: all build test test-unit test-e2e dist clean

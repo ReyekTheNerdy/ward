@@ -193,6 +193,10 @@ static void move_transfer_rvalue(const MirModule *mir, const MirFn *fn,
         move_transfer_operand(mir, fn, st, local_count,
                               &rv->as.slice_from_raw.len, span, diags);
         break;
+    case MIR_RVAL_PTR_READ:
+        move_transfer_operand(mir, fn, st, local_count, &rv->as.ptr_read.ptr,
+                              span, diags);
+        break;
     }
 }
 
@@ -207,6 +211,16 @@ static void move_transfer_stmt(const MirModule *mir, const MirFn *fn,
         }
         break;
     case MIR_STMT_SCOPE_DROP:
+        break;
+    case MIR_STMT_PTR_WRITE:
+        move_transfer_operand(mir, fn, st, local_count, &stmt->ptr_write.ptr,
+                              stmt->span, diags);
+        move_transfer_operand(mir, fn, st, local_count, &stmt->ptr_write.val,
+                              stmt->span, diags);
+        break;
+    case MIR_STMT_DROP_IN_PLACE:
+        move_transfer_operand(mir, fn, st, local_count,
+                              &stmt->drop_in_place.ptr, stmt->span, diags);
         break;
     case MIR_STMT_ASSIGN:
         move_transfer_rvalue(mir, fn, st, local_count, &stmt->rhs, stmt->span,
@@ -513,6 +527,22 @@ static void loan_transfer_stmt(const MirModule *mir, const MirFn *fn,
         return;
     case MIR_STMT_SCOPE_DROP:
         return;
+    case MIR_STMT_PTR_WRITE:
+        check_operand_loans(mir, fn, loans, L, &stmt->ptr_write.ptr, stmt->span,
+                            diags);
+        check_operand_loans(mir, fn, loans, L, &stmt->ptr_write.val, stmt->span,
+                            diags);
+        release_consumed_operand(loans, L, has_storage_dead,
+                                 &stmt->ptr_write.ptr, UINT32_MAX);
+        release_consumed_operand(loans, L, has_storage_dead,
+                                 &stmt->ptr_write.val, UINT32_MAX);
+        return;
+    case MIR_STMT_DROP_IN_PLACE:
+        check_operand_loans(mir, fn, loans, L, &stmt->drop_in_place.ptr,
+                            stmt->span, diags);
+        release_consumed_operand(loans, L, has_storage_dead,
+                                 &stmt->drop_in_place.ptr, UINT32_MAX);
+        return;
     case MIR_STMT_ASSIGN:
         break;
     }
@@ -692,6 +722,10 @@ static void loan_transfer_stmt(const MirModule *mir, const MirFn *fn,
         check_operand_loans(mir, fn, loans, L, &rv->as.slice_from_raw.len,
                             stmt->span, diags);
         break;
+    case MIR_RVAL_PTR_READ:
+        check_operand_loans(mir, fn, loans, L, &rv->as.ptr_read.ptr, stmt->span,
+                            diags);
+        break;
     case MIR_RVAL_AGGREGATE:
         for (size_t i = 0; i < rv->as.aggregate.field_count; i++) {
             const MirOperand *fop = &rv->as.aggregate.fields[i];
@@ -868,6 +902,10 @@ static void loan_transfer_stmt(const MirModule *mir, const MirFn *fn,
                                  &rv->as.slice_from_raw.ptr, keep);
         release_consumed_operand(loans, L, has_storage_dead,
                                  &rv->as.slice_from_raw.len, keep);
+        break;
+    case MIR_RVAL_PTR_READ:
+        release_consumed_operand(loans, L, has_storage_dead,
+                                 &rv->as.ptr_read.ptr, keep);
         break;
     case MIR_RVAL_AGGREGATE:
         for (size_t i = 0; i < rv->as.aggregate.field_count; i++) {

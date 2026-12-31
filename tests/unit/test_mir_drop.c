@@ -3,6 +3,7 @@
 #include "test_harness.h"
 #include "ward/arena.h"
 #include "ward/ast.h"
+#include "ward/borrowck.h"
 #include "ward/codegen_c.h"
 #include "ward/diag.h"
 #include "ward/driver.h"
@@ -280,6 +281,158 @@ TEST(test_drop_loop_break_and_continue_cleanup_golden) {
     fixture_free(&fx);
 }
 
+static void fixture_run_with_borrowck(DropFixture *fx, const char *src) {
+    arena_init(&fx->arena, 0);
+    interner_init(&fx->interner, &fx->arena, 64);
+    source_map_init(&fx->sm, &fx->arena);
+    diag_bag_init(&fx->diags, &fx->arena);
+
+    FileId fid = source_map_add(&fx->sm, "drop.wd", src, strlen(src));
+    Parser parser;
+    parser_init(&parser, fid, &fx->sm, &fx->arena, &fx->interner, &fx->diags);
+    AstModule *ast = parser_parse_module(&parser);
+    fx->sema =
+        sema_check_module(ast, &fx->arena, &fx->interner, &fx->diags);
+    fx->mir = mir_lower_module(fx->sema, &fx->arena, &fx->interner);
+    if (fx->mir != NULL && !diag_has_errors(&fx->diags)) {
+        (void)borrowck_check_module(fx->mir, &fx->diags);
+        if (!diag_has_errors(&fx->diags)) {
+            mir_drop_elaborate(fx->mir, &fx->interner);
+        }
+    }
+}
+
+TEST(test_ptr_read_write_drop_in_place_and_conditional_move) {
+    DropFixture fx;
+    fixture_run_with_borrowck(
+        &fx,
+        "struct Res { id: i32 }\n"
+        "impl Res {\n"
+        "    fn drop(self: &mut Self) {}\n"
+        "}\n"
+        "fn drop_slot(p: *mut Res) {\n"
+        "    unsafe { p.drop_in_place(); }\n"
+        "}\n"
+        "fn drop_opt_slot(p: *mut Option<Res>) {\n"
+        "    unsafe { p.drop_in_place(); }\n"
+        "}\n"
+        "fn drop_copy_slot(p: *mut i32) {\n"
+        "    unsafe { p.drop_in_place(); }\n"
+        "}\n"
+        "fn cond_write(p: *mut Res, flag: bool) {\n"
+        "    let r = Res { id: 7 };\n"
+        "    if flag {\n"
+        "        unsafe { p.write(r); }\n"
+        "    }\n"
+        "}\n"
+        "fn read_slot(p: *const Res) -> Res {\n"
+        "    return unsafe { p.read() };\n"
+        "}\n");
+
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_NOT_NULL(fx.mir);
+
+    char mir_buf[16384];
+    mir_dump_module(fx.mir, mir_buf, sizeof(mir_buf));
+
+    /* drop_slot has no droppable locals, yet must elaborate drop_in_place */
+    const char *drop_slot_mir = strstr(mir_buf, "fn drop_slot(");
+    ASSERT_NOT_NULL(drop_slot_mir);
+    ASSERT_STR_CONTAINS(drop_slot_mir, "drop((*_1))");
+
+    /* cond_write must emit a drop flag for conditionally moved `r` */
+    const char *cond_mir = strstr(mir_buf, "fn cond_write(");
+    ASSERT_NOT_NULL(cond_mir);
+    ASSERT_STR_CONTAINS(cond_mir, "_drop_r");
+    ASSERT_STR_CONTAINS(cond_mir, "ptr_write(");
+
+    /* read_slot must emit ptr_read without borrowck E0402 */
+    const char *read_mir = strstr(mir_buf, "fn read_slot(");
+    ASSERT_NOT_NULL(read_mir);
+    ASSERT_STR_CONTAINS(read_mir, "ptr_read(");
+
+    /* Verify C11 codegen contains ward_Res__drop(&(*_1)) */
+    char c_buf[16384];
+    codegen_c_module(fx.mir, c_buf, sizeof(c_buf));
+    ASSERT_STR_CONTAINS(c_buf, "ward_Res__drop(&(*_1))");
+
+    fixture_free(&fx);
+}
+
+TEST(test_ptr_read_write_drop_in_place_safety_errors) {
+    /* 1. Calling read/write/drop_in_place outside unsafe -> E0304 */
+    {
+        DropFixture fx;
+        fixture_run(&fx, "fn f(p: *const i32) -> i32 { return p.read(); }\n");
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0304");
+        fixture_free(&fx);
+    }
+    {
+        DropFixture fx;
+        fixture_run(&fx, "fn f(p: *mut i32) { p.write(1); }\n");
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0304");
+        fixture_free(&fx);
+    }
+    {
+        DropFixture fx;
+        fixture_run(&fx, "fn f(p: *mut i32) { p.drop_in_place(); }\n");
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0304");
+        fixture_free(&fx);
+    }
+
+    /* 2. Calling write or drop_in_place on *const T -> E0305 */
+    {
+        DropFixture fx;
+        fixture_run(&fx, "fn f(p: *const i32) { unsafe { p.write(1); } }\n");
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0305");
+        fixture_free(&fx);
+    }
+    {
+        DropFixture fx;
+        fixture_run(&fx, "fn f(p: *const i32) { unsafe { p.drop_in_place(); } }\n");
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0305");
+        fixture_free(&fx);
+    }
+
+    /* 3. Use-after-move after ptr.write(r) on non-Copy type -> E0402 */
+    {
+        DropFixture fx;
+        fixture_run_with_borrowck(&fx,
+                                  "struct Res { id: i32 }\n"
+                                  "impl Res { fn drop(self: &mut Self) {} }\n"
+                                  "fn f(p: *mut Res) -> i32 {\n"
+                                  "    let r = Res { id: 1 };\n"
+                                  "    unsafe { p.write(r); }\n"
+                                  "    return r.id;\n"
+                                  "}\n");
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0402");
+        fixture_free(&fx);
+    }
+
+    /* 4. Moving a borrowed value into ptr.write(r) -> E0404 */
+    {
+        DropFixture fx;
+        fixture_run_with_borrowck(&fx,
+                                  "struct Res { id: i32 }\n"
+                                  "impl Res { fn drop(self: &mut Self) {} }\n"
+                                  "fn f(p: *mut Res) -> i32 {\n"
+                                  "    let r = Res { id: 1 };\n"
+                                  "    let b = &r;\n"
+                                  "    unsafe { p.write(r); }\n"
+                                  "    return b.id;\n"
+                                  "}\n");
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0404");
+        fixture_free(&fx);
+    }
+}
+
 int main(void) {
     RUN_TEST(test_drop_reverse_order_and_move_semantics_mir_and_c);
     RUN_TEST(test_drop_conditional_move_emits_drop_flag_golden);
@@ -287,5 +440,7 @@ int main(void) {
     RUN_TEST(test_drop_result_payloads_and_nested_struct_fields);
     RUN_TEST(test_drop_should_fail_invalid_drop_signatures);
     RUN_TEST(test_drop_loop_break_and_continue_cleanup_golden);
+    RUN_TEST(test_ptr_read_write_drop_in_place_and_conditional_move);
+    RUN_TEST(test_ptr_read_write_drop_in_place_safety_errors);
     return TEST_REPORT("mir_drop");
 }

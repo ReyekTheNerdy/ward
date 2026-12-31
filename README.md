@@ -1,6 +1,6 @@
 # Ward
 
-**Ward** (v0.1) is a systems programming language and bootstrap compiler written in strict **C11** with zero external dependencies beyond libc and a system C11 compiler (`cc`). Ward compiles `.wd` source files through a typed MIR and lexical borrow checker into portable, warning-clean C11.
+**Ward** (v0.2) is a systems programming language and bootstrap compiler written in strict **C11** with zero external dependencies beyond libc and a system C11 compiler (`cc`). Ward compiles `.wd` source files through a typed MIR and lexical borrow checker into portable, warning-clean C11.
 
 ## Highlights
 

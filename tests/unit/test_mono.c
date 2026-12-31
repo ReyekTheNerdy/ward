@@ -445,6 +445,350 @@ TEST(test_mono_m5_bounded_comptime_and_implements_reflection) {
     }
 }
 
+TEST(test_mono_generic_impl_methods) {
+    /* 1. Positive: comptime type/value/trait-bounded impl methods, associated
+     *    calls, dot-calls, chained calls, and inline generic methods on
+     *    comptime-generated structs. */
+    {
+        MonoFixture fx;
+        fixture_run(
+            &fx,
+            "trait Val {\n"
+            "    fn val(self: &Self) -> i32;\n"
+            "}\n"
+            "struct Pair { a: i32, b: i32 }\n"
+            "impl Val for Pair {\n"
+            "    fn val(self: &Self) -> i32 { return self.a + self.b; }\n"
+            "}\n"
+            "struct Calc { base: i32 }\n"
+            "impl Calc {\n"
+            "    fn make(b: i32) -> Self { return Self { base: b }; }\n"
+            "    fn type_size(comptime T: type) -> usize { return T.size(); }\n"
+            "    fn add_k(self: &Self, comptime K: i32, x: i32) -> i32 {\n"
+            "        return self.base + K + x;\n"
+            "    }\n"
+            "    fn add_size(self: &mut Self, comptime T: type) -> i32 {\n"
+            "        let sz: usize = T.size();\n"
+            "        self.base = self.base + (sz as i32);\n"
+            "        return self.base;\n"
+            "    }\n"
+            "    fn eval_trait(self: &Self, comptime T: Val, v: &T) -> i32 {\n"
+            "        return self.base + v.val();\n"
+            "    }\n"
+            "}\n"
+            "fn Holder(comptime T: type) -> type {\n"
+            "    return struct {\n"
+            "        item: T,\n"
+            "        fn new(v: T) -> Self { return Self { item: v }; }\n"
+            "        fn size_sum(self: &Self, comptime U: type) -> i32 {\n"
+            "            return (T.size() + U.size()) as i32;\n"
+            "        }\n"
+            "    };\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "    var c = Calc::make(2);\n"
+            "    let s1: i32 = Calc::type_size(Pair) as i32;\n"     /* 8 */
+            "    let s2: i32 = c.add_size(i32);\n"                  /* c.base = 6 */
+            "    let s3: i32 = c.add_k(4, 1);\n"                    /* 6+4+1 = 11 */
+            "    let p: Pair = Pair { a: 3, b: 2 };\n"
+            "    let s4: i32 = c.eval_trait(Pair, &p);\n"           /* 6+5 = 11 */
+            "    let H = Holder(i32);\n"
+            "    let h = H::new(99);\n"
+            "    let s5: i32 = h.size_sum(u8);\n"                   /* 4+1 = 5 */
+            "    let s6: i32 = Calc::make(1).add_k(0, 0);\n"        /* 1 */
+            "    return s1 + s2 + s3 + s4 + s5 + s6;\n"             /* 8+6+11+11+5+1 = 42 */
+            "}\n");
+
+        if (diag_has_errors(&fx.diags)) {
+            char dbuf[2048];
+            diag_format_all(&fx.sm, &fx.diags, dbuf, sizeof(dbuf));
+            fprintf(stderr, "generic impl methods diagnostics:\n%s\n", dbuf);
+        }
+        ASSERT_FALSE(diag_has_errors(&fx.diags));
+        ASSERT_TRUE(fx.ok);
+
+        char c_buf[32768];
+        int rc = compile_and_exec_mir(fx.mir, c_buf, sizeof(c_buf));
+        ASSERT_STR_CONTAINS(c_buf, "ward_Calc__add_size__i32");
+        ASSERT_STR_CONTAINS(c_buf, "ward_Calc__type_size__Pair");
+        ASSERT_STR_CONTAINS(c_buf, "ward_Holder__i32__size_sum__u8");
+        ASSERT_EQ_INT(rc, 42);
+        fixture_free(&fx);
+    }
+
+    /* 2. Negative: trait bound violation on generic impl method -> E0504 */
+    {
+        MonoFixture fx;
+        fixture_run(
+            &fx,
+            "trait Val { fn val(self: &Self) -> i32; }\n"
+            "struct Plain { x: i32 }\n"
+            "struct Sink { n: i32 }\n"
+            "impl Sink {\n"
+            "    fn emit(self: &Self, comptime T: Val, v: &T) -> i32 {\n"
+            "        return v.val();\n"
+            "    }\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "    let s = Sink { n: 0 };\n"
+            "    let p = Plain { x: 1 };\n"
+            "    return s.emit(Plain, &p);\n"
+            "}\n");
+
+        ASSERT_FALSE(fx.mono_ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0504");
+        fixture_free(&fx);
+    }
+
+    /* 3. Negative: wrong arity on generic impl method -> E0504 */
+    {
+        MonoFixture fx;
+        fixture_run(
+            &fx,
+            "struct Calc { base: i32 }\n"
+            "impl Calc {\n"
+            "    fn add_k(self: &Self, comptime K: i32, x: i32) -> i32 {\n"
+            "        return self.base + K + x;\n"
+            "    }\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "    let c = Calc { base: 1 };\n"
+            "    return c.add_k(5);\n"
+            "}\n");
+
+        ASSERT_FALSE(fx.mono_ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0504");
+        fixture_free(&fx);
+    }
+}
+
+TEST(test_mono_anon_struct_trait_impls_and_dyn_dispatch) {
+    /* 1. Positive: inline `impl Trait { ... }` inside anon struct + top-level
+     *    `impl Trait for TypeCall` + reflection + `&dyn Trait` dispatch */
+    {
+        MonoFixture fx;
+        fixture_run(
+            &fx,
+            "trait Score {\n"
+            "    fn score(self: &Self) -> i32;\n"
+            "}\n"
+            "trait Extra {\n"
+            "    fn bonus(self: &Self) -> i32;\n"
+            "}\n"
+            "fn Wrapper(comptime T: type) -> type {\n"
+            "    return struct {\n"
+            "        val: T,\n"
+            "        pub fn new(v: T) -> Self { return Self { val: v }; }\n"
+            "        impl Score {\n"
+            "            fn score(self: &Self) -> i32 {\n"
+            "                return (self.val as i32) + (T.size() as i32);\n"
+            "            }\n"
+            "        }\n"
+            "    };\n"
+            "}\n"
+            "impl Extra for Wrapper(i32) {\n"
+            "    fn bonus(self: &Self) -> i32 { return 5; }\n"
+            "}\n"
+            "impl Wrapper(i32) {\n"
+            "    fn doubled(self: &Self) -> i32 { return self.val * 2; }\n"
+            "}\n"
+            "fn read_dyn(s: &dyn Score) -> i32 { return s.score(); }\n"
+            "fn read_bound(comptime S: Score, x: &S) -> i32 { return x.score(); }\n"
+            "fn main() -> i32 {\n"
+            "    comptime assert(Wrapper(i32).implements(Score), \"i32 Score\");\n"
+            "    comptime assert(Wrapper(u8).implements(Score), \"u8 Score\");\n"
+            "    comptime assert(Wrapper(i32).implements(Extra), \"i32 Extra\");\n"
+            "    comptime assert(!Wrapper(u8).implements(Extra), \"u8 !Extra\");\n"
+            "    let W32 = Wrapper(i32);\n"
+            "    let W8 = Wrapper(u8);\n"
+            "    let a = W32::new(6);\n"         /* score = 6+4 = 10, doubled = 12, bonus = 5 */
+            "    let b = W8::new(4);\n"          /* score = 4+1 = 5 */
+            "    let d1: i32 = read_dyn(&a);\n"  /* 10 */
+            "    let d2: i32 = read_dyn(&b);\n"  /* 5 */
+            "    let b1: i32 = read_bound(W32, &a);\n" /* 10 */
+            "    return d1 + d2 + b1 + a.bonus() + a.doubled();\n" /* 10+5+10+5+12 = 42 */
+            "}\n");
+
+        if (diag_has_errors(&fx.diags)) {
+            char dbuf[2048];
+            diag_format_all(&fx.sm, &fx.diags, dbuf, sizeof(dbuf));
+            fprintf(stderr, "anon struct trait impl diagnostics:\n%s\n", dbuf);
+        }
+        ASSERT_FALSE(diag_has_errors(&fx.diags));
+        ASSERT_TRUE(fx.ok);
+
+        char c_buf[32768];
+        int rc = compile_and_exec_mir(fx.mir, c_buf, sizeof(c_buf));
+        ASSERT_EQ_INT(rc, 42);
+        fixture_free(&fx);
+    }
+
+    /* 2. Negative: inline `impl Trait` missing required method -> Sema E0308 */
+    {
+        MonoFixture fx;
+        fixture_run(
+            &fx,
+            "trait Score {\n"
+            "    fn score(self: &Self) -> i32;\n"
+            "    fn label(self: &Self) -> i32;\n"
+            "}\n"
+            "fn Bad(comptime T: type) -> type {\n"
+            "    return struct {\n"
+            "        v: T,\n"
+            "        impl Score {\n"
+            "            fn score(self: &Self) -> i32 { return 1; }\n"
+            "        }\n"
+            "    };\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "    let B = Bad(i32);\n"
+            "    let b = B { v: 0 };\n"
+            "    return b.v;\n"
+            "}\n");
+
+        ASSERT_TRUE(fx.mono_ok);
+        ASSERT_FALSE(fx.sema_ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0308");
+        fixture_free(&fx);
+    }
+}
+
+TEST(test_mono_anon_struct_lifetimes_and_borrowck) {
+    /* 1. Positive: generic SliceIter(T)<'a> with next(&mut self) -> Option<&'a T> */
+    {
+        MonoFixture fx;
+        fixture_run(
+            &fx,
+            "fn SliceIter(comptime T: type) -> type {\n"
+            "    return struct<'a> {\n"
+            "        slice: &'a [T],\n"
+            "        idx: usize,\n"
+            "        pub fn new(s: &'a [T]) -> Self {\n"
+            "            return Self { slice: s, idx: 0 };\n"
+            "        }\n"
+            "        pub fn next(self: &mut Self) -> Option<&'a T> {\n"
+            "            if self.idx >= self.slice.len() {\n"
+            "                return Option::None;\n"
+            "            }\n"
+            "            let item: &'a T = &self.slice[self.idx];\n"
+            "            self.idx = self.idx + 1;\n"
+            "            return Option::Some(item);\n"
+            "        }\n"
+            "    };\n"
+            "}\n"
+            "fn make_i32_iter<'a>(s: &'a [i32]) -> SliceIter(i32)<'a> {\n"
+            "    let Iter = SliceIter(i32);\n"
+            "    return Iter::new(s);\n"
+            "}\n"
+            "fn make_opt_iter<'a>(s: &'a [u8]) -> Option<SliceIter(u8)<'a>> {\n"
+            "    let Iter = SliceIter(u8);\n"
+            "    let it: Iter<'a> = Iter::new(s);\n"
+            "    return Option::Some(it);\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "    var arr: [i32; 3] = [0; 3];\n"
+            "    arr[0] = 10;\n"
+            "    arr[1] = 15;\n"
+            "    arr[2] = 12;\n"
+            "    var it = make_i32_iter(&arr[..]);\n"
+            "    var sum: i32 = 0;\n"
+            "    while true {\n"
+            "        if let Some(v) = it.next() {\n"
+            "            sum = sum + *v;\n"
+            "        } else {\n"
+            "            break;\n"
+            "        }\n"
+            "    }\n"
+            "    var bytes: [u8; 2] = [0; 2];\n"
+            "    bytes[0] = 2;\n"
+            "    bytes[1] = 3;\n"
+            "    if let Some(mut_it) = make_opt_iter(&bytes[..]) {\n"
+            "        var bit = mut_it;\n"
+            "        while true {\n"
+            "            if let Some(b) = bit.next() {\n"
+            "                sum = sum + (*b as i32);\n"
+            "            } else {\n"
+            "                break;\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "    return sum;\n" /* 10 + 15 + 12 + 2 + 3 = 42 */
+            "}\n");
+
+        if (diag_has_errors(&fx.diags)) {
+            char dbuf[2048];
+            diag_format_all(&fx.sm, &fx.diags, dbuf, sizeof(dbuf));
+            fprintf(stderr, "anon struct lifetimes diagnostics:\n%s\n", dbuf);
+        }
+        ASSERT_FALSE(diag_has_errors(&fx.diags));
+        ASSERT_TRUE(fx.ok);
+
+        char c_buf[32768];
+        int rc = compile_and_exec_mir(fx.mir, c_buf, sizeof(c_buf));
+        ASSERT_EQ_INT(rc, 42);
+        fixture_free(&fx);
+    }
+
+    /* 2. Negative: returning SliceIter borrowing local array -> borrowck E0405 */
+    {
+        MonoFixture fx;
+        fixture_run(
+            &fx,
+            "fn SliceIter(comptime T: type) -> type {\n"
+            "    return struct<'a> {\n"
+            "        slice: &'a [T],\n"
+            "        idx: usize,\n"
+            "        pub fn new(s: &'a [T]) -> Self {\n"
+            "            return Self { slice: s, idx: 0 };\n"
+            "        }\n"
+            "    };\n"
+            "}\n"
+            "fn dangling<'a>() -> SliceIter(i32)<'a> {\n"
+            "    let local: [i32; 2] = [1; 2];\n"
+            "    let Iter = SliceIter(i32);\n"
+            "    return Iter::new(&local[..]);\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "    let _it = dangling();\n"
+            "    return 0;\n"
+            "}\n");
+
+        ASSERT_TRUE(fx.mono_ok);
+        ASSERT_TRUE(fx.sema_ok);
+        ASSERT_FALSE(fx.borrowck_ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0405");
+        fixture_free(&fx);
+    }
+
+    /* 3. Negative: undeclared lifetime `'b` inside `struct<'a>` -> Sema E0310 */
+    {
+        MonoFixture fx;
+        fixture_run(
+            &fx,
+            "fn BadView(comptime T: type) -> type {\n"
+            "    return struct<'a> {\n"
+            "        data: &'b T,\n"
+            "    };\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "    let V = BadView(i32);\n"
+            "    let x: i32 = 1;\n"
+            "    let v = V { data: &x };\n"
+            "    return *v.data;\n"
+            "}\n");
+
+        ASSERT_TRUE(fx.mono_ok);
+        ASSERT_FALSE(fx.sema_ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0310");
+        fixture_free(&fx);
+    }
+}
+
 int main(void) {
     RUN_TEST(test_mono_generic_max_i32_and_u8);
     RUN_TEST(test_mono_comptime_value_param_nested_and_recursive);
@@ -454,5 +798,8 @@ int main(void) {
     RUN_TEST(test_mono_generic_with_generated_struct_type);
     RUN_TEST(test_mono_should_fail_bad_comptime_arg_and_arity);
     RUN_TEST(test_mono_m5_bounded_comptime_and_implements_reflection);
+    RUN_TEST(test_mono_generic_impl_methods);
+    RUN_TEST(test_mono_anon_struct_trait_impls_and_dyn_dispatch);
+    RUN_TEST(test_mono_anon_struct_lifetimes_and_borrowck);
     return TEST_REPORT("mono");
 }

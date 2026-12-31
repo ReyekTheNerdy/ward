@@ -88,7 +88,7 @@ TypeList           ::= Type ( "," Type )* ","?
 TraitDecl          ::= "pub"? "trait" IDENT "{" TraitMethodSig* "}"
 TraitMethodSig     ::= "fn" IDENT LifetimeParams? "(" ParamList? ")" ( "->" Type )? ";"
 
-ImplBlock          ::= "impl" LifetimeParams? ( IDENT "for" )? IDENT LifetimeParams? "{" FnDecl* "}"
+ImplBlock          ::= "impl" LifetimeParams? ( QualIdent "for" )? QualIdent ( "(" ArgList? ")" )? LifetimeParams? "{" FnDecl* "}"
 
 LifetimeParams     ::= "<" ( LIFETIME ( "," LIFETIME )* ","? )? ">"
 GenericArgList     ::= GenericArg ( "," GenericArg )* ","?
@@ -105,7 +105,7 @@ Type               ::= "(" ")"
                      | "[" Type "]"
                      | "*" ( "const" | "mut" ) Type
                      | "&" LIFETIME? "mut"? Type
-                     | QualIdent "(" ArgList? ")"
+                     | QualIdent "(" ArgList? ")" LifetimeParams?
                      | QualIdent ( "<" GenericArgList? ">" )?
 QualIdent          ::= IDENT ( "::" IDENT )*
 
@@ -154,7 +154,8 @@ AtomPattern        ::= "_"
 PatBindingList     ::= PatBinding ( "," PatBinding )* ","?
 PatBinding         ::= "_" | IDENT
 
-AnonStructExpr     ::= "struct" "{" ( FieldDef ","? | FnDecl )* "}"
+AnonStructExpr     ::= "struct" LifetimeParams? "{" ( FieldDef ","? | FnDecl ","? | InlineTraitImpl ","? )* "}"
+InlineTraitImpl    ::= "impl" QualIdent "{" FnDecl* "}"
 ComptimeBlock      ::= "comptime" Block
 ArrayRepeatExpr    ::= "[" Expr ";" Expr "]"
 ```

@@ -65,6 +65,21 @@ TEST(test_parse_emit_flags_and_output_path) {
     const char *argv_out[] = {"ward", "build", "a.wd", "-o", "/tmp/a_bin"};
     ASSERT_TRUE(ward_parse_args(5, argv_out, &opts, err, sizeof(err)));
     ASSERT_STREQ(opts.output_path, "/tmp/a_bin");
+
+    const char *argv_pkg_short[] = {"ward", "run", "-p", "my_app"};
+    ASSERT_TRUE(ward_parse_args(4, argv_pkg_short, &opts, err, sizeof(err)));
+    ASSERT_EQ_INT(opts.cmd, WARD_CMD_RUN);
+    ASSERT_STREQ(opts.package_name, "my_app");
+
+    const char *argv_pkg_long[] = {"ward", "build", "--package", "lib_a"};
+    ASSERT_TRUE(ward_parse_args(4, argv_pkg_long, &opts, err, sizeof(err)));
+    ASSERT_EQ_INT(opts.cmd, WARD_CMD_BUILD);
+    ASSERT_STREQ(opts.package_name, "lib_a");
+
+    const char *argv_pkg_eq[] = {"ward", "check", "--package=lib_b"};
+    ASSERT_TRUE(ward_parse_args(3, argv_pkg_eq, &opts, err, sizeof(err)));
+    ASSERT_EQ_INT(opts.cmd, WARD_CMD_CHECK);
+    ASSERT_STREQ(opts.package_name, "lib_b");
 }
 
 TEST(test_parse_errors_rejected) {
@@ -96,10 +111,113 @@ TEST(test_parse_errors_rejected) {
     ASSERT_FALSE(ward_parse_args(4, argv_bad_o, &opts, err, sizeof(err)));
     ASSERT_STR_CONTAINS(err, "-o");
 
+    /* Missing argument for -p / --package */
+    const char *argv_bad_p[] = {"ward", "build", "-p"};
+    ASSERT_FALSE(ward_parse_args(3, argv_bad_p, &opts, err, sizeof(err)));
+    ASSERT_STR_CONTAINS(err, "-p");
+
+    const char *argv_bad_pkg[] = {"ward", "build", "--package="};
+    ASSERT_FALSE(ward_parse_args(3, argv_bad_pkg, &opts, err, sizeof(err)));
+    ASSERT_STR_CONTAINS(err, "--package");
+
     /* Extra positional file */
     const char *argv_two_files[] = {"ward", "build", "a.wd", "b.wd"};
     ASSERT_FALSE(ward_parse_args(4, argv_two_files, &opts, err, sizeof(err)));
     ASSERT_STR_CONTAINS(err, "unexpected argument");
+
+    /* Lowercase -v is not a valid version flag (must use -V) */
+    const char *argv_lower_v[] = {"ward", "-v"};
+    ASSERT_FALSE(ward_parse_args(2, argv_lower_v, &opts, err, sizeof(err)));
+
+    /* Extra argument after --version is rejected */
+    const char *argv_ver_extra[] = {"ward", "--version", "extra"};
+    ASSERT_FALSE(ward_parse_args(3, argv_ver_extra, &opts, err, sizeof(err)));
+    ASSERT_STR_CONTAINS(err, "unexpected argument");
+}
+
+TEST(test_parse_help_and_version_flags) {
+    WardOptions opts;
+    char err[256];
+
+    const char *argv_help[] = {"ward", "--help"};
+    ASSERT_TRUE(ward_parse_args(2, argv_help, &opts, err, sizeof(err)));
+    ASSERT_EQ_INT(opts.cmd, WARD_CMD_HELP);
+
+    const char *argv_h[] = {"ward", "-h"};
+    ASSERT_TRUE(ward_parse_args(2, argv_h, &opts, err, sizeof(err)));
+    ASSERT_EQ_INT(opts.cmd, WARD_CMD_HELP);
+
+    const char *argv_sub_help[] = {"ward", "build", "--help"};
+    ASSERT_TRUE(ward_parse_args(3, argv_sub_help, &opts, err, sizeof(err)));
+    ASSERT_EQ_INT(opts.cmd, WARD_CMD_HELP);
+
+    const char *argv_sub_h[] = {"ward", "run", "-h"};
+    ASSERT_TRUE(ward_parse_args(3, argv_sub_h, &opts, err, sizeof(err)));
+    ASSERT_EQ_INT(opts.cmd, WARD_CMD_HELP);
+
+    const char *argv_ver[] = {"ward", "--version"};
+    ASSERT_TRUE(ward_parse_args(2, argv_ver, &opts, err, sizeof(err)));
+    ASSERT_EQ_INT(opts.cmd, WARD_CMD_VERSION);
+
+    const char *argv_V[] = {"ward", "-V"};
+    ASSERT_TRUE(ward_parse_args(2, argv_V, &opts, err, sizeof(err)));
+    ASSERT_EQ_INT(opts.cmd, WARD_CMD_VERSION);
+}
+
+static void read_tmpfile(FILE *f, char *buf, size_t buf_size) {
+    fflush(f);
+    rewind(f);
+    size_t n = fread(buf, 1, buf_size - 1, f);
+    buf[n] = '\0';
+}
+
+TEST(test_driver_help_and_version_output) {
+    WardOptions opts;
+    char err[256];
+    char out_buf[2048];
+    char err_buf[256];
+
+    /* --help */
+    const char *argv_help[] = {"ward", "--help"};
+    ASSERT_TRUE(ward_parse_args(2, argv_help, &opts, err, sizeof(err)));
+    FILE *out_f = tmpfile();
+    FILE *err_f = tmpfile();
+    ASSERT_NOT_NULL(out_f);
+    ASSERT_NOT_NULL(err_f);
+    int rc_help = ward_driver_run(&opts, out_f, err_f);
+    read_tmpfile(out_f, out_buf, sizeof(out_buf));
+    read_tmpfile(err_f, err_buf, sizeof(err_buf));
+    fclose(out_f);
+    fclose(err_f);
+
+    ASSERT_EQ_INT(rc_help, 0);
+    ASSERT_STREQ(err_buf, "");
+    ASSERT_STR_CONTAINS(out_buf, "Usage:");
+    ASSERT_STR_CONTAINS(out_buf, "build");
+    ASSERT_STR_CONTAINS(out_buf, "run");
+    ASSERT_STR_CONTAINS(out_buf, "check");
+    ASSERT_STR_CONTAINS(out_buf, "clean");
+    ASSERT_STR_CONTAINS(out_buf, "-h, --help");
+    ASSERT_STR_CONTAINS(out_buf, "-V, --version");
+
+    /* --version */
+    const char *argv_ver[] = {"ward", "--version"};
+    ASSERT_TRUE(ward_parse_args(2, argv_ver, &opts, err, sizeof(err)));
+    out_f = tmpfile();
+    err_f = tmpfile();
+    ASSERT_NOT_NULL(out_f);
+    ASSERT_NOT_NULL(err_f);
+    int rc_ver = ward_driver_run(&opts, out_f, err_f);
+    read_tmpfile(out_f, out_buf, sizeof(out_buf));
+    read_tmpfile(err_f, err_buf, sizeof(err_buf));
+    fclose(out_f);
+    fclose(err_f);
+
+    ASSERT_EQ_INT(rc_ver, 0);
+    ASSERT_STREQ(err_buf, "");
+    char expected_ver[64];
+    snprintf(expected_ver, sizeof(expected_ver), "ward %s\n", WARD_VERSION);
+    ASSERT_STREQ(out_buf, expected_ver);
 }
 
 TEST(test_cc_wrapper_compile_and_exec) {
@@ -147,6 +265,8 @@ int main(void) {
     RUN_TEST(test_parse_build_and_run_basic);
     RUN_TEST(test_parse_emit_flags_and_output_path);
     RUN_TEST(test_parse_errors_rejected);
+    RUN_TEST(test_parse_help_and_version_flags);
+    RUN_TEST(test_driver_help_and_version_output);
     RUN_TEST(test_cc_wrapper_compile_and_exec);
     return TEST_REPORT("driver");
 }

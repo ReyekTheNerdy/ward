@@ -286,10 +286,54 @@ TEST(test_e2e_ward_error_cases) {
     ASSERT_STR_CONTAINS(err, "error[E0305]");
 }
 
+TEST(test_e2e_ward_help_and_version) {
+    char out[2048];
+    char err[512];
+
+    const char *argv_help[] = {get_ward_bin(), "--help", NULL};
+    int rc_help =
+        run_process_capture(argv_help, out, sizeof(out), err, sizeof(err));
+    ASSERT_EQ_INT(rc_help, 0);
+    ASSERT_STREQ(err, "");
+    ASSERT_STR_CONTAINS(out, "Usage:");
+    ASSERT_STR_CONTAINS(out, "-h, --help");
+    ASSERT_STR_CONTAINS(out, "-V, --version");
+
+    char out_short[2048];
+    const char *argv_h[] = {get_ward_bin(), "-h", NULL};
+    int rc_h = run_process_capture(argv_h, out_short, sizeof(out_short), err,
+                                   sizeof(err));
+    ASSERT_EQ_INT(rc_h, 0);
+    ASSERT_STREQ(err, "");
+    ASSERT_STREQ(out_short, out);
+
+    const char *argv_sub_h[] = {get_ward_bin(), "build", "-h", NULL};
+    int rc_sub_h = run_process_capture(argv_sub_h, out_short, sizeof(out_short),
+                                       err, sizeof(err));
+    ASSERT_EQ_INT(rc_sub_h, 0);
+    ASSERT_STREQ(err, "");
+    ASSERT_STREQ(out_short, out);
+
+    const char *argv_ver[] = {get_ward_bin(), "--version", NULL};
+    int rc_ver =
+        run_process_capture(argv_ver, out, sizeof(out), err, sizeof(err));
+    ASSERT_EQ_INT(rc_ver, 0);
+    ASSERT_STREQ(err, "");
+    ASSERT_STR_CONTAINS(out, "ward ");
+
+    const char *argv_V[] = {get_ward_bin(), "-V", NULL};
+    int rc_V = run_process_capture(argv_V, out_short, sizeof(out_short), err,
+                                   sizeof(err));
+    ASSERT_EQ_INT(rc_V, 0);
+    ASSERT_STREQ(err, "");
+    ASSERT_STREQ(out_short, out);
+}
+
 int main(void) {
     RUN_TEST(test_e2e_ward_run_returns_42);
     RUN_TEST(test_e2e_ward_build_produces_working_binary);
     RUN_TEST(test_e2e_ward_emit_modes);
     RUN_TEST(test_e2e_ward_error_cases);
+    RUN_TEST(test_e2e_ward_help_and_version);
     return TEST_REPORT("m0_e2e");
 }

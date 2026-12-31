@@ -492,6 +492,242 @@ TEST(test_module_scroll_root_prefix_and_reject_crate) {
     (void)ward_plat_rm_rf(tmp);
 }
 
+static bool compile_scrolls_to_c(const ModuleScrollSpec *scrolls,
+                                 size_t scroll_count, size_t root_idx,
+                                 char *c_buf, size_t c_cap, char *err_buf,
+                                 size_t err_cap) {
+    if (c_buf != NULL && c_cap > 0) {
+        c_buf[0] = '\0';
+    }
+    if (err_buf != NULL && err_cap > 0) {
+        err_buf[0] = '\0';
+    }
+
+    Arena arena;
+    arena_init(&arena, 0);
+    SourceMap sm;
+    source_map_init(&sm, &arena);
+    Interner interner;
+    interner_init(&interner, &arena, 128);
+    DiagBag diags;
+    diag_bag_init(&diags, &arena);
+
+    AstModule *mod = module_load_scrolls(scrolls, scroll_count, root_idx, &sm,
+                                         &arena, &interner, &diags);
+    if (mod == NULL || diag_has_errors(&diags)) {
+        if (err_buf != NULL && err_cap > 0) {
+            (void)diag_format_all(&sm, &diags, err_buf, err_cap);
+        }
+        arena_free_all(&arena);
+        return false;
+    }
+
+    ComptimeConfig ct_cfg;
+    memset(&ct_cfg, 0, sizeof(ct_cfg));
+    mod = mono_module_with_config(mod, &arena, &interner, &diags, &ct_cfg);
+    if (mod == NULL || diag_has_errors(&diags)) {
+        if (err_buf != NULL && err_cap > 0) {
+            (void)diag_format_all(&sm, &diags, err_buf, err_cap);
+        }
+        arena_free_all(&arena);
+        return false;
+    }
+
+    SemaModule *sema = sema_check_module(mod, &arena, &interner, &diags);
+    if (sema == NULL || diag_has_errors(&diags)) {
+        if (err_buf != NULL && err_cap > 0) {
+            (void)diag_format_all(&sm, &diags, err_buf, err_cap);
+        }
+        arena_free_all(&arena);
+        return false;
+    }
+
+    MirModule *mir = mir_lower_module(sema, &arena, &interner);
+    if (mir == NULL || !borrowck_check_module(mir, &diags) ||
+        diag_has_errors(&diags)) {
+        if (err_buf != NULL && err_cap > 0) {
+            (void)diag_format_all(&sm, &diags, err_buf, err_cap);
+        }
+        arena_free_all(&arena);
+        return false;
+    }
+
+    mir_drop_elaborate(mir, &interner);
+    if (c_buf != NULL && c_cap > 0) {
+        (void)codegen_c_module(mir, c_buf, c_cap);
+    }
+    arena_free_all(&arena);
+    return true;
+}
+
+TEST(test_module_load_scrolls_use_reexport_and_isolation) {
+    char tmp[512];
+    ASSERT_EQ_INT(ward_plat_mkdtemp("ward_mscr_ok_", tmp, sizeof(tmp)), 0);
+
+    char alpha_dir[544], beta_dir[544], app_dir[544];
+    (void)snprintf(alpha_dir, sizeof(alpha_dir), "%s/alpha", tmp);
+    (void)snprintf(beta_dir, sizeof(beta_dir), "%s/beta", tmp);
+    (void)snprintf(app_dir, sizeof(app_dir), "%s/app", tmp);
+    ASSERT_EQ_INT(ward_plat_mkdir(alpha_dir), 0);
+    ASSERT_EQ_INT(ward_plat_mkdir(beta_dir), 0);
+    ASSERT_EQ_INT(ward_plat_mkdir(app_dir), 0);
+
+    char alpha_lib[640], alpha_inner[640], beta_lib[640], app_main[640],
+        app_sub[640];
+    (void)snprintf(alpha_lib, sizeof(alpha_lib), "%s/lib.wd", alpha_dir);
+    (void)snprintf(alpha_inner, sizeof(alpha_inner), "%s/inner.wd", alpha_dir);
+    (void)snprintf(beta_lib, sizeof(beta_lib), "%s/lib.wd", beta_dir);
+    (void)snprintf(app_main, sizeof(app_main), "%s/main.wd", app_dir);
+    (void)snprintf(app_sub, sizeof(app_sub), "%s/sub.wd", app_dir);
+
+    /* alpha: uses `scroll::BIAS` from its own root, re-exports inner::helper */
+    ASSERT_TRUE(write_text(
+        alpha_inner,
+        "pub fn helper(x: i32) -> i32 { return x + scroll::BIAS; }\n"));
+    ASSERT_TRUE(write_text(
+        alpha_lib,
+        "pub mod inner;\n"
+        "pub use inner::helper;\n"
+        "pub const BIAS: i32 = 10;\n"
+        "pub fn compute(x: i32) -> i32 { return x + 1; }\n"
+        "pub struct Holder { val: i32 }\n"
+        "impl Holder {\n"
+        "    pub fn make(v: i32) -> Holder { return Holder { val: v }; }\n"
+        "    pub fn get(&self) -> i32 { return self.val; }\n"
+        "}\n"));
+
+    /* beta: also defines `compute` (same name as alpha::compute, no collision!) */
+    ASSERT_TRUE(write_text(
+        beta_lib,
+        "pub fn compute(x: i32) -> i32 { return x * 2; }\n"));
+
+    /* app submodule imports from external dep `alpha` */
+    ASSERT_TRUE(write_text(
+        app_sub,
+        "use alpha::helper;\n"
+        "pub fn run_sub(v: i32) -> i32 { return helper(v); }\n"));
+
+    /* app main imports from `alpha` and calls `beta::compute` qualified */
+    ASSERT_TRUE(write_text(
+        app_main,
+        "mod sub;\n"
+        "use alpha::{compute, Holder};\n"
+        "pub const BIAS: i32 = 999;\n"
+        "fn main() -> i32 {\n"
+        "    let h: Holder = Holder::make(5);\n"
+        "    return compute(h.get()) + beta::compute(10) + sub::run_sub(6);\n"
+        "}\n"));
+
+    ModuleScrollDepSpec app_deps[] = {
+        {"alpha", 0},
+        {"beta", 1},
+    };
+    ModuleScrollSpec specs[] = {
+        {"alpha", alpha_lib, NULL, 0},
+        {"beta", beta_lib, NULL, 0},
+        {"app", app_main, app_deps, 2},
+    };
+
+    char c_buf[16384];
+    char err_buf[4096];
+    bool ok = compile_scrolls_to_c(specs, 3, 2, c_buf, sizeof(c_buf), err_buf,
+                                   sizeof(err_buf));
+    if (!ok) {
+        fprintf(stderr, "multi-scroll use test failed:\n%s\n", err_buf);
+    }
+    ASSERT_TRUE(ok);
+    ASSERT_STR_CONTAINS(c_buf, "ward_alpha__compute");
+    ASSERT_STR_CONTAINS(c_buf, "ward_beta__compute");
+    ASSERT_STR_CONTAINS(c_buf, "ward_alpha__inner__helper");
+    ASSERT_STR_CONTAINS(c_buf, "int main(void)");
+
+    (void)ward_plat_rm_rf(tmp);
+}
+
+TEST(test_module_load_scrolls_visibility_enforcement) {
+    char tmp[512];
+    ASSERT_EQ_INT(ward_plat_mkdtemp("ward_mscr_vis_", tmp, sizeof(tmp)), 0);
+
+    char dep_dir[544], app_dir[544];
+    (void)snprintf(dep_dir, sizeof(dep_dir), "%s/dep", tmp);
+    (void)snprintf(app_dir, sizeof(app_dir), "%s/app", tmp);
+    ASSERT_EQ_INT(ward_plat_mkdir(dep_dir), 0);
+    ASSERT_EQ_INT(ward_plat_mkdir(app_dir), 0);
+
+    char dep_lib[640], dep_priv[640], app_main[640];
+    (void)snprintf(dep_lib, sizeof(dep_lib), "%s/lib.wd", dep_dir);
+    (void)snprintf(dep_priv, sizeof(dep_priv), "%s/priv_mod.wd", dep_dir);
+    (void)snprintf(app_main, sizeof(app_main), "%s/main.wd", app_dir);
+
+    ASSERT_TRUE(write_text(dep_priv, "pub fn hidden_fn() -> i32 { return 1; }\n"));
+    ASSERT_TRUE(write_text(
+        dep_lib,
+        "mod priv_mod;\n"
+        "fn secret() -> i32 { return 99; }\n"
+        "pub struct Vault { code: i32 }\n"
+        "impl Vault {\n"
+        "    pub fn make(c: i32) -> Vault { return Vault { code: c }; }\n"
+        "    fn leak(&self) -> i32 { return self.code; }\n"
+        "}\n"));
+
+    ModuleScrollDepSpec app_deps[] = {{"dep", 0}};
+    ModuleScrollSpec specs[] = {
+        {"dep", dep_lib, NULL, 0},
+        {"app", app_main, app_deps, 1},
+    };
+    char err_buf[4096];
+
+    /* 1. Private item in dependency scroll -> E0311 */
+    ASSERT_TRUE(write_text(
+        app_main,
+        "use dep::secret;\n"
+        "fn main() -> i32 { return secret(); }\n"));
+    ASSERT_FALSE(compile_scrolls_to_c(specs, 2, 1, NULL, 0, err_buf, sizeof(err_buf)));
+    ASSERT_STR_CONTAINS(err_buf, "E0311");
+
+    /* 2. Private submodule in dependency scroll -> E0311 */
+    ASSERT_TRUE(write_text(
+        app_main,
+        "use dep::priv_mod::hidden_fn;\n"
+        "fn main() -> i32 { return hidden_fn(); }\n"));
+    ASSERT_FALSE(compile_scrolls_to_c(specs, 2, 1, NULL, 0, err_buf, sizeof(err_buf)));
+    ASSERT_STR_CONTAINS(err_buf, "E0311");
+
+    /* 3. Private struct field from dependency scroll -> E0311 */
+    ASSERT_TRUE(write_text(
+        app_main,
+        "use dep::Vault;\n"
+        "fn main() -> i32 {\n"
+        "    let v: Vault = Vault::make(7);\n"
+        "    return v.code;\n"
+        "}\n"));
+    ASSERT_FALSE(compile_scrolls_to_c(specs, 2, 1, NULL, 0, err_buf, sizeof(err_buf)));
+    ASSERT_STR_CONTAINS(err_buf, "E0311");
+
+    /* 4. Private method from dependency scroll -> E0311 */
+    ASSERT_TRUE(write_text(
+        app_main,
+        "use dep::Vault;\n"
+        "fn main() -> i32 {\n"
+        "    let v: Vault = Vault::make(7);\n"
+        "    return v.leak();\n"
+        "}\n"));
+    ASSERT_FALSE(compile_scrolls_to_c(specs, 2, 1, NULL, 0, err_buf, sizeof(err_buf)));
+    ASSERT_STR_CONTAINS(err_buf, "E0311");
+
+    /* 5. Unqualified access to dependency item without `use` -> E0302 */
+    ASSERT_TRUE(write_text(
+        app_main,
+        "fn main() -> i32 {\n"
+        "    let v: Vault = Vault::make(7);\n"
+        "    return 0;\n"
+        "}\n"));
+    ASSERT_FALSE(compile_scrolls_to_c(specs, 2, 1, NULL, 0, err_buf, sizeof(err_buf)));
+    ASSERT_STR_CONTAINS(err_buf, "E0302");
+
+    (void)ward_plat_rm_rf(tmp);
+}
+
 int main(void) {
     RUN_TEST(test_module_load_mangling_use_and_nested_mod_wd);
     RUN_TEST(test_module_should_fail_private_item_access);
@@ -500,5 +736,7 @@ int main(void) {
     RUN_TEST(test_module_comptime_generic_struct_visibility_and_extern_dedup);
     RUN_TEST(test_module_reexport_private_submodule_traits_and_enums);
     RUN_TEST(test_module_scroll_root_prefix_and_reject_crate);
+    RUN_TEST(test_module_load_scrolls_use_reexport_and_isolation);
+    RUN_TEST(test_module_load_scrolls_visibility_enforcement);
     return TEST_REPORT("module");
 }
