@@ -240,6 +240,7 @@ struct AstExpr {
             Span field_span;
         } field;
         struct {
+            AstExpr *type_call; /* optional `TypeCall(args)` base for `TypeCall(args) { ... }` */
             SymId *mod_path;
             Span *mod_path_spans;
             size_t mod_path_len;

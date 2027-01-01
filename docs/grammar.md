@@ -181,10 +181,10 @@ ArrayLitExpr       ::= "[" ( Expr ( "," Expr )* ","? )? "]"
 ### Parsing Notes
 - Omitting `-> Type` on a function declaration defaults its return type to `()` (unit).
 - Only `"C"` is accepted as the `extern` ABI string (`E0203`), for both `extern "C" fn` and `extern "C" struct`.
-- `ExprNoStruct` disallows unparenthesized top-level struct literals (`IDENT { ... }`) in `if`, `if let`, `while`, `for`, and `match` headers so `if flag { ... }` parses unambiguously as a block. Struct literals inside parentheses `(...)`, call arguments, and `[...]` remain allowed anywhere.
+- `ExprNoStruct` disallows unparenthesized top-level struct literals (`IDENT { ... }` and `TypeCall(...) { ... }`) in `if`, `if let`, `while`, `for`, and `match` headers so `if flag { ... }` and `if check(x) { ... }` parse unambiguously as blocks. Struct literals inside parentheses `(...)`, call arguments, and `[...]` remain allowed anywhere.
 - A `Block` may end with an optional trailing expression (`tail_expr`) without a semicolon. In a function body, the tail expression acts as the function's return value; a diverging `unsafe { ... }` or exhaustive `match` tail expression in any nested block (including `comptime if` and `if`/`else` branches) counts as returning on all paths.
 - `else if ...` and `else comptime if ...` chains are parsed directly as nested `IfStmt`s without requiring extra braces.
-- Generic `Option<T>`, `Result<T, E>`, slice types `&[T]` / `&mut [T]`, and `comptime -> type` calls (`Boxed(i32)`, `Slot(K, V)`) may appear in expression position as first-class `type` values (e.g., `Option<i32>.is_option()`, `Slot(K, V).size()`, `size_of(&[i32])`, `Boxed(i32)::new(42)`).
+- Raw pointer types (`*const Type`, `*mut Type`), function pointer types (`[unsafe] [extern "C"] fn(...) -> ...`), generic `Option<T>`, `Result<T, E>`, slice types `&[T]` / `&mut [T]`, and `comptime -> type` calls (`Boxed(i32)`, `Slot(K, V)`) may appear in expression position as first-class `type` values (e.g., `Option<i32>.is_option()`, `(*const u8).size()`, `Slot(K, V).size()`, `size_of(&[i32])`, `Boxed(*const u8)::new(...)`, `Boxed(*const u8) { val: p }`).
 
 ---
 
@@ -194,8 +194,8 @@ Expressions are parsed by a Pratt parser with the following precedence table, or
 
 | Precedence | Binding Power | Form | Description | Associativity |
 | :---: | :---: | :--- | :--- | :---: |
-| 1 (highest) | atom | `INT_LIT`, `FLOAT_LIT`, `CHAR_LIT`, `BYTE_LIT`, `BOOL_LIT`, `STR_LIT`, `()`, `type`, `IDENT`, `IDENT "::" IDENT`, `IDENT "{" FieldInitList? "}"`, `ArrayRepeatExpr`, `ArrayLitExpr`, `AnonStructExpr`, `ComptimeBlock`, `UnsafeBlock`, `Option<T>`, `Result<T, E>`, `MatchExpr`, `( Expr )` | Primary, type expressions, `comptime` / `unsafe` blocks, array repeat/literals, struct literals, `match`, grouping | — |
-| 2 | `lbp 80` | `Expr "(" ArgList? ")"`, `Expr "." IDENT`, `Expr "[" Expr "]"`, `Expr "[" Expr? ".." Expr? "]"`, `Expr "?"` | Function / method / enum-variant call, field access, indexing, sub-slicing, `?` propagation | Left (postfix) |
+| 1 (highest) | atom | `INT_LIT`, `FLOAT_LIT`, `CHAR_LIT`, `BYTE_LIT`, `BOOL_LIT`, `STR_LIT`, `()`, `type`, `*const Type`, `*mut Type`, `FnPtrType`, `IDENT`, `IDENT "::" IDENT`, `IDENT "{" FieldInitList? "}"`, `ArrayRepeatExpr`, `ArrayLitExpr`, `AnonStructExpr`, `ComptimeBlock`, `UnsafeBlock`, `Option<T>`, `Result<T, E>`, `MatchExpr`, `( Expr )` | Primary, type expressions, `comptime` / `unsafe` blocks, array repeat/literals, struct literals, `match`, grouping | — |
+| 2 | `lbp 80` | `Expr "(" ArgList? ")"`, `CallExpr "::" IDENT`, `CallExpr "{" FieldInitList? "}"`, `Expr "." IDENT`, `Expr "[" Expr "]"`, `Expr "[" Expr? ".." Expr? "]"`, `Expr "?"` | Function / method / enum-variant call, `comptime -> type` associated item & struct literal, field access, indexing, sub-slicing, `?` propagation | Left (postfix) |
 | 3 | `rbp 70` | `-Expr`, `!Expr`, `~Expr`, `&Expr`, `&mut Expr`, `*Expr` | Unary neg, logical NOT, bitwise NOT, borrow, mut borrow, deref | Right (prefix) |
 | 4 | `lbp 65` | `Expr "as" Type` | Explicit type cast | Left (postfix) |
 | 5 | `60 / 61` | `*`, `/`, `%` | Multiplication, division, remainder | Left |

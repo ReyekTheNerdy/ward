@@ -3893,6 +3893,13 @@ static uint32_t ct_infer_expr_type(CtCtx *ctx, const AstExpr *expr) {
         return CT_TYID_ERROR;
     }
     case AST_EXPR_STRUCT_LIT: {
+        if (expr->as.struct_lit.type_call != NULL) {
+            CtVal tv = ct_eval_expr(ctx, expr->as.struct_lit.type_call);
+            if (tv.kind == CT_TYPE) {
+                return tv.as.type_id;
+            }
+            return CT_TYID_ERROR;
+        }
         SymId sname = expr->as.struct_lit.type_name;
         if (sname == ctx->sym_self_type &&
             ctx->cur_self_type_id != CT_TYID_ERROR) {
@@ -5334,11 +5341,28 @@ static AstExpr *expand_expr(CtCtx *ctx, AstExpr *expr) {
         expr->as.field.base = expand_expr(ctx, expr->as.field.base);
         return expr;
     case AST_EXPR_STRUCT_LIT: {
-        CtSlot *slot = ct_lookup(ctx, expr->as.struct_lit.type_name);
-        if (slot != NULL && slot->initialized && slot->val.kind == CT_TYPE) {
-            const CtType *ct = ct_get_type(ctx, slot->val.as.type_id);
-            if (ct != NULL && ct->kind == CT_TY_STRUCT) {
-                expr->as.struct_lit.type_name = ct->name;
+        if (expr->as.struct_lit.type_call != NULL) {
+            CtVal tv = ct_eval_expr(ctx, expr->as.struct_lit.type_call);
+            if (tv.kind == CT_TYPE) {
+                const CtType *ct = ct_get_type(ctx, tv.as.type_id);
+                if (ct != NULL && ct->kind == CT_TY_STRUCT) {
+                    expr->as.struct_lit.type_name = ct->name;
+                    expr->as.struct_lit.type_call = NULL;
+                } else {
+                    diag_error(ctx->diags, "E0504",
+                               expr->as.struct_lit.type_span,
+                               "struct literal target must evaluate to a "
+                               "struct type");
+                }
+            }
+        } else {
+            CtSlot *slot = ct_lookup(ctx, expr->as.struct_lit.type_name);
+            if (slot != NULL && slot->initialized &&
+                slot->val.kind == CT_TYPE) {
+                const CtType *ct = ct_get_type(ctx, slot->val.as.type_id);
+                if (ct != NULL && ct->kind == CT_TY_STRUCT) {
+                    expr->as.struct_lit.type_name = ct->name;
+                }
             }
         }
         for (size_t i = 0; i < expr->as.struct_lit.field_count; i++) {
@@ -5430,7 +5454,8 @@ static AstStmt *expand_stmt(CtCtx *ctx, AstStmt *stmt) {
                stmt->as.binding.type->kind == AST_TYPE_TYPE) ||
               expr_is_type_call(ctx, stmt->as.binding.init) ||
               (stmt->as.binding.init != NULL &&
-               stmt->as.binding.init->kind == AST_EXPR_ANON_STRUCT)));
+               (stmt->as.binding.init->kind == AST_EXPR_ANON_STRUCT ||
+                stmt->as.binding.init->kind == AST_EXPR_TYPE_LIT))));
         if (is_type_alias) {
             CtVal tv = ct_eval_expr(ctx, stmt->as.binding.init);
             if (tv.kind == CT_TYPE) {
@@ -5840,11 +5865,28 @@ static AstExpr *ct_expand_static_init(CtCtx *ctx, AstExpr *expr,
         return expr;
     }
     case AST_EXPR_STRUCT_LIT: {
-        CtSlot *slot = ct_lookup(ctx, expr->as.struct_lit.type_name);
-        if (slot != NULL && slot->initialized && slot->val.kind == CT_TYPE) {
-            const CtType *ct = ct_get_type(ctx, slot->val.as.type_id);
-            if (ct != NULL && ct->kind == CT_TY_STRUCT) {
-                expr->as.struct_lit.type_name = ct->name;
+        if (expr->as.struct_lit.type_call != NULL) {
+            CtVal tv = ct_eval_expr(ctx, expr->as.struct_lit.type_call);
+            if (tv.kind == CT_TYPE) {
+                const CtType *ct = ct_get_type(ctx, tv.as.type_id);
+                if (ct != NULL && ct->kind == CT_TY_STRUCT) {
+                    expr->as.struct_lit.type_name = ct->name;
+                    expr->as.struct_lit.type_call = NULL;
+                } else {
+                    diag_error(ctx->diags, "E0504",
+                               expr->as.struct_lit.type_span,
+                               "struct literal target must evaluate to a "
+                               "struct type");
+                }
+            }
+        } else {
+            CtSlot *slot = ct_lookup(ctx, expr->as.struct_lit.type_name);
+            if (slot != NULL && slot->initialized &&
+                slot->val.kind == CT_TYPE) {
+                const CtType *ct = ct_get_type(ctx, slot->val.as.type_id);
+                if (ct != NULL && ct->kind == CT_TY_STRUCT) {
+                    expr->as.struct_lit.type_name = ct->name;
+                }
             }
         }
         for (size_t i = 0; i < expr->as.struct_lit.field_count; i++) {

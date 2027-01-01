@@ -2976,6 +2976,11 @@ static TypeId check_expr_inner(SemaCtx *ctx, const AstExpr *expr,
         return e->type_id;
     }
     case AST_EXPR_STRUCT_LIT: {
+        if (expr->as.struct_lit.type_call != NULL ||
+            expr->as.struct_lit.type_name == SYM_INVALID) {
+            expr_map_put(ctx->mod, expr, TYPE_ERROR, 0, 0);
+            return TYPE_ERROR;
+        }
         SemaStruct *s = lookup_struct_or_self(ctx, expr->as.struct_lit.type_name);
         if (s == NULL) {
             diag_error(

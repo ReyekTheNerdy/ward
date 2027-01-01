@@ -1056,6 +1056,85 @@ TEST(test_e2e_comptime_before_self_dot_call) {
     ASSERT_STREQ(err, "");
 }
 
+/* 17. Raw pointer types (`*const T` / `*mut T`) in comptime type arguments
+ * and direct struct literals on `comptime -> type` calls (including cross-mod). */
+TEST(test_e2e_raw_ptr_in_comptime_type_arg_and_type_call_struct_lit) {
+    {
+        char out[512];
+        char err[2048];
+        const char *src =
+            "extern \"C\" fn puts(s: *const u8) -> i32;\n"
+            "fn Boxed(comptime T: type) -> type {\n"
+            "    return struct {\n"
+            "        pub val: T,\n"
+            "        pub fn new(v: T) -> Self { return Self { val: v }; }\n"
+            "    };\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "    let x: u8 = 42;\n"
+            "    let b: Boxed(*const u8) = Boxed(*const u8) { val: (&x) as *const u8 };\n"
+            "    let c: Boxed(*const u8) = Boxed(*const u8)::new((&x) as *const u8);\n"
+            "    let v1: u8 = unsafe { *b.val };\n"
+            "    let v2: u8 = unsafe { *c.val };\n"
+            "    if v1 != 42 || v2 != 42 { return 1; }\n"
+            "    unsafe { puts(\"raw ptr type arg ok\"); }\n"
+            "    return 0;\n"
+            "}\n";
+        int rc = run_wd_src(src, false, out, sizeof(out), err, sizeof(err));
+        if (rc != 0) {
+            fprintf(stderr, "raw ptr type arg e2e failed (rc=%d):\n%s\n", rc,
+                    err);
+        }
+        ASSERT_EQ_INT(rc, 0);
+        ASSERT_STREQ(out, "raw ptr type arg ok\n");
+        ASSERT_STREQ(err, "");
+    }
+
+    /* Cross-module `boxed::Boxed(*mut i32) { val: ... }` */
+    {
+        char dir_tmpl[] = "/tmp/ward_rawptr_lit_XXXXXX";
+        char *dir = mkdtemp(dir_tmpl);
+        ASSERT_NOT_NULL(dir);
+
+        char mod_path[256];
+        char main_path[256];
+        (void)snprintf(mod_path, sizeof(mod_path), "%s/boxed.wd", dir);
+        (void)snprintf(main_path, sizeof(main_path), "%s/main.wd", dir);
+
+        const char *mod_src =
+            "pub fn Boxed(comptime T: type) -> type {\n"
+            "    return struct {\n"
+            "        pub val: T,\n"
+            "    };\n"
+            "}\n";
+        const char *main_src =
+            "mod boxed;\n"
+            "fn main() -> i32 {\n"
+            "    var x: i32 = 42;\n"
+            "    let b: boxed::Boxed(*mut i32) = boxed::Boxed(*mut i32) { val: (&mut x) as *mut i32 };\n"
+            "    return unsafe { *b.val };\n"
+            "}\n";
+
+        FILE *f = fopen(mod_path, "wb");
+        ASSERT_NOT_NULL(f);
+        (void)fwrite(mod_src, 1, strlen(mod_src), f);
+        fclose(f);
+        FILE *mf = fopen(main_path, "wb");
+        ASSERT_NOT_NULL(mf);
+        (void)fwrite(main_src, 1, strlen(main_src), mf);
+        fclose(mf);
+
+        char out[512];
+        char err[2048];
+        const char *ward = get_ward_bin();
+        const char *argv[] = {ward, "run", main_path, NULL};
+        int rc = run_ward(argv, out, sizeof(out), err, sizeof(err));
+        ASSERT_EQ_INT(rc, 42);
+        ASSERT_STREQ(err, "");
+        (void)ward_plat_rm_rf(dir);
+    }
+}
+
 int main(void) {
     RUN_TEST(test_e2e_trait_non_receiver_self_and_object_safety);
     RUN_TEST(test_e2e_primitive_trait_method_calls);
@@ -1073,5 +1152,6 @@ int main(void) {
     RUN_TEST(test_e2e_slice_type_in_expression_position);
     RUN_TEST(test_e2e_conditional_trait_impl_on_comptime_struct);
     RUN_TEST(test_e2e_comptime_before_self_dot_call);
+    RUN_TEST(test_e2e_raw_ptr_in_comptime_type_arg_and_type_call_struct_lit);
     return TEST_REPORT("stdlib_compat_e2e");
 }

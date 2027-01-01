@@ -1152,6 +1152,42 @@ TEST(test_parse_type_call_assoc_path) {
     fixture_free(&fx);
 }
 
+TEST(test_parse_raw_ptr_type_expr_and_type_call_struct_lit) {
+    const char *src =
+        "fn main() -> i32 {\n"
+        "    let b: Boxed(*const u8) = Boxed(*const u8) { val: p };\n"
+        "    let c = Vec(*mut *const u8)::with_capacity(4);\n"
+        "    let d = mod_a::Boxed(*const [u8; 4]) { val: q, };\n"
+        "    let e = EmptyBox(*mut i32) {};\n"
+        "    let s = (*const u8).size();\n"
+        "    let x = *p;\n"
+        "    let y = **pp;\n"
+        "    if check(x) {\n"
+        "        while more(y) {\n"
+        "            return 1;\n"
+        "        }\n"
+        "    }\n"
+        "    return 0;\n"
+        "}\n";
+    ParseFixture fx;
+    fixture_init(&fx, src);
+    AstModule *mod = parser_parse_module(&fx.parser);
+    ASSERT_NOT_NULL(mod);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+
+    char buf[2048];
+    size_t len = ast_dump_module(mod, &fx.interner, buf, sizeof(buf));
+    ASSERT_TRUE(len > 0);
+    ASSERT_STR_CONTAINS(buf, "(type-call Boxed (type-lit (*const u8)))");
+    ASSERT_STR_CONTAINS(
+        buf, "(struct-lit (call Boxed (type-lit (*const u8))) ((val p)))");
+    ASSERT_STR_CONTAINS(
+        buf, "(call (call Vec (type-lit (*mut (*const u8))))::with_capacity 4)");
+    ASSERT_STR_CONTAINS(buf, "(* p)");
+    ASSERT_STR_CONTAINS(buf, "(* (* pp))");
+    fixture_free(&fx);
+}
+
 int main(void) {
     RUN_TEST(test_parse_pratt_precedence_and_associativity);
     RUN_TEST(test_parse_extern_c_and_pointer_types);
@@ -1183,5 +1219,6 @@ int main(void) {
     RUN_TEST(test_parse_generic_comptime_impl_blocks);
     RUN_TEST(test_parse_comptime_multi_trait_bounds);
     RUN_TEST(test_parse_type_call_assoc_path);
+    RUN_TEST(test_parse_raw_ptr_type_expr_and_type_call_struct_lit);
     return TEST_REPORT("parser");
 }

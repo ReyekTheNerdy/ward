@@ -435,7 +435,11 @@ static void dump_expr(AstWriter *w, const AstExpr *expr) {
         break;
     case AST_EXPR_STRUCT_LIT:
         aw_puts(w, "(struct-lit ");
-        aw_sym(w, expr->as.struct_lit.type_name);
+        if (expr->as.struct_lit.type_call != NULL) {
+            dump_expr(w, expr->as.struct_lit.type_call);
+        } else {
+            aw_sym(w, expr->as.struct_lit.type_name);
+        }
         aw_puts(w, " (");
         for (size_t i = 0; i < expr->as.struct_lit.field_count; i++) {
             if (i > 0) {
@@ -1114,6 +1118,10 @@ static AstExpr *clone_expr(Arena *arena, const AstExpr *expr) {
         out->as.field.base = clone_expr(arena, expr->as.field.base);
         break;
     case AST_EXPR_STRUCT_LIT:
+        if (expr->as.struct_lit.type_call != NULL) {
+            out->as.struct_lit.type_call =
+                clone_expr(arena, expr->as.struct_lit.type_call);
+        }
         if (expr->as.struct_lit.field_count > 0) {
             size_t n = expr->as.struct_lit.field_count;
             out->as.struct_lit.fields = ARENA_NEW_ARRAY(arena, AstFieldInit, n);

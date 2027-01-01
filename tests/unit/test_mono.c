@@ -1465,6 +1465,89 @@ TEST(test_mono_conditional_impl_on_comptime_struct_and_comptime_before_self) {
     }
 }
 
+TEST(test_mono_raw_ptr_comptime_type_arg_and_type_call_struct_lit) {
+    /* Positive: raw pointer types (*const T / *mut T) in expression position,
+     * comptime type-call arguments, reflection, local type alias, conditional
+     * impl matching `Boxed(*const T)`, and direct `Boxed(...) { ... }` struct
+     * literals (including chained method calls). */
+    {
+        MonoFixture fx;
+        fixture_run(
+            &fx,
+            "trait PtrTag {\n"
+            "    fn kind_score(self: &Self) -> i32;\n"
+            "}\n"
+            "fn Boxed(comptime T: type) -> type {\n"
+            "    return struct {\n"
+            "        pub val: T,\n"
+            "        pub fn new(v: T) -> Self { return Self { val: v }; }\n"
+            "        pub fn get(self: &Self) -> T { return self.val; }\n"
+            "    };\n"
+            "}\n"
+            "impl(comptime T: type) PtrTag for Boxed(*const T) {\n"
+            "    fn kind_score(self: &Self) -> i32 { return 7; }\n"
+            "}\n"
+            "fn size_of(comptime T: type) -> usize {\n"
+            "    return T.size() as usize;\n"
+            "}\n"
+            "fn id_ptr(comptime T: type, p: *const T) -> *const T {\n"
+            "    return p;\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "    let x: u8 = 15;\n"
+            "    let b: Boxed(*const u8) = Boxed(*const u8) { val: (&x) as *const u8 };\n"
+            "    let v1: i32 = unsafe { *(b.val) } as i32;\n" /* 15 */
+            "    let score: i32 = b.kind_score();\n" /* 7 */
+            "    var y: i32 = 10;\n"
+            "    let p2: *mut i32 = Boxed(*mut i32) { val: (&mut y) as *mut i32 }.get();\n"
+            "    let v2: i32 = unsafe { *p2 };\n" /* 10 */
+            "    let b3: Boxed(*const u8) = Boxed(*const u8)::new(id_ptr(u8, (&x) as *const u8));\n"
+            "    let v3: i32 = unsafe { *(b3.get()) } as i32;\n" /* 15 */
+            "    let P = *const u8;\n"
+            "    let s1: usize = size_of(*const u8);\n"
+            "    let s2: usize = size_of(*mut *const u8);\n"
+            "    let s3: usize = (*const u8).size() as usize;\n"
+            "    let s4: usize = P.size() as usize;\n"
+            "    let s5: usize = (&*const u8).size() as usize;\n"
+            "    let s6: usize = [*const u8; 2].size() as usize;\n"
+            "    let s7: usize = (&[*const u8]).size() as usize;\n"
+            "    if s1 == 0 || s1 != s2 || s1 != s3 || s1 != s4 || s1 != s5 || s6 != s1 * 2 || s7 == 0 {\n"
+            "        return 1;\n"
+            "    }\n"
+            "    return v1 + score + v2 + v3 - 5;\n" /* 15 + 7 + 10 + 15 - 5 = 42 */
+            "}\n");
+
+        ASSERT_TRUE(fx.mono_ok);
+        ASSERT_TRUE(fx.sema_ok);
+        ASSERT_TRUE(fx.borrowck_ok);
+        ASSERT_FALSE(diag_has_errors(&fx.diags));
+        ASSERT_NOT_NULL(fx.mir);
+
+        char c_buf[32768];
+        ASSERT_EQ_INT(compile_and_exec_mir(fx.mir, c_buf, sizeof(c_buf)), 42);
+        fixture_free(&fx);
+    }
+
+    /* Negative: struct literal whose `type_call` does not return a struct -> E0504 */
+    {
+        MonoFixture fx;
+        fixture_run(
+            &fx,
+            "fn Identity(comptime T: type) -> type {\n"
+            "    return T;\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "    let x = Identity(*const u8) { val: 0 };\n"
+            "    let _ = x;\n"
+            "    return 0;\n"
+            "}\n");
+
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0504");
+        fixture_free(&fx);
+    }
+}
+
 int main(void) {
     RUN_TEST(test_mono_generic_max_i32_and_u8);
     RUN_TEST(test_mono_comptime_value_param_nested_and_recursive);
@@ -1483,5 +1566,6 @@ int main(void) {
     RUN_TEST(test_mono_comptime_multi_trait_bounds);
     RUN_TEST(test_mono_type_call_assoc_nested_and_slice_type_expr);
     RUN_TEST(test_mono_conditional_impl_on_comptime_struct_and_comptime_before_self);
+    RUN_TEST(test_mono_raw_ptr_comptime_type_arg_and_type_call_struct_lit);
     return TEST_REPORT("mono");
 }

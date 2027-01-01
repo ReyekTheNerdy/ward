@@ -982,7 +982,9 @@ static void rw_expr_inner(RewriteCtx *rc, AstExpr *e) {
         rw_expr(rc, e->as.field.base);
         return;
     case AST_EXPR_STRUCT_LIT:
-        if (e->as.struct_lit.mod_path_len > 0) {
+        if (e->as.struct_lit.type_call != NULL) {
+            rw_expr(rc, e->as.struct_lit.type_call);
+        } else if (e->as.struct_lit.mod_path_len > 0) {
             e->as.struct_lit.type_name = rw_resolve_qualified(
                 rc, e->as.struct_lit.mod_path, e->as.struct_lit.mod_path_spans,
                 e->as.struct_lit.mod_path_len, e->as.struct_lit.type_name,

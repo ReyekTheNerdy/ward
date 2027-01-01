@@ -1814,6 +1814,26 @@ static AstExpr *parse_prefix_expr_inner(Parser *p) {
     case TOK_TILDE:
     case TOK_STAR:
     case TOK_AMP: {
+        if (tok.kind == TOK_STAR) {
+            Parser saved_star = *p;
+            advance(p);
+            if (check(p, TOK_KW_CONST) || check(p, TOK_KW_MUT)) {
+                *p = saved_star;
+                AstType *ty = parse_type(p);
+                if (ty == NULL) {
+                    return NULL;
+                }
+                AstExpr *e = ARENA_NEW(p->arena, AstExpr);
+                if (e == NULL) {
+                    return NULL;
+                }
+                e->kind = AST_EXPR_TYPE_LIT;
+                e->span = ty->span;
+                e->as.type_lit = ty;
+                return e;
+            }
+            *p = saved_star;
+        }
         advance(p);
         AstUnaryOp uop = AST_UN_NEG;
         if (tok.kind == TOK_MINUS) {
@@ -1961,6 +1981,73 @@ static AstExpr *parse_expr_inner(Parser *p, int min_bp) {
             path->as.path.member = p->prev.sym;
             path->as.path.member_span = p->prev.span;
             lhs = path;
+            continue;
+        }
+        if (p->allow_struct_lit && check(p, TOK_LBRACE) && 80 >= min_bp &&
+            lhs->kind == AST_EXPR_CALL) {
+            chain_depth++;
+            advance(p); /* consume '{' */
+            AstFieldInit *fields = NULL;
+            size_t count = 0;
+            size_t cap = 0;
+            if (!check(p, TOK_RBRACE)) {
+                for (;;) {
+                    if (!expect(p, TOK_IDENT, "E0201")) {
+                        return NULL;
+                    }
+                    SymId fname = p->prev.sym;
+                    Span fname_span = p->prev.span;
+                    if (!expect(p, TOK_COLON, "E0201")) {
+                        return NULL;
+                    }
+                    bool saved = p->allow_struct_lit;
+                    p->allow_struct_lit = true;
+                    AstExpr *val = parse_expr(p, 0);
+                    p->allow_struct_lit = saved;
+                    if (val == NULL) {
+                        return NULL;
+                    }
+                    if (count == cap) {
+                        size_t new_cap = cap == 0 ? 4 : cap * 2;
+                        AstFieldInit *next =
+                            ARENA_NEW_ARRAY(p->arena, AstFieldInit, new_cap);
+                        if (next == NULL) {
+                            return NULL;
+                        }
+                        if (count > 0) {
+                            memcpy(next, fields, count * sizeof(AstFieldInit));
+                        }
+                        fields = next;
+                        cap = new_cap;
+                    }
+                    fields[count].name = fname;
+                    fields[count].name_span = fname_span;
+                    fields[count].value = val;
+                    fields[count].span = span_merge(fname_span, val->span);
+                    count++;
+
+                    if (!match(p, TOK_COMMA)) {
+                        break;
+                    }
+                    if (check(p, TOK_RBRACE)) {
+                        break;
+                    }
+                }
+            }
+            if (!expect(p, TOK_RBRACE, "E0201")) {
+                return NULL;
+            }
+            AstExpr *sl = ARENA_NEW(p->arena, AstExpr);
+            if (sl == NULL) {
+                return NULL;
+            }
+            sl->kind = AST_EXPR_STRUCT_LIT;
+            sl->span = span_merge(lhs->span, p->prev.span);
+            sl->as.struct_lit.type_call = lhs;
+            sl->as.struct_lit.type_span = lhs->span;
+            sl->as.struct_lit.fields = fields;
+            sl->as.struct_lit.field_count = count;
+            lhs = sl;
             continue;
         }
         if (check(p, TOK_DOT) && 80 >= min_bp) {
