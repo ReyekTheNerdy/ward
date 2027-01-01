@@ -152,7 +152,7 @@ static TokenKind classify_keyword(const char *s, size_t len) {
     return TOK_IDENT;
 }
 
-static void skip_ws_and_comments(Lexer *lexer) {
+static bool skip_ws_and_comments(Lexer *lexer, Token *out_err) {
     while (lexer->pos < lexer->len) {
         char c = lexer->src[lexer->pos];
         if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
@@ -167,8 +167,36 @@ static void skip_ws_and_comments(Lexer *lexer) {
             }
             continue;
         }
+        if (c == '/' && lexer->pos + 1 < lexer->len &&
+            lexer->src[lexer->pos + 1] == '*') {
+            size_t start = lexer->pos;
+            lexer->pos += 2;
+            bool closed = false;
+            while (lexer->pos + 1 < lexer->len) {
+                if (lexer->src[lexer->pos] == '*' &&
+                    lexer->src[lexer->pos + 1] == '/') {
+                    lexer->pos += 2;
+                    closed = true;
+                    break;
+                }
+                lexer->pos++;
+            }
+            if (!closed) {
+                lexer->pos = lexer->len;
+                Span span = span_make(lexer->file_id, (uint32_t)start, 2);
+                diag_error(lexer->diags, "E0102", span,
+                           "unterminated block comment");
+                if (out_err != NULL) {
+                    *out_err = make_token(TOK_ERROR, lexer->file_id, start,
+                                          lexer->pos);
+                }
+                return false;
+            }
+            continue;
+        }
         break;
     }
+    return true;
 }
 
 static Token lex_ident_or_keyword(Lexer *lexer) {
@@ -729,7 +757,10 @@ Token lexer_next(Lexer *lexer) {
         return make_token(TOK_EOF, FILE_ID_INVALID, 0, 0);
     }
 
-    skip_ws_and_comments(lexer);
+    Token err_tok;
+    if (!skip_ws_and_comments(lexer, &err_tok)) {
+        return err_tok;
+    }
 
     if (lexer->pos >= lexer->len) {
         return make_token(TOK_EOF, lexer->file_id, lexer->len, lexer->len);

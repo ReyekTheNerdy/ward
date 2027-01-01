@@ -548,6 +548,103 @@ TEST(test_lex_char_byte_float_and_lifetime_disambiguation) {
     fixture_free(&fx);
 }
 
+TEST(test_lex_block_comments_non_nesting) {
+    /* Inline, empty, multi-line, extra stars, interaction with //, and spans */
+    {
+        const char *src =
+            "/* leading\n"
+            " * multi-line comment\n"
+            " */\n"
+            "let/*sep*/x = /**/ 10 /***/ / /* * / */ 2;\n"
+            "// /* block start inside line comment\n"
+            "let y = /* // line comment inside block\n"
+            "*/ 3;\n";
+        LexFixture fx;
+        fixture_init(&fx, src);
+
+        Token t_let = lexer_next(&fx.lexer);
+        ASSERT_EQ_INT(t_let.kind, TOK_KW_LET);
+        SourceLoc loc;
+        ASSERT_TRUE(source_map_loc(&fx.sm, t_let.span.file_id,
+                                   t_let.span.offset, &loc));
+        ASSERT_EQ_UINT(loc.line, 4);
+        ASSERT_EQ_UINT(loc.col, 1);
+
+        Token t_x = lexer_next(&fx.lexer);
+        ASSERT_EQ_INT(t_x.kind, TOK_IDENT);
+        ASSERT_STREQ(interner_cstr(&fx.interner, t_x.sym), "x");
+
+        ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_EQ);
+        Token t_10 = lexer_next(&fx.lexer);
+        ASSERT_EQ_INT(t_10.kind, TOK_INT_LIT);
+        ASSERT_EQ_UINT(t_10.int_val, 10);
+        ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_SLASH);
+        Token t_2 = lexer_next(&fx.lexer);
+        ASSERT_EQ_INT(t_2.kind, TOK_INT_LIT);
+        ASSERT_EQ_UINT(t_2.int_val, 2);
+        ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_SEMI);
+
+        ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_KW_LET);
+        Token t_y = lexer_next(&fx.lexer);
+        ASSERT_EQ_INT(t_y.kind, TOK_IDENT);
+        ASSERT_STREQ(interner_cstr(&fx.interner, t_y.sym), "y");
+        ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_EQ);
+        Token t_3 = lexer_next(&fx.lexer);
+        ASSERT_EQ_INT(t_3.kind, TOK_INT_LIT);
+        ASSERT_EQ_UINT(t_3.int_val, 3);
+        ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_SEMI);
+        ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_EOF);
+        ASSERT_FALSE(diag_has_errors(&fx.diags));
+        fixture_free(&fx);
+    }
+
+    /* Strictly non-nesting: closes at the first closing delimiter */
+    {
+        LexFixture fx;
+        fixture_init(&fx, "/* outer /* inner */ let ok = 1; /* a /* b */ */");
+
+        ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_KW_LET);
+        Token t_ok = lexer_next(&fx.lexer);
+        ASSERT_EQ_INT(t_ok.kind, TOK_IDENT);
+        ASSERT_STREQ(interner_cstr(&fx.interner, t_ok.sym), "ok");
+        ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_EQ);
+        ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_INT_LIT);
+        ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_SEMI);
+        /* Trailing `* /` after non-nested close lexes as STAR + SLASH */
+        ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_STAR);
+        ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_SLASH);
+        ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_EOF);
+        ASSERT_FALSE(diag_has_errors(&fx.diags));
+        fixture_free(&fx);
+    }
+
+    /* Unterminated block comments (EOF, slash-star-slash, bare opener, trailing star) */
+    {
+        const char *cases[] = {
+            "let a = 1; /* unterminated\nstill going",
+            "/*/",
+            "/*",
+            "/* *",
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            LexFixture fx;
+            fixture_init(&fx, cases[i]);
+            Token tok;
+            do {
+                tok = lexer_next(&fx.lexer);
+            } while (tok.kind != TOK_ERROR && tok.kind != TOK_EOF);
+            ASSERT_EQ_INT(tok.kind, TOK_ERROR);
+            ASSERT_TRUE(diag_has_errors(&fx.diags));
+            ASSERT_EQ_UINT(fx.diags.error_count, 1);
+            ASSERT_STREQ(fx.diags.items[0].code, "E0102");
+            ASSERT_STR_CONTAINS(fx.diags.items[0].message, "block comment");
+            ASSERT_EQ_UINT(fx.diags.items[0].span.len, 2);
+            ASSERT_EQ_INT(lexer_next(&fx.lexer).kind, TOK_EOF);
+            fixture_free(&fx);
+        }
+    }
+}
+
 int main(void) {
     RUN_TEST(test_lex_keywords_and_identifiers);
     RUN_TEST(test_lex_operators_and_punctuation);
@@ -565,5 +662,6 @@ int main(void) {
     RUN_TEST(test_lex_v02_unsafe_keyword);
     RUN_TEST(test_lex_v02_mod_pub_use_keywords);
     RUN_TEST(test_lex_char_byte_float_and_lifetime_disambiguation);
+    RUN_TEST(test_lex_block_comments_non_nesting);
     return TEST_REPORT("lexer");
 }

@@ -8,7 +8,8 @@ This document specifies the exact lexical and syntactic grammar implemented by t
 
 ### Whitespace & Comments
 - **Whitespace:** ASCII space (`' '`), horizontal tab (`'\t'`), carriage return (`'\r'`), newline (`'\n'`).
-- **Line comments:** `//` through the end of the line (`'\n'` or EOF). Block comments are not yet implemented.
+- **Line comments:** `//` through the end of the line (`'\n'` or EOF).
+- **Block comments (non-nesting):** `/*` through the first matching `*/` (may span multiple lines; does not nest). Reaching EOF before `*/` reports `E0102`.
 
 ### Keywords
 Ward v0.2 reserves **30 keywords**:
@@ -218,7 +219,7 @@ FieldInit     ::= IDENT ":" Expr
 | Code | Stage | Meaning |
 | :--- | :--- | :--- |
 | `E0101` | Lexer | Unexpected / invalid character |
-| `E0102` | Lexer | Unterminated string literal |
+| `E0102` | Lexer | Unterminated string/char/byte literal or block comment |
 | `E0103` | Lexer | Invalid escape sequence in string literal |
 | `E0104` | Lexer | Integer literal overflow |
 | `E0201` | Parser | Unexpected token, syntax error, or maximum nesting depth exceeded (256) |
