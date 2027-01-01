@@ -1240,7 +1240,12 @@ static void rewrite_module_ast(ModLoader *ld, ModDef *m) {
             }
             break;
         }
-        case AST_ITEM_IMPL:
+        case AST_ITEM_IMPL: {
+            size_t saved_locals = rc.local_count;
+            for (size_t p = 0; p < item->param_count; p++) {
+                rw_type(&rc, item->params[p].type);
+                rw_push_local(&rc, item->params[p].name);
+            }
             if (item->target_type != NULL) {
                 rw_type(&rc, item->target_type);
             } else if (item->target_mod_path_len > 0) {
@@ -1268,7 +1273,9 @@ static void rewrite_module_ast(ModLoader *ld, ModDef *m) {
             for (size_t j = 0; j < item->method_count; j++) {
                 rw_fn_item(&rc, item->methods[j], false);
             }
+            rc.local_count = saved_locals;
             break;
+        }
         case AST_ITEM_CONST:
         case AST_ITEM_STATIC: {
             const ModExport *exp = mod_find_export(m, item->name);

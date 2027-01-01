@@ -380,11 +380,214 @@ TEST(test_e2e_impl_on_concrete_option_and_result) {
     ASSERT_STREQ(err, "");
 }
 
+/* 6. Generic `impl(comptime ...)` on Option<T>, Result<T, E>, Option<&'a T>,
+ * and &[T] with lifetimes, `as_ref`/`as_mut`, and Strategy A laziness. */
+TEST(test_e2e_generic_impl_option_result_and_lifetimes) {
+    char out[512];
+    char err[2048];
+
+    const char *src =
+        "impl(comptime T: type) Option<T> {\n"
+        "    pub fn is_some(self: &Self) -> bool {\n"
+        "        return match self {\n"
+        "            Some(_) => true,\n"
+        "            None => false,\n"
+        "        };\n"
+        "    }\n"
+        "    pub fn is_none(self: &Self) -> bool {\n"
+        "        return !self.is_some();\n"
+        "    }\n"
+        "    pub fn as_ref(self: &Self) -> Option<&T> {\n"
+        "        return match self {\n"
+        "            Some(v) => Some(v),\n"
+        "            None => None,\n"
+        "        };\n"
+        "    }\n"
+        "    pub fn as_mut(self: &mut Self) -> Option<&mut T> {\n"
+        "        return match self {\n"
+        "            Some(v) => Some(v),\n"
+        "            None => None,\n"
+        "        };\n"
+        "    }\n"
+        "    pub fn unwrap_or(self: Self, fallback: T) -> T {\n"
+        "        return match self {\n"
+        "            Some(v) => v,\n"
+        "            None => fallback,\n"
+        "        };\n"
+        "    }\n"
+        "}\n"
+        "impl<'a>(comptime T: type) Option<&'a T> {\n"
+        "    pub fn copied(self: Self) -> Option<T> {\n"
+        "        comptime assert(T.is_copy(), \"copied requires Copy T\");\n"
+        "        return match self {\n"
+        "            Some(r) => Some(*r),\n"
+        "            None => None,\n"
+        "        };\n"
+        "    }\n"
+        "}\n"
+        "impl(comptime T: type, comptime E: type) Result<T, E> {\n"
+        "    pub fn as_ref(self: &Self) -> Result<&T, &E> {\n"
+        "        return match self {\n"
+        "            Ok(v) => Ok(v),\n"
+        "            Err(e) => Err(e),\n"
+        "        };\n"
+        "    }\n"
+        "    pub fn unwrap_or(self: Self, fallback: T) -> T {\n"
+        "        return match self {\n"
+        "            Ok(v) => v,\n"
+        "            Err(_) => fallback,\n"
+        "        };\n"
+        "    }\n"
+        "}\n"
+        "impl(comptime T: type) &[T] {\n"
+        "    pub fn first_opt(self: &Self) -> Option<&T> {\n"
+        "        if (*self).len() == 0 {\n"
+        "            return None;\n"
+        "        }\n"
+        "        return Some(&(*self)[0]);\n"
+        "    }\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    var o: Option<i32> = Some(10);\n"
+        "    if let Some(p) = o.as_mut() {\n"
+        "        *p = 20;\n"
+        "    }\n"
+        "    let c: i32 = o.as_ref().copied().unwrap_or(0);\n" /* 20 */
+        "    let none_i32: Option<i32> = None;\n"
+        "    if !none_i32.is_none() { return 1; }\n"
+        "    let r: Result<i32, u8> = Ok(12);\n"
+        "    let rr: i32 = match r.as_ref() {\n"
+        "        Ok(p) => *p,\n"
+        "        Err(_) => 0,\n"
+        "    };\n" /* 12 */
+        "    let arr: [i32; 2] = [10, 99];\n"
+        "    let sl: &[i32] = &arr[..];\n"
+        "    let f: i32 = sl.first_opt().copied().unwrap_or(0);\n" /* 10 */
+        "    return c + rr + f;\n" /* 20 + 12 + 10 = 42 */
+        "}\n";
+
+    int rc = run_wd_src(src, false, out, sizeof(out), err, sizeof(err));
+    if (rc != 42) {
+        fprintf(stderr, "generic impl Option/Result/lifetimes failed (rc=%d):\n%s\n",
+                rc, err);
+    }
+    ASSERT_EQ_INT(rc, 42);
+    ASSERT_STREQ(err, "");
+}
+
+/* 7. Cross-module generic `impl(comptime ...)` with `pub` and private method
+ * visibility enforcement (`E0311`). */
+TEST(test_e2e_generic_impl_cross_module_visibility) {
+    char dir_tmpl[] = "/tmp/ward_gimpl_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    ASSERT_NOT_NULL(dir);
+
+    char opt_path[256];
+    char main_path[256];
+    (void)snprintf(opt_path, sizeof(opt_path), "%s/opt_ext.wd", dir);
+    (void)snprintf(main_path, sizeof(main_path), "%s/main.wd", dir);
+
+    const char *opt_src =
+        "pub trait MyEq {\n"
+        "    fn my_eq(self: &Self, other: &Self) -> bool;\n"
+        "}\n"
+        "impl MyEq for i32 {\n"
+        "    fn my_eq(self: &Self, other: &Self) -> bool {\n"
+        "        return *self == *other;\n"
+        "    }\n"
+        "}\n"
+        "impl(comptime T: type) Option<T> {\n"
+        "    pub fn unwrap_or(self: Self, fallback: T) -> T {\n"
+        "        return self.inner_unwrap(fallback);\n"
+        "    }\n"
+        "    fn inner_unwrap(self: Self, fallback: T) -> T {\n"
+        "        return match self {\n"
+        "            Some(v) => v,\n"
+        "            None => fallback,\n"
+        "        };\n"
+        "    }\n"
+        "}\n"
+        "impl(comptime T: MyEq) MyEq for Option<T> {\n"
+        "    fn my_eq(self: &Self, other: &Self) -> bool {\n"
+        "        return match self {\n"
+        "            Some(a) => match other {\n"
+        "                Some(b) => a.my_eq(b),\n"
+        "                None => false,\n"
+        "            },\n"
+        "            None => match other {\n"
+        "                Some(_) => false,\n"
+        "                None => true,\n"
+        "            },\n"
+        "        };\n"
+        "    }\n"
+        "}\n";
+
+    FILE *f = fopen(opt_path, "wb");
+    ASSERT_NOT_NULL(f);
+    (void)fwrite(opt_src, 1, strlen(opt_src), f);
+    fclose(f);
+
+    /* Valid cross-module call to pub inherent + trait impl */
+    {
+        const char *main_src =
+            "mod opt_ext;\n"
+            "use opt_ext::MyEq;\n"
+            "fn main() -> i32 {\n"
+            "    let a: Option<i32> = Some(42);\n"
+            "    let b: Option<i32> = Some(42);\n"
+            "    if !a.my_eq(&b) { return 1; }\n"
+            "    return a.unwrap_or(0);\n"
+            "}\n";
+        FILE *mf = fopen(main_path, "wb");
+        ASSERT_NOT_NULL(mf);
+        (void)fwrite(main_src, 1, strlen(main_src), mf);
+        fclose(mf);
+
+        char out[512];
+        char err[2048];
+        const char *ward = get_ward_bin();
+        const char *argv[] = {ward, "run", main_path, NULL};
+        int rc = run_ward(argv, out, sizeof(out), err, sizeof(err));
+        if (rc != 42) {
+            fprintf(stderr, "cross-mod generic impl failed (rc=%d):\n%s\n", rc,
+                    err);
+        }
+        ASSERT_EQ_INT(rc, 42);
+        ASSERT_STREQ(err, "");
+    }
+
+    /* Private method on generic impl in another module must fail with E0311 */
+    {
+        const char *bad_main =
+            "mod opt_ext;\n"
+            "fn main() -> i32 {\n"
+            "    let a: Option<i32> = Some(42);\n"
+            "    return a.inner_unwrap(0);\n"
+            "}\n";
+        FILE *mf = fopen(main_path, "wb");
+        ASSERT_NOT_NULL(mf);
+        (void)fwrite(bad_main, 1, strlen(bad_main), mf);
+        fclose(mf);
+
+        char out[512];
+        char err[2048];
+        const char *ward = get_ward_bin();
+        const char *argv[] = {ward, "check", main_path, NULL};
+        int rc = run_ward(argv, out, sizeof(out), err, sizeof(err));
+        ASSERT_NE(rc, 0);
+        ASSERT_STR_CONTAINS(err, "E0311");
+    }
+
+    (void)ward_plat_rm_rf(dir);
+}
+
 int main(void) {
     RUN_TEST(test_e2e_trait_non_receiver_self_and_object_safety);
     RUN_TEST(test_e2e_primitive_trait_method_calls);
     RUN_TEST(test_e2e_impl_trait_for_ref_str_and_unit);
     RUN_TEST(test_e2e_comptime_unit_type_arg);
     RUN_TEST(test_e2e_impl_on_concrete_option_and_result);
+    RUN_TEST(test_e2e_generic_impl_option_result_and_lifetimes);
+    RUN_TEST(test_e2e_generic_impl_cross_module_visibility);
     return TEST_REPORT("stdlib_compat_e2e");
 }

@@ -841,6 +841,262 @@ TEST(test_mono_enum_generic_methods_and_bounded_comptime) {
     fixture_free(&fx);
 }
 
+TEST(test_mono_generic_impl_option_result_lazy_and_traits) {
+    /* Positive: generic inherent impls (lazy per method, with extra method
+     * comptime params, chained calls) + conditional trait impls (recursive
+     * Option<Option<i32>>, reflection, bounded comptime, and &dyn Trait). */
+    {
+        MonoFixture fx;
+        fixture_run(
+            &fx,
+            "trait Eq {\n"
+            "    fn eq(self: &Self, other: &Self) -> bool;\n"
+            "}\n"
+            "trait Score {\n"
+            "    fn score(self: &Self) -> i32;\n"
+            "}\n"
+            "impl Eq for i32 {\n"
+            "    fn eq(self: &Self, other: &Self) -> bool { return *self == *other; }\n"
+            "}\n"
+            "impl Eq for u8 {\n"
+            "    fn eq(self: &Self, other: &Self) -> bool { return *self == *other; }\n"
+            "}\n"
+            "impl Score for i32 {\n"
+            "    fn score(self: &Self) -> i32 { return *self; }\n"
+            "}\n"
+            "struct NoCopy {\n"
+            "    id: i32,\n"
+            "}\n"
+            "impl NoCopy {\n"
+            "    fn drop(self: &mut Self) {}\n"
+            "}\n"
+            "impl(comptime T: type) Option<T> {\n"
+            "    pub fn is_some(self: &Self) -> bool {\n"
+            "        return match self {\n"
+            "            Some(_) => true,\n"
+            "            None => false,\n"
+            "        };\n"
+            "    }\n"
+            "    pub fn unwrap_or(self: Self, fallback: T) -> T {\n"
+            "        return match self {\n"
+            "            Some(v) => v,\n"
+            "            None => fallback,\n"
+            "        };\n"
+            "    }\n"
+            "    pub fn ok_or(self: Self, comptime E: type, err: E) -> Result<T, E> {\n"
+            "        return match self {\n"
+            "            Some(v) => Ok(v),\n"
+            "            None => Err(err),\n"
+            "        };\n"
+            "    }\n"
+            "    pub fn copy_only(self: &Self) -> T {\n"
+            "        comptime assert(T.is_copy(), \"copy_only requires Copy T\");\n"
+            "        return match *self {\n"
+            "            Some(v) => v,\n"
+            "            None => {\n"
+            "                comptime assert(false, \"unreachable\");\n"
+            "                return match *self { Some(x) => x, None => x };\n"
+            "            },\n"
+            "        };\n"
+            "    }\n"
+            "}\n"
+            "impl(comptime T: type, comptime E: type) Result<T, E> {\n"
+            "    pub fn is_ok(self: &Self) -> bool {\n"
+            "        return match self {\n"
+            "            Ok(_) => true,\n"
+            "            Err(_) => false,\n"
+            "        };\n"
+            "    }\n"
+            "    pub fn ok(self: Self) -> Option<T> {\n"
+            "        return match self {\n"
+            "            Ok(v) => Some(v),\n"
+            "            Err(_) => None,\n"
+            "        };\n"
+            "    }\n"
+            "}\n"
+            "impl(comptime T: Eq) Eq for Option<T> {\n"
+            "    fn eq(self: &Self, other: &Self) -> bool {\n"
+            "        return match self {\n"
+            "            Some(a) => match other {\n"
+            "                Some(b) => a.eq(b),\n"
+            "                None => false,\n"
+            "            },\n"
+            "            None => match other {\n"
+            "                Some(_) => false,\n"
+            "                None => true,\n"
+            "            },\n"
+            "        };\n"
+            "    }\n"
+            "}\n"
+            "impl(comptime T: Eq, comptime E: Eq) Eq for Result<T, E> {\n"
+            "    fn eq(self: &Self, other: &Self) -> bool {\n"
+            "        return match self {\n"
+            "            Ok(a) => match other {\n"
+            "                Ok(b) => a.eq(b),\n"
+            "                Err(_) => false,\n"
+            "            },\n"
+            "            Err(a) => match other {\n"
+            "                Ok(_) => false,\n"
+            "                Err(b) => a.eq(b),\n"
+            "            },\n"
+            "        };\n"
+            "    }\n"
+            "}\n"
+            "impl(comptime T: Score) Score for Option<T> {\n"
+            "    fn score(self: &Self) -> i32 {\n"
+            "        return match self {\n"
+            "            Some(v) => v.score(),\n"
+            "            None => 0,\n"
+            "        };\n"
+            "    }\n"
+            "}\n"
+            "fn check_eq(comptime T: Eq, a: &T, b: &T) -> bool {\n"
+            "    return a.eq(b);\n"
+            "}\n"
+            "fn dyn_score(s: &dyn Score) -> i32 {\n"
+            "    return s.score();\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "    comptime assert(Option<i32>.implements(Eq), \"Option<i32>: Eq\");\n"
+            "    comptime assert(Option<Option<i32>>.implements(Eq), \"nested Option: Eq\");\n"
+            "    comptime assert(!Option<NoCopy>.implements(Eq), \"Option<NoCopy>: !Eq\");\n"
+            "    comptime assert(Result<i32, u8>.implements(Eq), \"Result<i32, u8>: Eq\");\n"
+            "    comptime assert(!Result<i32, NoCopy>.implements(Eq), \"Result<i32, NoCopy>: !Eq\");\n"
+            "    let nc: Option<NoCopy> = Some(NoCopy { id: 1 });\n"
+            "    if !nc.is_some() { return 1; }\n" /* copy_only is NEVER instantiated! */
+            "    let o1: Option<i32> = Some(20);\n"
+            "    let o2: Option<i32> = Some(20);\n"
+            "    let n1: Option<Option<i32>> = Some(Some(5));\n"
+            "    let n2: Option<Option<i32>> = Some(Some(5));\n"
+            "    let r1: Result<i32, u8> = Ok(10);\n"
+            "    let r2: Result<i32, u8> = Ok(10);\n"
+            "    if !check_eq(Option<i32>, &o1, &o2) { return 2; }\n"
+            "    if !check_eq(Option<Option<i32>>, &n1, &n2) { return 3; }\n"
+            "    if !check_eq(Result<i32, u8>, &r1, &r2) { return 4; }\n"
+            "    let s_dyn: i32 = dyn_score(&o1);\n" /* 20 */
+            "    let chained: i32 = r1.ok().unwrap_or(0);\n" /* 10 */
+            "    let chained2: i32 = Some(12).ok_or(u8, 0).ok().unwrap_or(0);\n" /* 12 */
+            "    return s_dyn + chained + chained2;\n" /* 42 */
+            "}\n");
+
+        ASSERT_TRUE(fx.mono_ok);
+        ASSERT_TRUE(fx.sema_ok);
+        ASSERT_TRUE(fx.borrowck_ok);
+        ASSERT_FALSE(diag_has_errors(&fx.diags));
+        ASSERT_NOT_NULL(fx.mir);
+
+        char c_buf[32768];
+        ASSERT_EQ_INT(compile_and_exec_mir(fx.mir, c_buf, sizeof(c_buf)), 42);
+        fixture_free(&fx);
+    }
+
+    /* Negative: bounded comptime rejects Option<NoEq> when NoEq doesn't impl Eq */
+    {
+        MonoFixture fx;
+        fixture_run(
+            &fx,
+            "trait Eq { fn eq(self: &Self, other: &Self) -> bool; }\n"
+            "struct NoEq { x: i32 }\n"
+            "impl(comptime T: Eq) Eq for Option<T> {\n"
+            "    fn eq(self: &Self, other: &Self) -> bool { return true; }\n"
+            "}\n"
+            "fn check_eq(comptime T: Eq, a: &T, b: &T) -> bool {\n"
+            "    return a.eq(b);\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "    let a: Option<NoEq> = None;\n"
+            "    let b: Option<NoEq> = None;\n"
+            "    if check_eq(Option<NoEq>, &a, &b) { return 0; }\n"
+            "    return 1;\n"
+            "}\n");
+
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0504");
+        fixture_free(&fx);
+    }
+}
+
+TEST(test_mono_generic_impl_map_arrays_repeated_params_and_drops) {
+    /* Option::map with fn ptr + extra comptime U, generic fn calling Option
+     * method, repeated param Result<T, T>, [T; N] comptime len param, and
+     * deterministic drops on non-Copy Option<Res>. */
+    MonoFixture fx;
+    fixture_run(
+        &fx,
+        "static mut DROPS: i32 = 0;\n"
+        "struct Res {\n"
+        "    v: i32,\n"
+        "}\n"
+        "impl Res {\n"
+        "    fn drop(self: &mut Self) {\n"
+        "        unsafe { DROPS = DROPS + 1; }\n"
+        "    }\n"
+        "}\n"
+        "impl(comptime T: type) Option<T> {\n"
+        "    pub fn is_some(self: &Self) -> bool {\n"
+        "        return match self {\n"
+        "            Some(_) => true,\n"
+        "            None => false,\n"
+        "        };\n"
+        "    }\n"
+        "    pub fn unwrap_or(self: Self, fallback: T) -> T {\n"
+        "        return match self {\n"
+        "            Some(v) => v,\n"
+        "            None => fallback,\n"
+        "        };\n"
+        "    }\n"
+        "    pub fn map(self: Self, comptime U: type, f: fn(T) -> U) -> Option<U> {\n"
+        "        return match self {\n"
+        "            Some(v) => Some(f(v)),\n"
+        "            None => None,\n"
+        "        };\n"
+        "    }\n"
+        "}\n"
+        "impl(comptime T: type) Result<T, T> {\n"
+        "    pub fn into_inner(self: Self) -> T {\n"
+        "        return match self {\n"
+        "            Ok(v) => v,\n"
+        "            Err(e) => e,\n"
+        "        };\n"
+        "    }\n"
+        "}\n"
+        "impl(comptime T: type, comptime N: usize) [T; N] {\n"
+        "    pub fn arr_len(self: &Self) -> usize {\n"
+        "        return N;\n"
+        "    }\n"
+        "}\n"
+        "fn double_i32(x: i32) -> i32 { return x * 2; }\n"
+        "fn check_opt(comptime T: type, x: Option<T>) -> bool {\n"
+        "    return x.is_some();\n"
+        "}\n"
+        "fn run_drops() -> i32 {\n"
+        "    let o: Option<Res> = Some(Res { v: 10 });\n"
+        "    let r: Res = o.unwrap_or(Res { v: 99 });\n" /* fallback dropped inside unwrap_or */
+        "    return r.v;\n" /* r dropped at exit */
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    let m: i32 = Some(10).map(i32, double_i32).unwrap_or(0);\n" /* 20 */
+        "    let same_res: Result<i32, i32> = Err(7);\n"
+        "    let s: i32 = same_res.into_inner();\n" /* 7 */
+        "    let arr: [u8; 3] = [1, 2, 3];\n"
+        "    let al: i32 = arr.arr_len() as i32;\n" /* 3 */
+        "    if !check_opt(i32, Some(1)) { return 1; }\n"
+        "    let rv: i32 = run_drops();\n" /* 10, DROPS becomes 2 */
+        "    let d: i32 = unsafe { DROPS };\n" /* 2 */
+        "    return m + s + al + rv + d;\n" /* 20 + 7 + 3 + 10 + 2 = 42 */
+        "}\n");
+
+    ASSERT_TRUE(fx.mono_ok);
+    ASSERT_TRUE(fx.sema_ok);
+    ASSERT_TRUE(fx.borrowck_ok);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_NOT_NULL(fx.mir);
+
+    char c_buf[32768];
+    ASSERT_EQ_INT(compile_and_exec_mir(fx.mir, c_buf, sizeof(c_buf)), 42);
+    fixture_free(&fx);
+}
+
 int main(void) {
     RUN_TEST(test_mono_generic_max_i32_and_u8);
     RUN_TEST(test_mono_comptime_value_param_nested_and_recursive);
@@ -854,5 +1110,7 @@ int main(void) {
     RUN_TEST(test_mono_anon_struct_trait_impls_and_dyn_dispatch);
     RUN_TEST(test_mono_anon_struct_lifetimes_and_borrowck);
     RUN_TEST(test_mono_enum_generic_methods_and_bounded_comptime);
+    RUN_TEST(test_mono_generic_impl_option_result_lazy_and_traits);
+    RUN_TEST(test_mono_generic_impl_map_arrays_repeated_params_and_drops);
     return TEST_REPORT("mono");
 }

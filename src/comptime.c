@@ -116,6 +116,15 @@ typedef struct CtMethodTemplate {
     size_t capture_count;
 } CtMethodTemplate;
 
+typedef struct CtImplSpec {
+    const AstItem *impl_template;
+    uint32_t target_tid;
+    SymId method_name; /* SYM_INVALID for whole trait impl */
+    CtVal *method_ct_args;
+    size_t method_ct_arg_count;
+    SymId mangled_method_name; /* SYM_INVALID for whole trait impl */
+} CtImplSpec;
+
 typedef struct CtBinding {
     SymId name;
     CtSlot *slot;
@@ -178,6 +187,7 @@ typedef struct CtCtx {
     SymId sym_none;
     SymId sym_ok;
     SymId sym_err;
+    SymId sym_take;
 
     CtConstEntry *consts;
     size_t const_count;
@@ -199,10 +209,19 @@ typedef struct CtCtx {
     size_t method_template_count;
     size_t method_template_cap;
 
+    const AstItem **impl_templates;
+    size_t impl_template_count;
+    size_t impl_template_cap;
+
+    CtImplSpec *impl_specs;
+    size_t impl_spec_count;
+    size_t impl_spec_cap;
+
     CtScope *scope;
     uint32_t steps;
     uint32_t call_depth;
     uint32_t eval_depth;
+    uint32_t trait_check_depth;
     uint32_t next_rodata_id;
     uint32_t next_anon_struct_id;
     uint32_t cur_mod_id;
@@ -429,6 +448,7 @@ static uint32_t ct_intern_slice(CtCtx *ctx, uint32_t elem) {
 }
 
 static uint32_t ct_resolve_ast_type(CtCtx *ctx, const AstType *ty);
+static uint32_t ct_resolve_type_for_infer(CtCtx *ctx, const AstType *ty);
 
 static uint32_t ct_find_named_type(CtCtx *ctx, SymId name) {
     if (name == ctx->sym_i8) {
@@ -757,7 +777,8 @@ static const AstItem *ct_find_method_on_struct(const CtCtx *ctx,
                                                SymId method_name) {
     for (size_t i = 0; i < ctx->mod->item_count; i++) {
         const AstItem *it = ctx->mod->items[i];
-        if (it->kind == AST_ITEM_IMPL && it->name == struct_sym) {
+        if (it->kind == AST_ITEM_IMPL && it->param_count == 0 &&
+            it->name == struct_sym) {
             for (size_t m = 0; m < it->method_count; m++) {
                 if (it->methods[m]->name == method_name) {
                     return it->methods[m];
@@ -767,7 +788,8 @@ static const AstItem *ct_find_method_on_struct(const CtCtx *ctx,
     }
     for (size_t i = 0; i < ctx->gen_item_count; i++) {
         const AstItem *it = ctx->gen_items[i];
-        if (it->kind == AST_ITEM_IMPL && it->name == struct_sym) {
+        if (it->kind == AST_ITEM_IMPL && it->param_count == 0 &&
+            it->name == struct_sym) {
             for (size_t m = 0; m < it->method_count; m++) {
                 if (it->methods[m]->name == method_name) {
                     return it->methods[m];
@@ -789,66 +811,124 @@ static const AstItem *ct_find_trait(const CtCtx *ctx, SymId name) {
 }
 
 static uint32_t ct_resolve_ast_type(CtCtx *ctx, const AstType *ty);
+static bool ct_unify_impl_target(CtCtx *ctx, const AstItem *tmpl,
+                                 uint32_t concrete_tid, CtVal *out_bound);
+static void ct_instantiate_trait_impl(CtCtx *ctx, const AstItem *tmpl,
+                                      uint32_t target_tid,
+                                      const CtVal *bound);
+
+static SymId ct_type_sym_name(const CtCtx *ctx, const CtType *t) {
+    if (t == NULL) {
+        return SYM_INVALID;
+    }
+    if (t->kind == CT_TY_STRUCT || t->kind == CT_TY_ENUM) {
+        return t->name;
+    }
+    if (t->kind == CT_TY_I8) {
+        return ctx->sym_i8;
+    }
+    if (t->kind == CT_TY_I16) {
+        return ctx->sym_i16;
+    }
+    if (t->kind == CT_TY_I32) {
+        return ctx->sym_i32;
+    }
+    if (t->kind == CT_TY_U8) {
+        return ctx->sym_u8;
+    }
+    if (t->kind == CT_TY_U16) {
+        return ctx->sym_u16;
+    }
+    if (t->kind == CT_TY_USIZE) {
+        return ctx->sym_usize;
+    }
+    if (t->kind == CT_TY_ISIZE) {
+        return ctx->sym_isize;
+    }
+    if (t->kind == CT_TY_U32) {
+        return ctx->sym_u32;
+    }
+    if (t->kind == CT_TY_U64) {
+        return ctx->sym_u64;
+    }
+    if (t->kind == CT_TY_I64) {
+        return ctx->sym_i64;
+    }
+    if (t->kind == CT_TY_F32) {
+        return ctx->sym_f32;
+    }
+    if (t->kind == CT_TY_F64) {
+        return ctx->sym_f64;
+    }
+    if (t->kind == CT_TY_BOOL) {
+        return ctx->sym_bool;
+    }
+    return SYM_INVALID;
+}
 
 static bool ct_impl_matches_type(CtCtx *ctx, const AstItem *it, uint32_t tid,
                                  SymId tname) {
+    if (it->param_count > 0) {
+        return false;
+    }
     if (it->target_type != NULL) {
         return ct_resolve_ast_type(ctx, it->target_type) == tid;
     }
     return tname != SYM_INVALID && it->name == tname;
 }
 
-static bool ct_type_implements_trait(CtCtx *ctx, uint32_t tid,
-                                     SymId trait_name) {
+static bool ct_has_concrete_trait_impl(CtCtx *ctx, uint32_t tid,
+                                       SymId trait_name) {
     const CtType *t = ct_get_type(ctx, tid);
     if (t == NULL) {
         return false;
     }
-    SymId tname = SYM_INVALID;
-    if (t->kind == CT_TY_STRUCT || t->kind == CT_TY_ENUM) {
-        tname = t->name;
-    } else if (t->kind == CT_TY_I8) {
-        tname = ctx->sym_i8;
-    } else if (t->kind == CT_TY_I16) {
-        tname = ctx->sym_i16;
-    } else if (t->kind == CT_TY_I32) {
-        tname = ctx->sym_i32;
-    } else if (t->kind == CT_TY_U8) {
-        tname = ctx->sym_u8;
-    } else if (t->kind == CT_TY_U16) {
-        tname = ctx->sym_u16;
-    } else if (t->kind == CT_TY_USIZE) {
-        tname = ctx->sym_usize;
-    } else if (t->kind == CT_TY_ISIZE) {
-        tname = ctx->sym_isize;
-    } else if (t->kind == CT_TY_U32) {
-        tname = ctx->sym_u32;
-    } else if (t->kind == CT_TY_U64) {
-        tname = ctx->sym_u64;
-    } else if (t->kind == CT_TY_I64) {
-        tname = ctx->sym_i64;
-    } else if (t->kind == CT_TY_F32) {
-        tname = ctx->sym_f32;
-    } else if (t->kind == CT_TY_F64) {
-        tname = ctx->sym_f64;
-    } else if (t->kind == CT_TY_BOOL) {
-        tname = ctx->sym_bool;
-    }
-
+    SymId tname = ct_type_sym_name(ctx, t);
     for (size_t i = 0; i < ctx->mod->item_count; i++) {
         const AstItem *it = ctx->mod->items[i];
-        if (it->kind == AST_ITEM_IMPL && it->trait_name == trait_name &&
+        if (it->kind == AST_ITEM_IMPL && it->param_count == 0 &&
+            it->trait_name == trait_name &&
             ct_impl_matches_type(ctx, it, tid, tname)) {
             return true;
         }
     }
     for (size_t i = 0; i < ctx->gen_item_count; i++) {
         const AstItem *it = ctx->gen_items[i];
-        if (it->kind == AST_ITEM_IMPL && it->trait_name == trait_name &&
+        if (it->kind == AST_ITEM_IMPL && it->param_count == 0 &&
+            it->trait_name == trait_name &&
             ct_impl_matches_type(ctx, it, tid, tname)) {
             return true;
         }
     }
+    return false;
+}
+
+static bool ct_type_implements_trait(CtCtx *ctx, uint32_t tid,
+                                     SymId trait_name) {
+    if (ct_has_concrete_trait_impl(ctx, tid, trait_name)) {
+        return true;
+    }
+    if (ctx->trait_check_depth >= 32 || ctx->impl_template_count == 0) {
+        return false;
+    }
+    ctx->trait_check_depth++;
+    for (size_t i = 0; i < ctx->impl_template_count; i++) {
+        const AstItem *tmpl = ctx->impl_templates[i];
+        if (tmpl->trait_name != trait_name) {
+            continue;
+        }
+        CtVal *bound =
+            ARENA_NEW_ARRAY(ctx->arena, CtVal, tmpl->param_count);
+        if (bound == NULL) {
+            continue;
+        }
+        if (ct_unify_impl_target(ctx, tmpl, tid, bound)) {
+            ctx->trait_check_depth--;
+            ct_instantiate_trait_impl(ctx, tmpl, tid, bound);
+            return true;
+        }
+    }
+    ctx->trait_check_depth--;
     return false;
 }
 
@@ -1271,8 +1351,8 @@ static void ct_type_layout(CtCtx *ctx, uint32_t tid, int depth,
 static bool ct_struct_has_drop(const CtCtx *ctx, SymId struct_name) {
     for (size_t i = 0; i < ctx->mod->item_count; i++) {
         const AstItem *it = ctx->mod->items[i];
-        if (it->kind == AST_ITEM_IMPL && it->trait_name == SYM_INVALID &&
-            it->name == struct_name) {
+        if (it->kind == AST_ITEM_IMPL && it->param_count == 0 &&
+            it->trait_name == SYM_INVALID && it->name == struct_name) {
             for (size_t m = 0; m < it->method_count; m++) {
                 if (it->methods[m]->name == ctx->sym_drop) {
                     return true;
@@ -1282,8 +1362,8 @@ static bool ct_struct_has_drop(const CtCtx *ctx, SymId struct_name) {
     }
     for (size_t i = 0; i < ctx->gen_item_count; i++) {
         const AstItem *it = ctx->gen_items[i];
-        if (it->kind == AST_ITEM_IMPL && it->trait_name == SYM_INVALID &&
-            it->name == struct_name) {
+        if (it->kind == AST_ITEM_IMPL && it->param_count == 0 &&
+            it->trait_name == SYM_INVALID && it->name == struct_name) {
             for (size_t m = 0; m < it->method_count; m++) {
                 if (it->methods[m]->name == ctx->sym_drop) {
                     return true;
@@ -3321,6 +3401,7 @@ static AstType *expand_type(CtCtx *ctx, AstType *ty) {
         return ty;
     case AST_TYPE_REF:
         ty->as.ref.inner = expand_type(ctx, ty->as.ref.inner);
+        (void)ct_resolve_type_for_infer(ctx, ty);
         return ty;
     case AST_TYPE_CALL: {
         uint32_t tid = ct_eval_type_call_by_name(
@@ -3369,6 +3450,9 @@ static AstType *expand_type(CtCtx *ctx, AstType *ty) {
             ty->as.named.type_args[i] =
                 expand_type(ctx, ty->as.named.type_args[i]);
         }
+        if (ty->as.named.type_arg_count > 0) {
+            (void)ct_resolve_type_for_infer(ctx, ty);
+        }
         return ty;
     }
     case AST_TYPE_ARRAY: {
@@ -3379,6 +3463,7 @@ static AstType *expand_type(CtCtx *ctx, AstType *ty) {
             if (lit != NULL) {
                 ty->as.array.len_expr = lit;
             }
+            (void)ct_resolve_type_for_infer(ctx, ty);
         } else if (lv.kind != CT_ERR) {
             diag_error(ctx->diags, "E0504", ty->as.array.len_expr->span,
                        "array length must evaluate to a non-negative integer");
@@ -3387,6 +3472,7 @@ static AstType *expand_type(CtCtx *ctx, AstType *ty) {
     }
     case AST_TYPE_SLICE:
         ty->as.slice_elem = expand_type(ctx, ty->as.slice_elem);
+        (void)ct_resolve_type_for_infer(ctx, ty);
         return ty;
     }
     return ty;
@@ -3578,21 +3664,114 @@ static void expand_pattern(CtCtx *ctx, AstPattern *pat) {
 
 static uint32_t ct_infer_expr_type(CtCtx *ctx, const AstExpr *expr);
 
+static bool ast_type_safe_for_silent_resolve(const AstType *ty) {
+    if (ty == NULL) {
+        return false;
+    }
+    switch (ty->kind) {
+    case AST_TYPE_UNIT:
+        return true;
+    case AST_TYPE_CALL:
+    case AST_TYPE_TYPE:
+    case AST_TYPE_DYN:
+        return false;
+    case AST_TYPE_PTR:
+        return ast_type_safe_for_silent_resolve(ty->as.ptr.pointee);
+    case AST_TYPE_REF:
+        return ast_type_safe_for_silent_resolve(ty->as.ref.inner);
+    case AST_TYPE_SLICE:
+        return ast_type_safe_for_silent_resolve(ty->as.slice_elem);
+    case AST_TYPE_ARRAY:
+        return ty->as.array.len_expr != NULL &&
+               ty->as.array.len_expr->kind == AST_EXPR_INT_LIT &&
+               ast_type_safe_for_silent_resolve(ty->as.array.elem);
+    case AST_TYPE_FN_PTR:
+        for (size_t i = 0; i < ty->as.fn_ptr.param_count; i++) {
+            if (!ast_type_safe_for_silent_resolve(ty->as.fn_ptr.param_types[i])) {
+                return false;
+            }
+        }
+        return ast_type_safe_for_silent_resolve(ty->as.fn_ptr.ret_type);
+    case AST_TYPE_NAMED:
+        for (size_t i = 0; i < ty->as.named.type_arg_count; i++) {
+            if (!ast_type_safe_for_silent_resolve(ty->as.named.type_args[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
 static uint32_t ct_resolve_type_for_infer(CtCtx *ctx, const AstType *ty) {
-    if (ty == NULL || ty->kind == AST_TYPE_CALL || ty->kind == AST_TYPE_TYPE ||
-        ty->kind == AST_TYPE_DYN) {
+    if (!ast_type_safe_for_silent_resolve(ty)) {
         return CT_TYID_ERROR;
     }
     return ct_resolve_ast_type(ctx, ty);
 }
 
+static const AstItem *ct_find_method_on_type(CtCtx *ctx, uint32_t target_tid,
+                                             SymId method_name) {
+    const CtType *t = ct_get_type(ctx, target_tid);
+    if (t == NULL) {
+        return NULL;
+    }
+    SymId tname = ct_type_sym_name(ctx, t);
+    for (size_t i = 0; i < ctx->mod->item_count; i++) {
+        const AstItem *it = ctx->mod->items[i];
+        if (it->kind == AST_ITEM_IMPL && it->param_count == 0 &&
+            ct_impl_matches_type(ctx, it, target_tid, tname)) {
+            for (size_t m = 0; m < it->method_count; m++) {
+                if (it->methods[m]->name == method_name) {
+                    return it->methods[m];
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < ctx->gen_item_count; i++) {
+        const AstItem *it = ctx->gen_items[i];
+        if (it->kind == AST_ITEM_IMPL && it->param_count == 0 &&
+            ct_impl_matches_type(ctx, it, target_tid, tname)) {
+            for (size_t m = 0; m < it->method_count; m++) {
+                if (it->methods[m]->name == method_name) {
+                    return it->methods[m];
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+static uint32_t ct_infer_method_ret_type_by_tid(CtCtx *ctx, uint32_t target_tid,
+                                                SymId method_name) {
+    const AstItem *meth = ct_find_method_on_type(ctx, target_tid, method_name);
+    if (meth == NULL || meth->ret_type == NULL) {
+        return CT_TYID_ERROR;
+    }
+    const CtType *t = ct_get_type(ctx, target_tid);
+    SymId saved_self_sym = ctx->cur_self_sym;
+    uint32_t saved_self_tid = ctx->cur_self_type_id;
+    ctx->cur_self_sym =
+        (t != NULL && (t->kind == CT_TY_STRUCT || t->kind == CT_TY_ENUM))
+            ? t->name
+            : SYM_INVALID;
+    ctx->cur_self_type_id = target_tid;
+    uint32_t rtid = ct_resolve_type_for_infer(ctx, meth->ret_type);
+    ctx->cur_self_sym = saved_self_sym;
+    ctx->cur_self_type_id = saved_self_tid;
+    return rtid;
+}
+
 static uint32_t ct_infer_method_ret_type(CtCtx *ctx, SymId struct_sym,
                                          SymId method_name) {
+    uint32_t stid = ct_find_named_type(ctx, struct_sym);
+    if (stid != CT_TYID_ERROR) {
+        return ct_infer_method_ret_type_by_tid(ctx, stid, method_name);
+    }
     const AstItem *meth = ct_find_method_on_struct(ctx, struct_sym, method_name);
     if (meth == NULL || meth->ret_type == NULL) {
         return CT_TYID_ERROR;
     }
-    uint32_t stid = ct_find_named_type(ctx, struct_sym);
     SymId saved_self_sym = ctx->cur_self_sym;
     uint32_t saved_self_tid = ctx->cur_self_type_id;
     ctx->cur_self_sym = struct_sym;
@@ -3739,13 +3918,28 @@ static uint32_t ct_infer_expr_type(CtCtx *ctx, const AstExpr *expr) {
         if (callee->kind == AST_EXPR_FIELD) {
             uint32_t btid = ct_infer_expr_type(ctx, callee->as.field.base);
             const CtType *bt = ct_get_type(ctx, btid);
-            if (bt != NULL && bt->kind == CT_TY_REF) {
-                bt = ct_get_type(ctx, bt->inner);
+            SymId mname = callee->as.field.field;
+            if (mname == ctx->sym_take && bt != NULL) {
+                if (bt->kind == CT_TY_OPTION) {
+                    return btid;
+                }
+                if (bt->kind == CT_TY_REF) {
+                    const CtType *inn = ct_get_type(ctx, bt->inner);
+                    if (inn != NULL && inn->kind == CT_TY_OPTION) {
+                        return bt->inner;
+                    }
+                }
             }
-            if (bt != NULL &&
-                (bt->kind == CT_TY_STRUCT || bt->kind == CT_TY_ENUM)) {
-                return ct_infer_method_ret_type(ctx, bt->name,
-                                                callee->as.field.field);
+            uint32_t rtid =
+                ct_infer_method_ret_type_by_tid(ctx, btid, mname);
+            if (rtid != CT_TYID_ERROR) {
+                return rtid;
+            }
+            if (bt != NULL && bt->kind == CT_TY_REF) {
+                rtid = ct_infer_method_ret_type_by_tid(ctx, bt->inner, mname);
+                if (rtid != CT_TYID_ERROR) {
+                    return rtid;
+                }
             }
             return CT_TYID_ERROR;
         }
@@ -3760,6 +3954,18 @@ static uint32_t ct_infer_expr_type(CtCtx *ctx, const AstExpr *expr) {
         if (bt != NULL &&
             (bt->kind == CT_TY_ARRAY || bt->kind == CT_TY_SLICE)) {
             return bt->inner;
+        }
+        return CT_TYID_ERROR;
+    }
+    case AST_EXPR_SLICE: {
+        uint32_t btid = ct_infer_expr_type(ctx, expr->as.slice.base);
+        const CtType *bt = ct_get_type(ctx, btid);
+        if (bt != NULL && bt->kind == CT_TY_REF) {
+            bt = ct_get_type(ctx, bt->inner);
+        }
+        if (bt != NULL &&
+            (bt->kind == CT_TY_ARRAY || bt->kind == CT_TY_SLICE)) {
+            return ct_intern_slice(ctx, bt->inner);
         }
         return CT_TYID_ERROR;
     }
@@ -3791,14 +3997,17 @@ static uint32_t ct_infer_expr_type(CtCtx *ctx, const AstExpr *expr) {
         }
         return CT_TYID_ERROR;
     case AST_EXPR_MATCH:
-        if (expr->as.match_expr.arm_count > 0) {
-            const AstMatchArm *arm = &expr->as.match_expr.arms[0];
+        for (size_t i = 0; i < expr->as.match_expr.arm_count; i++) {
+            const AstMatchArm *arm = &expr->as.match_expr.arms[i];
+            uint32_t atid = CT_TYID_ERROR;
             if (arm->expr_body != NULL) {
-                return ct_infer_expr_type(ctx, arm->expr_body);
+                atid = ct_infer_expr_type(ctx, arm->expr_body);
+            } else if (arm->block_body != NULL &&
+                       arm->block_body->tail_expr != NULL) {
+                atid = ct_infer_expr_type(ctx, arm->block_body->tail_expr);
             }
-            if (arm->block_body != NULL &&
-                arm->block_body->tail_expr != NULL) {
-                return ct_infer_expr_type(ctx, arm->block_body->tail_expr);
+            if (atid != CT_TYID_ERROR) {
+                return atid;
             }
         }
         return CT_TYID_ERROR;
@@ -3939,6 +4148,623 @@ static bool ct_specialize_method_call(CtCtx *ctx, AstExpr *expr,
     expr->as.call.args = rt_args;
     expr->as.call.arg_count = rt_count;
     return true;
+}
+
+static bool impl_is_comptime_template(const AstItem *item) {
+    return item != NULL && item->kind == AST_ITEM_IMPL && item->param_count > 0;
+}
+
+static void ct_register_impl_template(CtCtx *ctx, const AstItem *item) {
+    if (ctx->impl_template_count == ctx->impl_template_cap) {
+        size_t ncap =
+            ctx->impl_template_cap == 0 ? 8 : ctx->impl_template_cap * 2;
+        const AstItem **next =
+            ARENA_NEW_ARRAY(ctx->arena, const AstItem *, ncap);
+        if (next == NULL) {
+            return;
+        }
+        if (ctx->impl_template_count > 0) {
+            memcpy(next, ctx->impl_templates,
+                   ctx->impl_template_count * sizeof(const AstItem *));
+        }
+        ctx->impl_templates = next;
+        ctx->impl_template_cap = ncap;
+    }
+    ctx->impl_templates[ctx->impl_template_count++] = item;
+}
+
+static const CtImplSpec *ct_find_impl_spec(const CtCtx *ctx,
+                                           const AstItem *impl_template,
+                                           uint32_t target_tid,
+                                           SymId method_name,
+                                           const CtVal *method_ct_args,
+                                           size_t method_ct_arg_count) {
+    for (size_t i = 0; i < ctx->impl_spec_count; i++) {
+        const CtImplSpec *s = &ctx->impl_specs[i];
+        if (s->impl_template == impl_template && s->target_tid == target_tid &&
+            s->method_name == method_name &&
+            s->method_ct_arg_count == method_ct_arg_count &&
+            ct_val_arrays_equal(s->method_ct_args, method_ct_args,
+                                method_ct_arg_count)) {
+            return s;
+        }
+    }
+    return NULL;
+}
+
+static void ct_record_impl_spec(CtCtx *ctx, const AstItem *impl_template,
+                                uint32_t target_tid, SymId method_name,
+                                const CtVal *method_ct_args,
+                                size_t method_ct_arg_count,
+                                SymId mangled_method_name) {
+    if (ctx->impl_spec_count == ctx->impl_spec_cap) {
+        size_t ncap = ctx->impl_spec_cap == 0 ? 16 : ctx->impl_spec_cap * 2;
+        CtImplSpec *next = ARENA_NEW_ARRAY(ctx->arena, CtImplSpec, ncap);
+        if (next == NULL) {
+            return;
+        }
+        if (ctx->impl_spec_count > 0) {
+            memcpy(next, ctx->impl_specs,
+                   ctx->impl_spec_count * sizeof(CtImplSpec));
+        }
+        ctx->impl_specs = next;
+        ctx->impl_spec_cap = ncap;
+    }
+    CtImplSpec *s = &ctx->impl_specs[ctx->impl_spec_count++];
+    s->impl_template = impl_template;
+    s->target_tid = target_tid;
+    s->method_name = method_name;
+    s->method_ct_args =
+        ct_val_clone_array(ctx->arena, method_ct_args, method_ct_arg_count);
+    s->method_ct_arg_count = method_ct_arg_count;
+    s->mangled_method_name = mangled_method_name;
+}
+
+static bool ct_comptime_arg_matches_param(CtCtx *ctx, const AstParam *param,
+                                          CtVal val) {
+    if (val.kind == CT_ERR) {
+        return false;
+    }
+    if (param->type == NULL || param->type->kind == AST_TYPE_TYPE) {
+        return val.kind == CT_TYPE;
+    }
+    if (param->type->kind == AST_TYPE_NAMED) {
+        SymId tname = param->type->as.named.name;
+        if (ct_find_trait(ctx, tname) != NULL) {
+            return val.kind == CT_TYPE &&
+                   ct_type_implements_trait(ctx, val.as.type_id, tname);
+        }
+        if (tname == ctx->sym_bool) {
+            return val.kind == CT_BOOL;
+        }
+        if (tname == ctx->sym_i8 || tname == ctx->sym_i16 ||
+            tname == ctx->sym_i32 || tname == ctx->sym_u8 ||
+            tname == ctx->sym_u16 || tname == ctx->sym_usize ||
+            tname == ctx->sym_isize || tname == ctx->sym_u32 ||
+            tname == ctx->sym_u64 || tname == ctx->sym_i64) {
+            if (val.kind != CT_INT) {
+                return false;
+            }
+            if ((tname == ctx->sym_usize || tname == ctx->sym_u8 ||
+                 tname == ctx->sym_u16 || tname == ctx->sym_u32 ||
+                 tname == ctx->sym_u64) &&
+                val.as.int_val < 0) {
+                return false;
+            }
+            if (tname == ctx->sym_u8 && val.as.int_val > 255) {
+                return false;
+            }
+            if (tname == ctx->sym_u16 && val.as.int_val > 65535) {
+                return false;
+            }
+            if (tname == ctx->sym_i8 &&
+                (val.as.int_val < -128 || val.as.int_val > 127)) {
+                return false;
+            }
+            if (tname == ctx->sym_i16 &&
+                (val.as.int_val < -32768 || val.as.int_val > 32767)) {
+                return false;
+            }
+            return true;
+        }
+        if (tname == ctx->sym_f32 || tname == ctx->sym_f64) {
+            return val.kind == CT_FLOAT;
+        }
+    }
+    return false;
+}
+
+static bool ct_unify_type_pat(CtCtx *ctx, const AstItem *tmpl,
+                              const AstType *pat, uint32_t tid, CtVal *bound,
+                              bool *is_bound, int depth) {
+    if (depth > 32 || pat == NULL || tid == CT_TYID_ERROR) {
+        return false;
+    }
+    const CtType *t = ct_get_type(ctx, tid);
+    if (t == NULL) {
+        return false;
+    }
+    switch (pat->kind) {
+    case AST_TYPE_UNIT:
+        return t->kind == CT_TY_UNIT;
+    case AST_TYPE_NAMED: {
+        if (pat->as.named.type_arg_count == 0) {
+            SymId pname = pat->as.named.name;
+            for (size_t k = 0; k < tmpl->param_count; k++) {
+                if (tmpl->params[k].name == pname) {
+                    if (!is_bound[k]) {
+                        bound[k] = ct_type_val(tid);
+                        is_bound[k] = true;
+                        return true;
+                    }
+                    return bound[k].kind == CT_TYPE &&
+                           bound[k].as.type_id == tid;
+                }
+            }
+            uint32_t resolved = ct_resolve_type_for_infer(ctx, pat);
+            return resolved != CT_TYID_ERROR && resolved == tid;
+        }
+        if (pat->as.named.name == ctx->sym_option &&
+            pat->as.named.type_arg_count == 1) {
+            if (t->kind != CT_TY_OPTION) {
+                return false;
+            }
+            return ct_unify_type_pat(ctx, tmpl, pat->as.named.type_args[0],
+                                     t->inner, bound, is_bound, depth + 1);
+        }
+        if (pat->as.named.name == ctx->sym_result &&
+            pat->as.named.type_arg_count == 2) {
+            if (t->kind != CT_TY_RESULT) {
+                return false;
+            }
+            return ct_unify_type_pat(ctx, tmpl, pat->as.named.type_args[0],
+                                     t->inner, bound, is_bound, depth + 1) &&
+                   ct_unify_type_pat(ctx, tmpl, pat->as.named.type_args[1],
+                                     t->err_ty, bound, is_bound, depth + 1);
+        }
+        return false;
+    }
+    case AST_TYPE_REF:
+        if (t->kind != CT_TY_REF || t->is_mut != pat->as.ref.is_mut) {
+            return false;
+        }
+        return ct_unify_type_pat(ctx, tmpl, pat->as.ref.inner, t->inner, bound,
+                                 is_bound, depth + 1);
+    case AST_TYPE_PTR:
+        if (t->kind != CT_TY_PTR || t->is_mut != pat->as.ptr.is_mut) {
+            return false;
+        }
+        return ct_unify_type_pat(ctx, tmpl, pat->as.ptr.pointee, t->inner,
+                                 bound, is_bound, depth + 1);
+    case AST_TYPE_SLICE:
+        if (t->kind != CT_TY_SLICE) {
+            return false;
+        }
+        return ct_unify_type_pat(ctx, tmpl, pat->as.slice_elem, t->inner, bound,
+                                 is_bound, depth + 1);
+    case AST_TYPE_ARRAY: {
+        if (t->kind != CT_TY_ARRAY) {
+            return false;
+        }
+        if (!ct_unify_type_pat(ctx, tmpl, pat->as.array.elem, t->inner, bound,
+                               is_bound, depth + 1)) {
+            return false;
+        }
+        const AstExpr *le = pat->as.array.len_expr;
+        if (le == NULL) {
+            return false;
+        }
+        if (le->kind == AST_EXPR_IDENT) {
+            for (size_t k = 0; k < tmpl->param_count; k++) {
+                if (tmpl->params[k].name == le->as.ident) {
+                    if (!is_bound[k]) {
+                        bound[k] = ct_int((int64_t)t->array_len);
+                        is_bound[k] = true;
+                        return true;
+                    }
+                    return bound[k].kind == CT_INT &&
+                           bound[k].as.int_val >= 0 &&
+                           (uint64_t)bound[k].as.int_val == t->array_len;
+                }
+            }
+        }
+        if (le->kind == AST_EXPR_INT_LIT) {
+            return le->as.int_val == t->array_len;
+        }
+        return false;
+    }
+    case AST_TYPE_FN_PTR:
+        if (t->kind != CT_TY_FN_PTR ||
+            t->fn_is_unsafe != pat->as.fn_ptr.is_unsafe ||
+            t->fn_param_count != pat->as.fn_ptr.param_count) {
+            return false;
+        }
+        for (size_t i = 0; i < pat->as.fn_ptr.param_count; i++) {
+            if (!ct_unify_type_pat(ctx, tmpl, pat->as.fn_ptr.param_types[i],
+                                   t->fn_params[i], bound, is_bound,
+                                   depth + 1)) {
+                return false;
+            }
+        }
+        return ct_unify_type_pat(ctx, tmpl, pat->as.fn_ptr.ret_type, t->fn_ret,
+                                 bound, is_bound, depth + 1);
+    default:
+        return false;
+    }
+}
+
+static bool ct_unify_impl_target(CtCtx *ctx, const AstItem *tmpl,
+                                 uint32_t concrete_tid, CtVal *out_bound) {
+    if (tmpl == NULL || tmpl->target_type == NULL || tmpl->param_count == 0 ||
+        concrete_tid == CT_TYID_ERROR) {
+        return false;
+    }
+    bool *is_bound = ARENA_NEW_ARRAY(ctx->arena, bool, tmpl->param_count);
+    if (is_bound == NULL) {
+        return false;
+    }
+    if (!ct_unify_type_pat(ctx, tmpl, tmpl->target_type, concrete_tid,
+                           out_bound, is_bound, 0)) {
+        return false;
+    }
+    for (size_t k = 0; k < tmpl->param_count; k++) {
+        if (!is_bound[k]) {
+            return false;
+        }
+        if (!ct_comptime_arg_matches_param(ctx, &tmpl->params[k],
+                                           out_bound[k])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static AstItem *ct_make_concrete_impl_header(CtCtx *ctx, const AstItem *tmpl,
+                                             uint32_t target_tid) {
+    AstItem *spec = ARENA_NEW(ctx->arena, AstItem);
+    if (spec == NULL) {
+        return NULL;
+    }
+    spec->kind = AST_ITEM_IMPL;
+    spec->owner_mod_id = tmpl->owner_mod_id;
+    spec->span = tmpl->span;
+    spec->name_span = tmpl->name_span;
+    spec->trait_name = tmpl->trait_name;
+    spec->trait_name_span = tmpl->trait_name_span;
+    if (tmpl->lifetime_param_count > 0) {
+        size_t n = tmpl->lifetime_param_count;
+        spec->lifetime_params = ARENA_NEW_ARRAY(ctx->arena, SymId, n);
+        spec->lifetime_param_spans = ARENA_NEW_ARRAY(ctx->arena, Span, n);
+        spec->lifetime_param_count = n;
+        memcpy(spec->lifetime_params, tmpl->lifetime_params, n * sizeof(SymId));
+        memcpy(spec->lifetime_param_spans, tmpl->lifetime_param_spans,
+               n * sizeof(Span));
+    }
+
+    AstType *cloned_target = ast_clone_type(ctx->arena, tmpl->target_type);
+    AstType *expanded_target = expand_type(ctx, cloned_target);
+    if (expanded_target == NULL) {
+        expanded_target = ct_type_to_ast(ctx, target_tid, tmpl->name_span);
+    }
+    if (expanded_target != NULL && expanded_target->kind == AST_TYPE_NAMED &&
+        expanded_target->as.named.type_arg_count == 0) {
+        spec->name = expanded_target->as.named.name;
+        spec->target_type = NULL;
+    } else {
+        spec->target_type = expanded_target;
+        if (expanded_target != NULL &&
+            expanded_target->kind == AST_TYPE_NAMED) {
+            spec->name = expanded_target->as.named.name;
+        }
+    }
+    return spec;
+}
+
+static void ct_instantiate_trait_impl(CtCtx *ctx, const AstItem *tmpl,
+                                      uint32_t target_tid,
+                                      const CtVal *bound) {
+    if (tmpl == NULL || tmpl->trait_name == SYM_INVALID) {
+        return;
+    }
+    if (ct_find_impl_spec(ctx, tmpl, target_tid, SYM_INVALID, NULL, 0) !=
+        NULL) {
+        return;
+    }
+    /* Memoize before expanding method bodies so recursive trait impls
+     * (e.g. Option<Option<i32>>::eq) terminate cleanly. */
+    ct_record_impl_spec(ctx, tmpl, target_tid, SYM_INVALID, NULL, 0,
+                        SYM_INVALID);
+
+    CtScope *saved_scope = ctx->scope;
+    SymId saved_self_sym = ctx->cur_self_sym;
+    uint32_t saved_self_tid = ctx->cur_self_type_id;
+    uint32_t saved_mod_id = ctx->cur_mod_id;
+
+    const CtType *t = ct_get_type(ctx, target_tid);
+    ctx->scope = NULL;
+    ctx->cur_self_sym =
+        (t != NULL && (t->kind == CT_TY_STRUCT || t->kind == CT_TY_ENUM))
+            ? t->name
+            : SYM_INVALID;
+    ctx->cur_self_type_id = target_tid;
+    ctx->cur_mod_id = tmpl->owner_mod_id;
+
+    ct_push_scope(ctx);
+    for (size_t k = 0; k < tmpl->param_count; k++) {
+        (void)ct_define(ctx, tmpl->params[k].name, false, true, bound[k]);
+    }
+
+    AstItem *spec_impl = ct_make_concrete_impl_header(ctx, tmpl, target_tid);
+    if (spec_impl != NULL) {
+        spec_impl->method_count = tmpl->method_count;
+        if (tmpl->method_count > 0) {
+            spec_impl->methods =
+                ARENA_NEW_ARRAY(ctx->arena, AstItem *, tmpl->method_count);
+            for (size_t m = 0; m < tmpl->method_count; m++) {
+                const AstItem *src_m = tmpl->methods[m];
+                AstItem *cm = ast_clone_fn_item(ctx->arena, src_m, src_m->name,
+                                                false);
+                if (cm != NULL) {
+                    cm->owner_mod_id = src_m->owner_mod_id != 0
+                                           ? src_m->owner_mod_id
+                                           : tmpl->owner_mod_id;
+                    for (size_t p = 0; p < cm->param_count; p++) {
+                        cm->params[p].type =
+                            expand_type(ctx, cm->params[p].type);
+                    }
+                    cm->ret_type = expand_type(ctx, cm->ret_type);
+                }
+                spec_impl->methods[m] = cm;
+            }
+        }
+        ct_add_gen_item(ctx, spec_impl);
+
+        for (size_t m = 0; m < spec_impl->method_count; m++) {
+            AstItem *cm = spec_impl->methods[m];
+            if (cm == NULL) {
+                continue;
+            }
+            ct_push_scope(ctx);
+            for (size_t p = 0; p < cm->param_count; p++) {
+                uint32_t ptid =
+                    ct_resolve_type_for_infer(ctx, cm->params[p].type);
+                (void)ct_define_runtime(ctx, cm->params[p].name, ptid);
+            }
+            cm->body = expand_block(ctx, cm->body);
+            ct_pop_scope(ctx);
+        }
+    }
+
+    ct_pop_scope(ctx);
+    ctx->scope = saved_scope;
+    ctx->cur_self_sym = saved_self_sym;
+    ctx->cur_self_type_id = saved_self_tid;
+    ctx->cur_mod_id = saved_mod_id;
+}
+
+static SymId ct_instantiate_inherent_method(CtCtx *ctx, const AstItem *tmpl,
+                                            uint32_t target_tid,
+                                            const CtVal *impl_bound,
+                                            const AstItem *meth_tmpl,
+                                            const CtVal *meth_ct_args,
+                                            size_t meth_ct_arg_count) {
+    const CtImplSpec *existing =
+        ct_find_impl_spec(ctx, tmpl, target_tid, meth_tmpl->name, meth_ct_args,
+                          meth_ct_arg_count);
+    if (existing != NULL) {
+        return existing->mangled_method_name;
+    }
+
+    SymId out_name =
+        meth_ct_arg_count > 0
+            ? ct_mangle_sym(ctx, meth_tmpl->name, meth_ct_args,
+                            meth_ct_arg_count)
+            : meth_tmpl->name;
+    ct_record_impl_spec(ctx, tmpl, target_tid, meth_tmpl->name, meth_ct_args,
+                        meth_ct_arg_count, out_name);
+
+    CtScope *saved_scope = ctx->scope;
+    SymId saved_self_sym = ctx->cur_self_sym;
+    uint32_t saved_self_tid = ctx->cur_self_type_id;
+    uint32_t saved_mod_id = ctx->cur_mod_id;
+
+    const CtType *t = ct_get_type(ctx, target_tid);
+    ctx->scope = NULL;
+    ctx->cur_self_sym =
+        (t != NULL && (t->kind == CT_TY_STRUCT || t->kind == CT_TY_ENUM))
+            ? t->name
+            : SYM_INVALID;
+    ctx->cur_self_type_id = target_tid;
+    ctx->cur_mod_id = meth_tmpl->owner_mod_id != 0 ? meth_tmpl->owner_mod_id
+                                                   : tmpl->owner_mod_id;
+
+    ct_push_scope(ctx);
+    for (size_t k = 0; k < tmpl->param_count; k++) {
+        (void)ct_define(ctx, tmpl->params[k].name, false, true, impl_bound[k]);
+    }
+    size_t ci = 0;
+    for (size_t p = 0; p < meth_tmpl->param_count; p++) {
+        if (meth_tmpl->params[p].is_comptime && ci < meth_ct_arg_count) {
+            (void)ct_define(ctx, meth_tmpl->params[p].name, false, true,
+                            meth_ct_args[ci]);
+            ci++;
+        }
+    }
+
+    AstItem *spec_meth = ast_clone_fn_item(ctx->arena, meth_tmpl, out_name,
+                                           meth_ct_arg_count > 0);
+    if (spec_meth != NULL) {
+        spec_meth->owner_mod_id = ctx->cur_mod_id;
+        for (size_t p = 0; p < spec_meth->param_count; p++) {
+            spec_meth->params[p].type =
+                expand_type(ctx, spec_meth->params[p].type);
+        }
+        spec_meth->ret_type = expand_type(ctx, spec_meth->ret_type);
+
+        AstItem *spec_impl =
+            ct_make_concrete_impl_header(ctx, tmpl, target_tid);
+        if (spec_impl != NULL) {
+            spec_impl->methods = ARENA_NEW_ARRAY(ctx->arena, AstItem *, 1);
+            if (spec_impl->methods != NULL) {
+                spec_impl->methods[0] = spec_meth;
+                spec_impl->method_count = 1;
+            }
+            ct_add_gen_item(ctx, spec_impl);
+        }
+
+        ct_push_scope(ctx);
+        for (size_t p = 0; p < spec_meth->param_count; p++) {
+            uint32_t ptid =
+                ct_resolve_type_for_infer(ctx, spec_meth->params[p].type);
+            (void)ct_define_runtime(ctx, spec_meth->params[p].name, ptid);
+        }
+        spec_meth->body = expand_block(ctx, spec_meth->body);
+        ct_pop_scope(ctx);
+    }
+
+    ct_pop_scope(ctx);
+    ctx->scope = saved_scope;
+    ctx->cur_self_sym = saved_self_sym;
+    ctx->cur_self_type_id = saved_self_tid;
+    ctx->cur_mod_id = saved_mod_id;
+    return out_name;
+}
+
+static bool ct_has_concrete_mod_method(CtCtx *ctx, uint32_t target_tid,
+                                       SymId method_name) {
+    const CtType *t = ct_get_type(ctx, target_tid);
+    if (t == NULL) {
+        return false;
+    }
+    SymId tname = ct_type_sym_name(ctx, t);
+    for (size_t i = 0; i < ctx->mod->item_count; i++) {
+        const AstItem *it = ctx->mod->items[i];
+        if (it->kind == AST_ITEM_IMPL && it->param_count == 0 &&
+            ct_impl_matches_type(ctx, it, target_tid, tname)) {
+            for (size_t m = 0; m < it->method_count; m++) {
+                if (it->methods[m]->name == method_name) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static bool ct_try_specialize_generic_impl_call(CtCtx *ctx, AstExpr *expr,
+                                                uint32_t target_tid,
+                                                SymId method_name,
+                                                size_t param_start_idx,
+                                                SymId *out_method_sym) {
+    if (target_tid == CT_TYID_ERROR || ctx->impl_template_count == 0) {
+        return false;
+    }
+    if (ct_has_concrete_mod_method(ctx, target_tid, method_name)) {
+        return false;
+    }
+    for (size_t i = 0; i < ctx->impl_template_count; i++) {
+        const AstItem *tmpl = ctx->impl_templates[i];
+        const AstItem *meth = NULL;
+        for (size_t m = 0; m < tmpl->method_count; m++) {
+            if (tmpl->methods[m]->name == method_name) {
+                meth = tmpl->methods[m];
+                break;
+            }
+        }
+        if (meth == NULL) {
+            continue;
+        }
+        if (param_start_idx == 1 &&
+            (meth->param_count < 1 || meth->params[0].name != ctx->sym_self ||
+             meth->params[0].is_comptime)) {
+            continue;
+        }
+        CtVal *impl_bound =
+            ARENA_NEW_ARRAY(ctx->arena, CtVal, tmpl->param_count);
+        if (impl_bound == NULL) {
+            continue;
+        }
+        if (!ct_unify_impl_target(ctx, tmpl, target_tid, impl_bound)) {
+            continue;
+        }
+        if (tmpl->trait_name != SYM_INVALID) {
+            ct_instantiate_trait_impl(ctx, tmpl, target_tid, impl_bound);
+            for (size_t a = 0; a < expr->as.call.arg_count; a++) {
+                expr->as.call.args[a] = expand_expr(ctx, expr->as.call.args[a]);
+            }
+            *out_method_sym = method_name;
+            return true;
+        }
+        if (fn_is_generic_runtime(meth)) {
+            size_t expected_args = meth->param_count - param_start_idx;
+            if (expr->as.call.arg_count != expected_args) {
+                diag_error(ctx->diags, "E0504", expr->span,
+                           "generic method '%s' expects %zu argument(s), "
+                           "found %zu",
+                           interner_cstr(ctx->interner, meth->name),
+                           expected_args, expr->as.call.arg_count);
+                return true;
+            }
+            size_t ct_count = 0;
+            size_t rt_count = 0;
+            for (size_t p = param_start_idx; p < meth->param_count; p++) {
+                if (meth->params[p].is_comptime) {
+                    ct_count++;
+                } else {
+                    rt_count++;
+                }
+            }
+            CtVal *ct_args =
+                ct_count > 0 ? ARENA_NEW_ARRAY(ctx->arena, CtVal, ct_count)
+                             : NULL;
+            AstExpr **rt_args =
+                rt_count > 0 ? ARENA_NEW_ARRAY(ctx->arena, AstExpr *, rt_count)
+                             : NULL;
+            size_t ci = 0;
+            size_t ri = 0;
+            bool ok = true;
+            for (size_t p = param_start_idx; p < meth->param_count; p++) {
+                size_t aidx = p - param_start_idx;
+                if (meth->params[p].is_comptime) {
+                    CtVal v = ct_coerce_comptime_arg(
+                        ctx, &meth->params[p],
+                        ct_eval_expr(ctx, expr->as.call.args[aidx]));
+                    if (!ct_validate_comptime_arg(
+                            ctx, &meth->params[p], v,
+                            expr->as.call.args[aidx]->span)) {
+                        ok = false;
+                    }
+                    if (ct_args != NULL) {
+                        ct_args[ci] = v;
+                    }
+                    ci++;
+                } else {
+                    AstExpr *ra = expand_expr(ctx, expr->as.call.args[aidx]);
+                    if (rt_args != NULL) {
+                        rt_args[ri] = ra;
+                    }
+                    ri++;
+                }
+            }
+            if (!ok) {
+                return true;
+            }
+            SymId spec_sym = ct_instantiate_inherent_method(
+                ctx, tmpl, target_tid, impl_bound, meth, ct_args, ct_count);
+            *out_method_sym = spec_sym;
+            expr->as.call.args = rt_args;
+            expr->as.call.arg_count = rt_count;
+            return true;
+        }
+        (void)ct_instantiate_inherent_method(ctx, tmpl, target_tid, impl_bound,
+                                             meth, NULL, 0);
+        for (size_t a = 0; a < expr->as.call.arg_count; a++) {
+            expr->as.call.args[a] = expand_expr(ctx, expr->as.call.args[a]);
+        }
+        *out_method_sym = method_name;
+        return true;
+    }
+    return false;
 }
 
 static AstExpr *expand_expr(CtCtx *ctx, AstExpr *expr);
@@ -4116,9 +4942,14 @@ static AstExpr *expand_expr(CtCtx *ctx, AstExpr *expr) {
             expr->as.call.callee->kind == AST_EXPR_PATH) {
             expr->as.call.callee = expand_expr(ctx, expr->as.call.callee);
             SymId target_sym = expr->as.call.callee->as.path.type_name;
-            if (target_sym == ctx->sym_self_type &&
-                ctx->cur_self_sym != SYM_INVALID) {
-                target_sym = ctx->cur_self_sym;
+            uint32_t target_tid = CT_TYID_ERROR;
+            if (target_sym == ctx->sym_self_type) {
+                if (ctx->cur_self_sym != SYM_INVALID) {
+                    target_sym = ctx->cur_self_sym;
+                }
+                target_tid = ctx->cur_self_type_id;
+            } else {
+                target_tid = ct_find_named_type(ctx, target_sym);
             }
             const CtMethodTemplate *mt = ct_find_method_template(
                 ctx, target_sym, expr->as.call.callee->as.path.member);
@@ -4126,6 +4957,15 @@ static AstExpr *expand_expr(CtCtx *ctx, AstExpr *expr) {
                 SymId spec_sym = SYM_INVALID;
                 if (ct_specialize_method_call(ctx, expr, mt, 0, &spec_sym)) {
                     expr->as.call.callee->as.path.member = spec_sym;
+                }
+                return expr;
+            }
+            SymId gspec = SYM_INVALID;
+            if (ct_try_specialize_generic_impl_call(
+                    ctx, expr, target_tid, expr->as.call.callee->as.path.member,
+                    0, &gspec)) {
+                if (gspec != SYM_INVALID) {
+                    expr->as.call.callee->as.path.member = gspec;
                 }
                 return expr;
             }
@@ -4142,7 +4982,8 @@ static AstExpr *expand_expr(CtCtx *ctx, AstExpr *expr) {
                 expand_expr(ctx, expr->as.call.callee->as.field.base);
             uint32_t btid =
                 ct_infer_expr_type(ctx, expr->as.call.callee->as.field.base);
-            const CtType *bt = ct_get_type(ctx, btid);
+            const CtType *bt_exact = ct_get_type(ctx, btid);
+            const CtType *bt = bt_exact;
             if (bt != NULL && bt->kind == CT_TY_REF) {
                 bt = ct_get_type(ctx, bt->inner);
             }
@@ -4160,6 +5001,18 @@ static AstExpr *expand_expr(CtCtx *ctx, AstExpr *expr) {
                     }
                     return expr;
                 }
+            }
+            SymId mname = expr->as.call.callee->as.field.field;
+            SymId gspec = SYM_INVALID;
+            if (ct_try_specialize_generic_impl_call(ctx, expr, btid, mname, 1,
+                                                    &gspec) ||
+                (bt_exact != NULL && bt_exact->kind == CT_TY_REF &&
+                 ct_try_specialize_generic_impl_call(
+                     ctx, expr, bt_exact->inner, mname, 1, &gspec))) {
+                if (gspec != SYM_INVALID) {
+                    expr->as.call.callee->as.field.field = gspec;
+                }
+                return expr;
             }
             for (size_t i = 0; i < expr->as.call.arg_count; i++) {
                 expr->as.call.args[i] = expand_expr(ctx, expr->as.call.args[i]);
@@ -4793,6 +5646,7 @@ AstModule *comptime_eval_module_full(AstModule *ast, Arena *arena,
     ctx.sym_none = interner_intern_cstr(interner, "None");
     ctx.sym_ok = interner_intern_cstr(interner, "Ok");
     ctx.sym_err = interner_intern_cstr(interner, "Err");
+    ctx.sym_take = interner_intern_cstr(interner, "take");
 
     ct_init_builtin_types(&ctx);
 
@@ -4839,10 +5693,15 @@ AstModule *comptime_eval_module_full(AstModule *ast, Arena *arena,
         }
     }
     /* Pass 1c: resolve `impl [Trait for] TypeCall(...)` targets and register
-     * generic impl method templates before expanding runtime function bodies. */
+     * generic impl templates and generic impl method templates before
+     * expanding runtime function bodies. */
     for (size_t i = 0; i < ast->item_count; i++) {
         AstItem *item = ast->items[i];
         if (item->kind != AST_ITEM_IMPL) {
+            continue;
+        }
+        if (impl_is_comptime_template(item)) {
+            ct_register_impl_template(&ctx, item);
             continue;
         }
         if (item->target_type != NULL) {
@@ -4905,7 +5764,8 @@ AstModule *comptime_eval_module_full(AstModule *ast, Arena *arena,
                 item->params[p].type = expand_type(&ctx, item->params[p].type);
             }
             item->ret_type = expand_type(&ctx, item->ret_type);
-        } else if (item->kind == AST_ITEM_IMPL) {
+        } else if (item->kind == AST_ITEM_IMPL &&
+                   !impl_is_comptime_template(item)) {
             SymId saved_self_sym = ctx.cur_self_sym;
             uint32_t saved_self_tid = ctx.cur_self_type_id;
             ctx.cur_self_sym = item->name;
@@ -4951,10 +5811,45 @@ AstModule *comptime_eval_module_full(AstModule *ast, Arena *arena,
         }
     }
 
+    /* Strategy A eager trait impl pass: instantiate every matching generic
+     * trait impl template for all concrete types observed during expansion
+     * (fixed-point loop so nested types and generated method bodies propagate). */
+    if (ctx.impl_template_count > 0) {
+        for (uint32_t round = 0; round < 64; round++) {
+            size_t prev_types = ctx.type_count;
+            size_t prev_gen = ctx.gen_item_count;
+            for (uint32_t tid = 1; tid < ctx.type_count; tid++) {
+                for (size_t i = 0; i < ctx.impl_template_count; i++) {
+                    const AstItem *tmpl = ctx.impl_templates[i];
+                    if (tmpl->trait_name == SYM_INVALID) {
+                        continue;
+                    }
+                    if (ct_has_concrete_trait_impl(&ctx, tid,
+                                                   tmpl->trait_name)) {
+                        continue;
+                    }
+                    CtVal *bound = ARENA_NEW_ARRAY(ctx.arena, CtVal,
+                                                   tmpl->param_count);
+                    if (bound == NULL) {
+                        continue;
+                    }
+                    if (ct_unify_impl_target(&ctx, tmpl, tid, bound)) {
+                        ct_instantiate_trait_impl(&ctx, tmpl, tid, bound);
+                    }
+                }
+            }
+            if (ctx.type_count == prev_types &&
+                ctx.gen_item_count == prev_gen) {
+                break;
+            }
+        }
+    }
+
     /* Assemble concrete output module: non-template items + generated items */
     size_t kept = 0;
     for (size_t i = 0; i < ast->item_count; i++) {
-        if (!fn_is_comptime_template(ast->items[i])) {
+        if (!fn_is_comptime_template(ast->items[i]) &&
+            !impl_is_comptime_template(ast->items[i])) {
             kept++;
         }
     }
@@ -4975,7 +5870,8 @@ AstModule *comptime_eval_module_full(AstModule *ast, Arena *arena,
             out->items[idx++] = ctx.gen_items[i];
         }
         for (size_t i = 0; i < ast->item_count; i++) {
-            if (!fn_is_comptime_template(ast->items[i])) {
+            if (!fn_is_comptime_template(ast->items[i]) &&
+                !impl_is_comptime_template(ast->items[i])) {
                 out->items[idx++] = ast->items[i];
             }
         }

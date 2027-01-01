@@ -820,6 +820,15 @@ static void dump_item(AstWriter *w, const AstItem *item, int depth) {
         break;
     case AST_ITEM_IMPL:
         aw_puts(w, "(impl ");
+        if (item->param_count > 0) {
+            for (size_t i = 0; i < item->param_count; i++) {
+                aw_puts(w, "(comptime ");
+                aw_sym(w, item->params[i].name);
+                aw_putc(w, ' ');
+                dump_type(w, item->params[i].type);
+                aw_puts(w, ") ");
+            }
+        }
         if (item->trait_name != SYM_INVALID) {
             aw_sym(w, item->trait_name);
             aw_puts(w, " for ");

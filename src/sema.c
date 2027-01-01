@@ -4907,7 +4907,8 @@ SemaModule *sema_check_module(const AstModule *mod, Arena *arena,
                 (tr == NULL && target_struct == NULL && target_enum == NULL &&
                  resolved_tt->kind != TY_OPTION &&
                  resolved_tt->kind != TY_RESULT &&
-                 resolved_tt->kind != TY_REF)) {
+                 resolved_tt->kind != TY_REF &&
+                 resolved_tt->kind != TY_ARRAY)) {
                 if (item->target_type == NULL) {
                     diag_error(
                         diags, "E0302", item->name_span,

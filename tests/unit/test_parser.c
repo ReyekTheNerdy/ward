@@ -980,6 +980,78 @@ TEST(test_parse_ward04_nesting_depth_limits) {
     }
 }
 
+TEST(test_parse_generic_comptime_impl_blocks) {
+    /* Valid generic inherent and trait impls with comptime params and lifetimes */
+    {
+        const char *src =
+            "impl(comptime T: type) Option<T> {\n"
+            "    pub fn is_some(self: &Self) -> bool { return true; }\n"
+            "}\n"
+            "impl(comptime T: Eq) Eq for Option<T> {\n"
+            "    fn eq(self: &Self, other: &Self) -> bool { return true; }\n"
+            "}\n"
+            "impl(comptime T: type, comptime E: type) Result<T, E> {\n"
+            "    pub fn is_ok(self: &Self) -> bool { return true; }\n"
+            "}\n"
+            "impl<'a>(comptime T: type) Option<&'a T> {\n"
+            "    pub fn copied(self: Self) -> Option<T> { return None; }\n"
+            "}\n"
+            "impl(comptime T: type, comptime N: usize) [T; N] {\n"
+            "    pub fn count(self: &Self) -> usize { return N; }\n"
+            "}\n";
+        ParseFixture fx;
+        fixture_init(&fx, src);
+        AstModule *mod = parser_parse_module(&fx.parser);
+        ASSERT_NOT_NULL(mod);
+        ASSERT_FALSE(diag_has_errors(&fx.diags));
+        ASSERT_EQ_UINT(mod->item_count, 5);
+        ASSERT_EQ_INT(mod->items[0]->kind, AST_ITEM_IMPL);
+        ASSERT_EQ_UINT(mod->items[0]->param_count, 1);
+        ASSERT_TRUE(mod->items[0]->params[0].is_comptime);
+        ASSERT_NOT_NULL(mod->items[0]->target_type);
+        ASSERT_EQ_UINT(mod->items[1]->param_count, 1);
+        ASSERT_NE(mod->items[1]->trait_name, SYM_INVALID);
+        ASSERT_EQ_UINT(mod->items[2]->param_count, 2);
+        ASSERT_EQ_UINT(mod->items[3]->lifetime_param_count, 1);
+        ASSERT_EQ_UINT(mod->items[3]->param_count, 1);
+        ASSERT_EQ_UINT(mod->items[4]->param_count, 2);
+
+        char dump[2048];
+        ast_dump_module(mod, &fx.interner, dump, sizeof(dump));
+        ASSERT_STR_CONTAINS(dump, "(impl (comptime T type)");
+        ASSERT_STR_CONTAINS(dump, "(impl (comptime T Eq) Eq for");
+        fixture_free(&fx);
+    }
+
+    /* Negative: non-comptime param in impl(...) */
+    {
+        const char *src =
+            "impl(T: type) Option<T> {\n"
+            "    fn is_some(self: &Self) -> bool { return true; }\n"
+            "}\n";
+        ParseFixture fx;
+        fixture_init(&fx, src);
+        (void)parser_parse_module(&fx.parser);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0201");
+        fixture_free(&fx);
+    }
+
+    /* Negative: empty impl() */
+    {
+        const char *src =
+            "impl() Option<i32> {\n"
+            "    fn is_some(self: &Self) -> bool { return true; }\n"
+            "}\n";
+        ParseFixture fx;
+        fixture_init(&fx, src);
+        (void)parser_parse_module(&fx.parser);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0201");
+        fixture_free(&fx);
+    }
+}
+
 int main(void) {
     RUN_TEST(test_parse_pratt_precedence_and_associativity);
     RUN_TEST(test_parse_extern_c_and_pointer_types);
@@ -1008,5 +1080,6 @@ int main(void) {
     RUN_TEST(test_parse_explicit_array_literals_and_empty_array);
     RUN_TEST(test_parse_type_aliases_and_use_as_renaming);
     RUN_TEST(test_parse_ward04_nesting_depth_limits);
+    RUN_TEST(test_parse_generic_comptime_impl_blocks);
     return TEST_REPORT("parser");
 }

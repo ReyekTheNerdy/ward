@@ -95,7 +95,9 @@ TypeList           ::= Type ( "," Type )* ","?
 TraitDecl          ::= "pub"? "trait" IDENT "{" TraitMethodSig* "}"
 TraitMethodSig     ::= "fn" IDENT LifetimeParams? "(" ParamList? ")" ( "->" Type )? ";"
 
-ImplBlock          ::= "impl" LifetimeParams? ( QualIdent "for" )? Type "{" FnDecl* "}"
+ImplBlock          ::= "impl" LifetimeParams? ImplComptimeParams? LifetimeParams? ( QualIdent "for" )? Type "{" FnDecl* "}"
+ImplComptimeParams ::= "(" ComptimeParam ( "," ComptimeParam )* ","? ")"
+ComptimeParam      ::= "comptime" IDENT ":" Type
 
 LifetimeParams     ::= "<" ( LIFETIME ( "," LIFETIME )* ","? )? ">"
 GenericArgList     ::= GenericArg ( "," GenericArg )* ","?

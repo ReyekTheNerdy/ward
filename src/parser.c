@@ -3218,9 +3218,89 @@ static AstItem *parse_impl_item(Parser *p) {
         return NULL;
     }
 
-    AstType *first_ty = parse_type(p);
+    AstParam *impl_params = NULL;
+    size_t impl_param_count = 0;
+    size_t impl_param_cap = 0;
+    AstType *first_ty = NULL;
+
+    if (match(p, TOK_LPAREN)) {
+        Span lparen_span = p->prev.span;
+        if (match(p, TOK_RPAREN)) {
+            if (check(p, TOK_LBRACE)) {
+                first_ty =
+                    make_unit_type(p, span_merge(lparen_span, p->prev.span));
+            } else {
+                diag_error(p->diags, "E0201",
+                           span_merge(lparen_span, p->prev.span),
+                           "empty comptime parameter list in impl block");
+                return NULL;
+            }
+        } else {
+            for (;;) {
+                Span pstart = p->cur.span;
+                if (!match(p, TOK_KW_COMPTIME)) {
+                    diag_error(p->diags, "E0201", p->cur.span,
+                               "impl block parameters must be 'comptime'");
+                    return NULL;
+                }
+                if (!expect(p, TOK_IDENT, "E0201")) {
+                    return NULL;
+                }
+                SymId pname = p->prev.sym;
+                Span pname_span = p->prev.span;
+                if (!expect(p, TOK_COLON, "E0201")) {
+                    return NULL;
+                }
+                AstType *ptype = parse_type(p);
+                if (ptype == NULL) {
+                    return NULL;
+                }
+                if (impl_param_count == impl_param_cap) {
+                    size_t ncap =
+                        impl_param_cap == 0 ? 4 : impl_param_cap * 2;
+                    AstParam *next =
+                        ARENA_NEW_ARRAY(p->arena, AstParam, ncap);
+                    if (next == NULL) {
+                        return NULL;
+                    }
+                    if (impl_param_count > 0) {
+                        memcpy(next, impl_params,
+                               impl_param_count * sizeof(AstParam));
+                    }
+                    impl_params = next;
+                    impl_param_cap = ncap;
+                }
+                impl_params[impl_param_count].is_comptime = true;
+                impl_params[impl_param_count].name = pname;
+                impl_params[impl_param_count].name_span = pname_span;
+                impl_params[impl_param_count].type = ptype;
+                impl_params[impl_param_count].span =
+                    span_merge(pstart, ptype->span);
+                impl_param_count++;
+                if (!match(p, TOK_COMMA)) {
+                    break;
+                }
+                if (check(p, TOK_RPAREN)) {
+                    break;
+                }
+            }
+            if (!expect(p, TOK_RPAREN, "E0201")) {
+                return NULL;
+            }
+            if (lt_param_count == 0 && check(p, TOK_LT)) {
+                if (!parse_lifetime_params(p, &lt_params, &lt_param_spans,
+                                           &lt_param_count)) {
+                    return NULL;
+                }
+            }
+        }
+    }
+
     if (first_ty == NULL) {
-        return NULL;
+        first_ty = parse_type(p);
+        if (first_ty == NULL) {
+            return NULL;
+        }
     }
 
     SymId trait_name = SYM_INVALID;
@@ -3260,7 +3340,7 @@ static AstItem *parse_impl_item(Parser *p) {
     size_t target_lt_count = 0;
     AstType *target_type = NULL;
 
-    if (raw_target->kind == AST_TYPE_NAMED &&
+    if (impl_param_count == 0 && raw_target->kind == AST_TYPE_NAMED &&
         raw_target->as.named.type_arg_count == 0) {
         target = raw_target->as.named.name;
         target_span = raw_target->span;
@@ -3353,6 +3433,8 @@ static AstItem *parse_impl_item(Parser *p) {
     item->lifetime_params = lt_params;
     item->lifetime_param_spans = lt_param_spans;
     item->lifetime_param_count = lt_param_count;
+    item->params = impl_params;
+    item->param_count = impl_param_count;
     item->target_lifetime_args = target_lts;
     item->target_lifetime_arg_spans = target_lt_spans;
     item->target_lifetime_arg_count = target_lt_count;
