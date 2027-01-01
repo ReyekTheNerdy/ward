@@ -717,6 +717,345 @@ TEST(test_e2e_comptime_multi_trait_bounds_and_cross_module) {
     }
 }
 
+/* 9. Repro #5: `return` inside `unsafe { ... }` within `comptime if`. */
+TEST(test_e2e_unsafe_return_in_comptime_if) {
+    char out[512];
+    char err[2048];
+    const char *src =
+        "extern \"C\" fn puts(s: *const u8) -> i32;\n"
+        "fn passthrough(comptime T: type, p: *const T) -> *const T {\n"
+        "    comptime if (T.size() as usize) == 0 {\n"
+        "        unsafe {\n"
+        "            return p;\n"
+        "        }\n"
+        "    } else {\n"
+        "        return p;\n"
+        "    }\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    let x: () = ();\n"
+        "    let p: *const () = (&x) as *const ();\n"
+        "    let q: *const () = passthrough((), p);\n"
+        "    if (q as usize) != (p as usize) {\n"
+        "        return 1;\n"
+        "    }\n"
+        "    unsafe { puts(\"unsafe return ok\"); }\n"
+        "    return 0;\n"
+        "}\n";
+    int rc = run_wd_src(src, false, out, sizeof(out), err, sizeof(err));
+    if (rc != 0) {
+        fprintf(stderr, "unsafe return in comptime if failed (rc=%d):\n%s\n",
+                rc, err);
+    }
+    ASSERT_EQ_INT(rc, 0);
+    ASSERT_STREQ(out, "unsafe return ok\n");
+    ASSERT_STREQ(err, "");
+}
+
+/* 10. Repro #6: `let _ = expr;` wildcard discard with immediate drop and
+ * immediate borrow release, plus use-after-move (`E0402`) when discarding a
+ * non-Copy local. */
+TEST(test_e2e_wildcard_underscore_immediate_drop_and_borrow_release) {
+    /* Positive: repeated `let _`, immediate drop order, immediate `&mut` release */
+    {
+        char out[512];
+        char err[2048];
+        const char *src =
+            "extern \"C\" fn puts(s: *const u8) -> i32;\n"
+            "static mut TRACE: i32 = 0;\n"
+            "struct DropLog { tag: i32 }\n"
+            "impl DropLog {\n"
+            "    fn drop(self: &mut Self) {\n"
+            "        unsafe { TRACE = TRACE * 10 + self.tag; }\n"
+            "    }\n"
+            "}\n"
+            "fn make_val(n: i32) -> i32 { return n + 1; }\n"
+            "fn make_drop(t: i32) -> DropLog { return DropLog { tag: t }; }\n"
+            "fn run_check() -> i32 {\n"
+            "    let _ = make_val(1);\n"
+            "    let _ = make_val(2);\n"
+            "    var x: i32 = 10;\n"
+            "    let _ = &mut x;\n" /* mutable borrow must end immediately */
+            "    x = 20;\n"
+            "    let _ = &mut x;\n"
+            "    if x != 20 { return 1; }\n"
+            "    let kept: DropLog = make_drop(3);\n"
+            "    let _ = make_drop(1);\n" /* dropped immediately -> TRACE=1 */
+            "    unsafe { if TRACE != 1 { return 2; } }\n"
+            "    let moved: DropLog = make_drop(2);\n"
+            "    let _ = moved;\n" /* moved and dropped immediately -> TRACE=12 */
+            "    unsafe { if TRACE != 12 { return 3; } }\n"
+            "    let _ = kept.tag;\n"
+            "    return 0;\n" /* kept dropped on exit -> TRACE=123 */
+            "}\n"
+            "fn main() -> i32 {\n"
+            "    let rc: i32 = run_check();\n"
+            "    if rc != 0 { return rc; }\n"
+            "    let tr: i32 = unsafe { TRACE };\n"
+            "    if tr != 123 { return 4; }\n"
+            "    unsafe { puts(\"wildcard ok\"); }\n"
+            "    return 0;\n"
+            "}\n";
+        int rc = run_wd_src(src, false, out, sizeof(out), err, sizeof(err));
+        if (rc != 0) {
+            fprintf(stderr, "wildcard discard failed (rc=%d):\n%s\n", rc, err);
+        }
+        ASSERT_EQ_INT(rc, 0);
+        ASSERT_STREQ(out, "wildcard ok\n");
+        ASSERT_STREQ(err, "");
+    }
+
+    /* Negative: moving a non-Copy local into `let _ = r;` then using `r` -> E0402 */
+    {
+        char out[512];
+        char err[2048];
+        const char *src =
+            "struct Res { id: i32 }\n"
+            "impl Res { fn drop(self: &mut Self) {} }\n"
+            "fn main() -> i32 {\n"
+            "    let r: Res = Res { id: 1 };\n"
+            "    let _ = r;\n"
+            "    return r.id;\n"
+            "}\n";
+        int rc = run_wd_src(src, true, out, sizeof(out), err, sizeof(err));
+        ASSERT_NE(rc, 0);
+        ASSERT_STR_CONTAINS(err, "E0402");
+    }
+}
+
+/* 11. Repro #4: C11 ZST dangling deref without SIGSEGV. */
+TEST(test_e2e_zst_dangling_deref_c11) {
+    char out[512];
+    char err[2048];
+    const char *src =
+        "extern \"C\" fn puts(s: *const u8) -> i32;\n"
+        "struct Empty {}\n"
+        "fn main() -> i32 {\n"
+        "    let p: *mut Empty = (Empty.align() as usize) as *mut Empty;\n"
+        "    let r: &mut Empty = unsafe { p as &mut Empty };\n"
+        "    let _e: Empty = *r;\n"
+        "    unsafe { puts(\"zst deref ok\"); }\n"
+        "    return 0;\n"
+        "}\n";
+    int rc = run_wd_src(src, false, out, sizeof(out), err, sizeof(err));
+    if (rc != 0) {
+        fprintf(stderr, "zst dangling deref failed (rc=%d):\n%s\n", rc, err);
+    }
+    ASSERT_EQ_INT(rc, 0);
+    ASSERT_STREQ(out, "zst deref ok\n");
+    ASSERT_STREQ(err, "");
+}
+
+/* 12. Repro #2: `Boxed(i32)::new(42)` associated function call directly on a
+ * `comptime -> type` expression (including cross-module `m::Boxed(i32)::new`). */
+TEST(test_e2e_comptime_type_call_assoc_fn) {
+    {
+        char out[512];
+        char err[2048];
+        const char *src =
+            "extern \"C\" fn puts(s: *const u8) -> i32;\n"
+            "fn Boxed(comptime T: type) -> type {\n"
+            "    return struct {\n"
+            "        val: T,\n"
+            "        pub fn new(val: T) -> Self { return Self { val: val }; }\n"
+            "        pub fn get(self: &Self) -> T { return self.val; }\n"
+            "    };\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "    let b: Boxed(i32) = Boxed(i32)::new(42);\n"
+            "    if b.get() != 42 { return 1; }\n"
+            "    unsafe { puts(\"assoc call ok\"); }\n"
+            "    return 0;\n"
+            "}\n";
+        int rc = run_wd_src(src, false, out, sizeof(out), err, sizeof(err));
+        if (rc != 0) {
+            fprintf(stderr, "type call assoc fn failed (rc=%d):\n%s\n", rc, err);
+        }
+        ASSERT_EQ_INT(rc, 0);
+        ASSERT_STREQ(out, "assoc call ok\n");
+        ASSERT_STREQ(err, "");
+    }
+
+    /* Cross-module `boxed::Boxed(i32)::new(42)` */
+    {
+        char dir_tmpl[] = "/tmp/ward_tcassoc_XXXXXX";
+        char *dir = mkdtemp(dir_tmpl);
+        ASSERT_NOT_NULL(dir);
+
+        char mod_path[256];
+        char main_path[256];
+        (void)snprintf(mod_path, sizeof(mod_path), "%s/boxed.wd", dir);
+        (void)snprintf(main_path, sizeof(main_path), "%s/main.wd", dir);
+
+        const char *mod_src =
+            "pub fn Boxed(comptime T: type) -> type {\n"
+            "    return struct {\n"
+            "        val: T,\n"
+            "        pub fn new(val: T) -> Self { return Self { val: val }; }\n"
+            "        pub fn get(self: &Self) -> T { return self.val; }\n"
+            "    };\n"
+            "}\n";
+        const char *main_src =
+            "mod boxed;\n"
+            "fn main() -> i32 {\n"
+            "    let b: boxed::Boxed(i32) = boxed::Boxed(i32)::new(42);\n"
+            "    return b.get();\n"
+            "}\n";
+
+        FILE *f = fopen(mod_path, "wb");
+        ASSERT_NOT_NULL(f);
+        (void)fwrite(mod_src, 1, strlen(mod_src), f);
+        fclose(f);
+        FILE *mf = fopen(main_path, "wb");
+        ASSERT_NOT_NULL(mf);
+        (void)fwrite(main_src, 1, strlen(main_src), mf);
+        fclose(mf);
+
+        char out[512];
+        char err[2048];
+        const char *ward = get_ward_bin();
+        const char *argv[] = {ward, "run", main_path, NULL};
+        int rc = run_ward(argv, out, sizeof(out), err, sizeof(err));
+        ASSERT_EQ_INT(rc, 42);
+        ASSERT_STREQ(err, "");
+        (void)ward_plat_rm_rf(dir);
+    }
+}
+
+/* 13. Repro #3: nested `comptime -> type` helper call (`Slot(K, V).size()`)
+ * inside another `comptime -> type` struct body. */
+TEST(test_e2e_nested_comptime_type_call) {
+    char out[512];
+    char err[2048];
+    const char *src =
+        "extern \"C\" fn puts(s: *const u8) -> i32;\n"
+        "fn Slot(comptime K: type, comptime V: type) -> type {\n"
+        "    return struct {\n"
+        "        key: K,\n"
+        "        val: V,\n"
+        "    };\n"
+        "}\n"
+        "fn Table(comptime K: type, comptime V: type) -> type {\n"
+        "    return struct {\n"
+        "        pub fn slot_size() -> usize {\n"
+        "            return Slot(K, V).size() as usize;\n"
+        "        }\n"
+        "    };\n"
+        "}\n"
+        "type IntTable = Table(i32, u64);\n"
+        "fn main() -> i32 {\n"
+        "    if IntTable::slot_size() != 16 {\n"
+        "        return 1;\n"
+        "    }\n"
+        "    unsafe { puts(\"nested type call ok\"); }\n"
+        "    return 0;\n"
+        "}\n";
+    int rc = run_wd_src(src, false, out, sizeof(out), err, sizeof(err));
+    if (rc != 0) {
+        fprintf(stderr, "nested comptime type call failed (rc=%d):\n%s\n", rc,
+                err);
+    }
+    ASSERT_EQ_INT(rc, 0);
+    ASSERT_STREQ(out, "nested type call ok\n");
+    ASSERT_STREQ(err, "");
+}
+
+/* 14. Note #7: `&[T]` and `&mut [T]` slice types directly in expression
+ * position (comptime type arguments & type reflection). */
+TEST(test_e2e_slice_type_in_expression_position) {
+    char out[512];
+    char err[2048];
+    const char *src =
+        "fn size_of(comptime T: type) -> usize {\n"
+        "    return T.size() as usize;\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    let a: usize = size_of(&[i32]);\n"
+        "    let b: usize = size_of(&mut [u8]);\n"
+        "    let c: usize = (&[i32]).size() as usize;\n"
+        "    if a == 0 || a != b || a != c { return 1; }\n"
+        "    return 42;\n"
+        "}\n";
+    int rc = run_wd_src(src, false, out, sizeof(out), err, sizeof(err));
+    if (rc != 42) {
+        fprintf(stderr, "slice type in expr pos failed (rc=%d):\n%s\n", rc,
+                err);
+    }
+    ASSERT_EQ_INT(rc, 42);
+    ASSERT_STREQ(err, "");
+}
+
+/* 15. Repro #1: conditional trait impl `impl(comptime T: Eq) Eq for Boxed(T)`
+ * on `comptime -> type` struct instantiations. */
+TEST(test_e2e_conditional_trait_impl_on_comptime_struct) {
+    char out[512];
+    char err[2048];
+    const char *src =
+        "extern \"C\" fn puts(s: *const u8) -> i32;\n"
+        "trait Eq {\n"
+        "    fn eq(self: &Self, other: &Self) -> bool;\n"
+        "}\n"
+        "impl Eq for i32 {\n"
+        "    fn eq(self: &Self, other: &Self) -> bool {\n"
+        "        return *self == *other;\n"
+        "    }\n"
+        "}\n"
+        "fn Boxed(comptime T: type) -> type {\n"
+        "    return struct {\n"
+        "        pub val: T,\n"
+        "    };\n"
+        "}\n"
+        "impl(comptime T: Eq) Eq for Boxed(T) {\n"
+        "    fn eq(self: &Self, other: &Self) -> bool {\n"
+        "        return self.val.eq(&other.val);\n"
+        "    }\n"
+        "}\n"
+        "type IntBox = Boxed(i32);\n"
+        "fn main() -> i32 {\n"
+        "    let a: IntBox = IntBox { val: 7 };\n"
+        "    let b: IntBox = IntBox { val: 7 };\n"
+        "    let c: IntBox = IntBox { val: 8 };\n"
+        "    if !a.eq(&b) || a.eq(&c) { return 1; }\n"
+        "    unsafe { puts(\"cond impl ok\"); }\n"
+        "    return 0;\n"
+        "}\n";
+    int rc = run_wd_src(src, false, out, sizeof(out), err, sizeof(err));
+    if (rc != 0) {
+        fprintf(stderr, "cond impl on comptime struct failed (rc=%d):\n%s\n", rc,
+                err);
+    }
+    ASSERT_EQ_INT(rc, 0);
+    ASSERT_STREQ(out, "cond impl ok\n");
+    ASSERT_STREQ(err, "");
+}
+
+/* 16. Note #8: dot-call methods placing `comptime` parameters before `self`. */
+TEST(test_e2e_comptime_before_self_dot_call) {
+    char out[512];
+    char err[2048];
+    const char *src =
+        "struct Arena { count: i32 }\n"
+        "impl Arena {\n"
+        "    fn alloc(comptime T: type, self: &mut Self, val: T) -> T {\n"
+        "        self.count = self.count + 1;\n"
+        "        return val;\n"
+        "    }\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    var a: Arena = Arena { count: 0 };\n"
+        "    let x: i32 = a.alloc(i32, 40);\n"
+        "    let y: u8 = a.alloc(u8, 1);\n"
+        "    return x + (y as i32) + (a.count - 1);\n" /* 40 + 1 + 1 = 42 */
+        "}\n";
+    int rc = run_wd_src(src, false, out, sizeof(out), err, sizeof(err));
+    if (rc != 42) {
+        fprintf(stderr, "comptime before self dot-call failed (rc=%d):\n%s\n",
+                rc, err);
+    }
+    ASSERT_EQ_INT(rc, 42);
+    ASSERT_STREQ(err, "");
+}
+
 int main(void) {
     RUN_TEST(test_e2e_trait_non_receiver_self_and_object_safety);
     RUN_TEST(test_e2e_primitive_trait_method_calls);
@@ -726,5 +1065,13 @@ int main(void) {
     RUN_TEST(test_e2e_generic_impl_option_result_and_lifetimes);
     RUN_TEST(test_e2e_generic_impl_cross_module_visibility);
     RUN_TEST(test_e2e_comptime_multi_trait_bounds_and_cross_module);
+    RUN_TEST(test_e2e_unsafe_return_in_comptime_if);
+    RUN_TEST(test_e2e_wildcard_underscore_immediate_drop_and_borrow_release);
+    RUN_TEST(test_e2e_zst_dangling_deref_c11);
+    RUN_TEST(test_e2e_comptime_type_call_assoc_fn);
+    RUN_TEST(test_e2e_nested_comptime_type_call);
+    RUN_TEST(test_e2e_slice_type_in_expression_position);
+    RUN_TEST(test_e2e_conditional_trait_impl_on_comptime_struct);
+    RUN_TEST(test_e2e_comptime_before_self_dot_call);
     return TEST_REPORT("stdlib_compat_e2e");
 }

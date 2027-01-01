@@ -1132,6 +1132,26 @@ TEST(test_parse_comptime_multi_trait_bounds) {
     }
 }
 
+TEST(test_parse_type_call_assoc_path) {
+    const char *src =
+        "fn main() -> i32 {\n"
+        "    let a = Boxed(i32)::new(42);\n"
+        "    let b = alloc::vec::Vec(u8)::with_capacity(8);\n"
+        "    return 0;\n"
+        "}\n";
+    ParseFixture fx;
+    fixture_init(&fx, src);
+    AstModule *mod = parser_parse_module(&fx.parser);
+    ASSERT_NOT_NULL(mod);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+
+    char buf[1024];
+    size_t len = ast_dump_module(mod, &fx.interner, buf, sizeof(buf));
+    ASSERT_TRUE(len > 0);
+    ASSERT_STR_CONTAINS(buf, "(call (call Boxed i32)::new 42)");
+    fixture_free(&fx);
+}
+
 int main(void) {
     RUN_TEST(test_parse_pratt_precedence_and_associativity);
     RUN_TEST(test_parse_extern_c_and_pointer_types);
@@ -1162,5 +1182,6 @@ int main(void) {
     RUN_TEST(test_parse_ward04_nesting_depth_limits);
     RUN_TEST(test_parse_generic_comptime_impl_blocks);
     RUN_TEST(test_parse_comptime_multi_trait_bounds);
+    RUN_TEST(test_parse_type_call_assoc_path);
     return TEST_REPORT("parser");
 }

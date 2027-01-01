@@ -840,6 +840,10 @@ static void rw_pattern(RewriteCtx *rc, AstPattern *pat, bool push_bindings) {
 }
 
 static void rw_path_expr(RewriteCtx *rc, AstExpr *e) {
+    if (e->as.path.type_call != NULL) {
+        rw_expr(rc, e->as.path.type_call);
+        return;
+    }
     /* Gather all segments: [type_name, member, extra_segs...] */
     SymId segs[18];
     Span spans[18];

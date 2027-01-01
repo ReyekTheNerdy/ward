@@ -1630,6 +1630,82 @@ TEST(test_sema_type_aliases_valid_chains_constructors_and_errors) {
     fixture_free(&fx);
 }
 
+TEST(test_sema_diverging_tail_expr_unsafe_and_match_in_blocks) {
+    SemaFixture fx;
+
+    /* Valid: unsafe { return ...; } as tail expr of block / if branch / nested unsafe */
+    fixture_run(
+        &fx,
+        "fn f1(p: *const i32) -> *const i32 {\n"
+        "    {\n"
+        "        unsafe {\n"
+        "            return p;\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "fn f2(cond: bool, p: *const i32) -> *const i32 {\n"
+        "    if cond {\n"
+        "        unsafe {\n"
+        "            unsafe {\n"
+        "                return p;\n"
+        "            }\n"
+        "        }\n"
+        "    } else {\n"
+        "        match cond {\n"
+        "            true => { return p; },\n"
+        "            false => { return p; },\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "fn main() -> i32 { return 0; }\n");
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    fixture_free(&fx);
+
+    /* Negative: non-returning unsafe tail expr in non-unit fn still triggers E0307 */
+    fixture_run(
+        &fx,
+        "fn bad(x: i32) -> i32 {\n"
+        "    {\n"
+        "        unsafe { let _y: i32 = x; }\n"
+        "    }\n"
+        "}\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0307");
+    fixture_free(&fx);
+}
+
+TEST(test_sema_wildcard_underscore_discard_and_params) {
+    SemaFixture fx;
+
+    /* Valid: repeated `let _`, typed `let _: T`, `var _`, `for _`, and `_` params */
+    fixture_run(
+        &fx,
+        "fn ignore_two(_: i32, _: i32) -> i32 {\n"
+        "    let _ = 1;\n"
+        "    let _ = 2;\n"
+        "    let _: bool = true;\n"
+        "    var _ = 3;\n"
+        "    for _ in 0..3 {\n"
+        "        let _ = 4;\n"
+        "    }\n"
+        "    return 0;\n"
+        "}\n"
+        "fn main() -> i32 { return ignore_two(10, 20); }\n");
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    fixture_free(&fx);
+
+    /* Negative: reading `_` as a variable fails with E0303 */
+    fixture_run(
+        &fx,
+        "fn main() -> i32 {\n"
+        "    let _ = 42;\n"
+        "    return _;\n"
+        "}\n");
+    ASSERT_TRUE(diag_has_errors(&fx.diags));
+    ASSERT_STREQ(fx.diags.items[0].code, "E0303");
+    fixture_free(&fx);
+}
+
 int main(void) {
     RUN_TEST(test_sema_valid_program_with_while_and_forward_call);
     RUN_TEST(test_sema_valid_extern_c_strings_u8_and_unit);
@@ -1661,5 +1737,7 @@ int main(void) {
     RUN_TEST(test_sema_new_primitives_and_char_byte_float_literals);
     RUN_TEST(test_sema_explicit_array_literals_valid_and_invalid);
     RUN_TEST(test_sema_type_aliases_valid_chains_constructors_and_errors);
+    RUN_TEST(test_sema_diverging_tail_expr_unsafe_and_match_in_blocks);
+    RUN_TEST(test_sema_wildcard_underscore_discard_and_params);
     return TEST_REPORT("sema");
 }

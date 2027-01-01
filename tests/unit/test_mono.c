@@ -1281,6 +1281,190 @@ TEST(test_mono_comptime_multi_trait_bounds) {
     }
 }
 
+TEST(test_mono_type_call_assoc_nested_and_slice_type_expr) {
+    /* Combines:
+     * - Item #2: `Boxed(i32)::new(20)` + generic assoc `Boxed(i32)::from_as(u8, 6)`
+     * - Item #3: nested `Slot(K, V).size()` and `Slot(K, V)::make(...)` inside `Table(K, V)`
+     * - Item #7: `&[i32]` and `&mut [u8]` in expression position (comptime args + reflection)
+     *            while value `&[1]` still works normally. */
+    MonoFixture fx;
+    fixture_run(
+        &fx,
+        "fn Slot(comptime K: type, comptime V: type) -> type {\n"
+        "    return struct {\n"
+        "        pub key: K,\n"
+        "        pub val: V,\n"
+        "        pub fn make(k: K, v: V) -> Self {\n"
+        "            return Self { key: k, val: v };\n"
+        "        }\n"
+        "    };\n"
+        "}\n"
+        "fn Table(comptime K: type, comptime V: type) -> type {\n"
+        "    return struct {\n"
+        "        pub fn slot_size() -> usize {\n"
+        "            return Slot(K, V).size() as usize;\n"
+        "        }\n"
+        "        pub fn make_key(k: K, v: V) -> K {\n"
+        "            let s: Slot(K, V) = Slot(K, V)::make(k, v);\n"
+        "            return s.key;\n"
+        "        }\n"
+        "    };\n"
+        "}\n"
+        "fn Boxed(comptime T: type) -> type {\n"
+        "    return struct {\n"
+        "        val: T,\n"
+        "        pub fn new(v: T) -> Self { return Self { val: v }; }\n"
+        "        pub fn get(self: &Self) -> T { return self.val; }\n"
+        "    };\n"
+        "}\n"
+        "fn size_of(comptime T: type) -> usize {\n"
+        "    return T.size() as usize;\n"
+        "}\n"
+        "fn id_val(comptime T: type, x: T) -> T {\n"
+        "    return x;\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    let b: Boxed(i32) = Boxed(i32)::new(10);\n" /* 10 */
+        "    let sz: i32 = Table(i32, u64)::slot_size() as i32;\n" /* 16 */
+        "    let k: i32 = Table(i32, u64)::make_key(15, 99);\n" /* 15 */
+        "    let s1: usize = size_of(&[i32]);\n"
+        "    let s2: usize = (&mut [u8]).size() as usize;\n"
+        "    if s1 == 0 || s1 != s2 { return 1; }\n"
+        "    let arr: [i32; 1] = [1];\n"
+        "    let sl: &[i32] = id_val(&[i32], &arr[..]);\n"
+        "    let v: i32 = sl[0 as usize];\n" /* 1 */
+        "    return b.get() + sz + k + v;\n" /* 10 + 16 + 15 + 1 = 42 */
+        "}\n");
+
+    ASSERT_TRUE(fx.mono_ok);
+    ASSERT_TRUE(fx.sema_ok);
+    ASSERT_TRUE(fx.borrowck_ok);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_NOT_NULL(fx.mir);
+
+    char c_buf[32768];
+    ASSERT_EQ_INT(compile_and_exec_mir(fx.mir, c_buf, sizeof(c_buf)), 42);
+    fixture_free(&fx);
+}
+
+TEST(test_mono_conditional_impl_on_comptime_struct_and_comptime_before_self) {
+    /* Positive:
+     * - Item #1: conditional trait impl + inherent impl on `Boxed(T)`, nested
+     *            `Boxed(Boxed(i32))`, and multi-arg `FixedBuf(T, N)`.
+     * - Item #8: dot-call methods placing `comptime` parameters before `self`
+     *            on concrete struct, anon struct, and `impl(comptime ...)`. */
+    {
+        MonoFixture fx;
+        fixture_run(
+            &fx,
+            "trait Eq { fn eq(self: &Self, other: &Self) -> bool; }\n"
+            "impl Eq for i32 {\n"
+            "    fn eq(self: &Self, other: &Self) -> bool { return *self == *other; }\n"
+            "}\n"
+            "fn Boxed(comptime T: type) -> type {\n"
+            "    return struct {\n"
+            "        pub val: T,\n"
+            "        pub fn tag(comptime U: type, self: &Self, x: U) -> U { return x; }\n"
+            "    };\n"
+            "}\n"
+            "impl(comptime T: Eq) Eq for Boxed(T) {\n"
+            "    fn eq(self: &Self, other: &Self) -> bool {\n"
+            "        return self.val.eq(&other.val);\n"
+            "    }\n"
+            "}\n"
+            "impl(comptime T: type) Boxed(T) {\n"
+            "    pub fn get_copy(self: &Self) -> T { return self.val; }\n"
+            "}\n"
+            "fn FixedBuf(comptime T: type, comptime N: usize) -> type {\n"
+            "    return struct { data: [T; N] };\n"
+            "}\n"
+            "impl(comptime T: Eq, comptime N: usize) Eq for FixedBuf(T, N) {\n"
+            "    fn eq(self: &Self, other: &Self) -> bool {\n"
+            "        for i in (0 as usize)..(N as usize) {\n"
+            "            if !self.data[i].eq(&other.data[i]) { return false; }\n"
+            "        }\n"
+            "        return true;\n"
+            "    }\n"
+            "}\n"
+            "struct Bump { base: i32 }\n"
+            "impl Bump {\n"
+            "    fn bump_val(comptime T: type, self: &mut Self, v: T) -> T {\n"
+            "        self.base = self.base + 1;\n"
+            "        return v;\n"
+            "    }\n"
+            "}\n"
+            "impl(comptime T: type) Option<T> {\n"
+            "    pub fn map_leading(comptime U: type, self: Self, f: fn(T) -> U) -> Option<U> {\n"
+            "        return match self {\n"
+            "            Some(v) => Some(f(v)),\n"
+            "            None => None,\n"
+            "        };\n"
+            "    }\n"
+            "}\n"
+            "type BoxI32 = Boxed(i32);\n"
+            "type NestBox = Boxed(Boxed(i32));\n"
+            "type Buf2 = FixedBuf(i32, 2);\n"
+            "fn inc(x: i32) -> i32 { return x + 1; }\n"
+            "fn main() -> i32 {\n"
+            "    let a: BoxI32 = BoxI32 { val: 10 };\n"
+            "    let b: BoxI32 = BoxI32 { val: 10 };\n"
+            "    if !a.eq(&b) { return 1; }\n"
+            "    let na: NestBox = NestBox { val: a };\n"
+            "    let nb: NestBox = NestBox { val: b };\n"
+            "    if !na.eq(&nb) { return 2; }\n"
+            "    let f1: Buf2 = Buf2 { data: [3, 4] };\n"
+            "    let f2: Buf2 = Buf2 { data: [3, 4] };\n"
+            "    if !f1.eq(&f2) { return 3; }\n"
+            "    var arena: Bump = Bump { base: 0 };\n"
+            "    let v1: i32 = arena.bump_val(i32, 20);\n" /* 20, base=1 */
+            "    let v2: i32 = Bump::bump_val(i32, &mut arena, 5);\n" /* 5, base=2 */
+            "    let v3: i32 = na.get_copy().tag(i32, 4);\n" /* 4 */
+            "    let mo: Option<i32> = Some(10).map_leading(i32, inc);\n" /* Some(11) */
+            "    let v4: i32 = match mo { Some(x) => x, None => 0 };\n" /* 11 */
+            "    return v1 + v2 + v3 + v4 + arena.base;\n" /* 20 + 5 + 4 + 11 + 2 = 42 */
+            "}\n");
+
+        ASSERT_TRUE(fx.mono_ok);
+        ASSERT_TRUE(fx.sema_ok);
+        ASSERT_TRUE(fx.borrowck_ok);
+        ASSERT_FALSE(diag_has_errors(&fx.diags));
+        ASSERT_NOT_NULL(fx.mir);
+
+        char c_buf[32768];
+        ASSERT_EQ_INT(compile_and_exec_mir(fx.mir, c_buf, sizeof(c_buf)), 42);
+        fixture_free(&fx);
+    }
+
+    /* Negative: `Boxed(NoEq)` does not satisfy `Eq` bound */
+    {
+        MonoFixture fx;
+        fixture_run(
+            &fx,
+            "trait Eq { fn eq(self: &Self, other: &Self) -> bool; }\n"
+            "struct NoEq { x: i32 }\n"
+            "fn Boxed(comptime T: type) -> type {\n"
+            "    return struct { pub val: T };\n"
+            "}\n"
+            "impl(comptime T: Eq) Eq for Boxed(T) {\n"
+            "    fn eq(self: &Self, other: &Self) -> bool { return true; }\n"
+            "}\n"
+            "fn require_eq(comptime T: Eq, a: &T, b: &T) -> bool {\n"
+            "    return a.eq(b);\n"
+            "}\n"
+            "type BadBox = Boxed(NoEq);\n"
+            "fn main() -> i32 {\n"
+            "    let a: BadBox = BadBox { val: NoEq { x: 1 } };\n"
+            "    let b: BadBox = BadBox { val: NoEq { x: 1 } };\n"
+            "    if require_eq(BadBox, &a, &b) { return 0; }\n"
+            "    return 1;\n"
+            "}\n");
+
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0504");
+        fixture_free(&fx);
+    }
+}
+
 int main(void) {
     RUN_TEST(test_mono_generic_max_i32_and_u8);
     RUN_TEST(test_mono_comptime_value_param_nested_and_recursive);
@@ -1297,5 +1481,7 @@ int main(void) {
     RUN_TEST(test_mono_generic_impl_option_result_lazy_and_traits);
     RUN_TEST(test_mono_generic_impl_map_arrays_repeated_params_and_drops);
     RUN_TEST(test_mono_comptime_multi_trait_bounds);
+    RUN_TEST(test_mono_type_call_assoc_nested_and_slice_type_expr);
+    RUN_TEST(test_mono_conditional_impl_on_comptime_struct_and_comptime_before_self);
     return TEST_REPORT("mono");
 }

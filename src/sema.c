@@ -66,6 +66,7 @@ typedef struct SemaCtx {
     SymId sym_write;
     SymId sym_drop_in_place;
     SymId sym_lt_static;
+    SymId sym_underscore;
 
     TypeId cur_self_type;
     const SymId *cur_lifetimes;
@@ -1705,6 +1706,9 @@ static const ScopeBinding *scope_lookup(const Scope *scope, SymId name) {
 
 static uint32_t scope_declare(SemaCtx *ctx, SymId name, TypeId type,
                               bool is_mut, Span span) {
+    if (name == ctx->sym_underscore) {
+        return fn_add_local(ctx, ctx->cur_fn, name, type, is_mut);
+    }
     if (ctx->cur_scope != NULL &&
         scope_lookup_local(ctx->cur_scope, name) != NULL) {
         diag_error(ctx->diags, "E0301", span,
@@ -4032,6 +4036,9 @@ static void record_pat_coverage(const SemaCtx *ctx, const AstPattern *pat,
     }
 }
 
+static bool check_expr_diverges(SemaCtx *ctx, const AstExpr *expr,
+                                TypeId expected, TypeId *out_ty);
+
 static bool check_block_with_value(SemaCtx *ctx, const AstBlock *block,
                                    TypeId expected, TypeId *out_ty) {
     *out_ty = TYPE_UNIT;
@@ -4048,7 +4055,9 @@ static bool check_block_with_value(SemaCtx *ctx, const AstBlock *block,
     }
 
     if (block->tail_expr != NULL) {
-        *out_ty = check_expr(ctx, block->tail_expr, expected);
+        if (check_expr_diverges(ctx, block->tail_expr, expected, out_ty)) {
+            always_returns = true;
+        }
     }
 
     pop_scope(ctx);
@@ -4226,6 +4235,41 @@ static TypeId check_try_expr(SemaCtx *ctx, const AstExpr *expr) {
                "'?' operator cannot be applied to type '%s'", tbuf);
     expr_map_put(ctx->mod, expr, TYPE_ERROR, 0, 0);
     return TYPE_ERROR;
+}
+
+static bool check_expr_diverges(SemaCtx *ctx, const AstExpr *expr,
+                                TypeId expected, TypeId *out_ty) {
+    if (expr == NULL) {
+        if (out_ty != NULL) {
+            *out_ty = TYPE_UNIT;
+        }
+        return false;
+    }
+    if (expr->kind == AST_EXPR_MATCH) {
+        bool all_diverge = false;
+        TypeId ty = check_match_expr(ctx, expr, expected, &all_diverge);
+        if (out_ty != NULL) {
+            *out_ty = ty;
+        }
+        return all_diverge;
+    }
+    if (expr->kind == AST_EXPR_UNSAFE_BLOCK) {
+        TypeId res_ty = TYPE_UNIT;
+        ctx->unsafe_depth++;
+        bool diverges = check_block_with_value(ctx, expr->as.unsafe_block,
+                                               expected, &res_ty);
+        ctx->unsafe_depth--;
+        expr_map_put(ctx->mod, expr, res_ty, 0, 0);
+        if (out_ty != NULL) {
+            *out_ty = res_ty;
+        }
+        return diverges;
+    }
+    TypeId ty = check_expr(ctx, expr, expected);
+    if (out_ty != NULL) {
+        *out_ty = ty;
+    }
+    return false;
 }
 
 static bool check_stmt(SemaCtx *ctx, const AstStmt *stmt) {
@@ -4445,25 +4489,11 @@ static bool check_stmt(SemaCtx *ctx, const AstStmt *stmt) {
         }
         return true;
     }
-    case AST_STMT_EXPR:
-        if (stmt->as.expr_stmt.expr->kind == AST_EXPR_MATCH) {
-            bool all_diverge = false;
-            (void)check_match_expr(ctx, stmt->as.expr_stmt.expr, TYPE_ERROR,
-                                   &all_diverge);
-            return all_diverge;
-        }
-        if (stmt->as.expr_stmt.expr->kind == AST_EXPR_UNSAFE_BLOCK) {
-            TypeId res_ty = TYPE_UNIT;
-            ctx->unsafe_depth++;
-            bool diverges = check_block_with_value(
-                ctx, stmt->as.expr_stmt.expr->as.unsafe_block, TYPE_ERROR,
-                &res_ty);
-            ctx->unsafe_depth--;
-            expr_map_put(ctx->mod, stmt->as.expr_stmt.expr, res_ty, 0, 0);
-            return diverges;
-        }
-        (void)check_expr(ctx, stmt->as.expr_stmt.expr, TYPE_ERROR);
-        return false;
+    case AST_STMT_EXPR: {
+        TypeId unused_ty = TYPE_UNIT;
+        return check_expr_diverges(ctx, stmt->as.expr_stmt.expr, TYPE_ERROR,
+                                   &unused_ty);
+    }
     case AST_STMT_BLOCK:
         return check_block(ctx, stmt->as.block, false);
     case AST_STMT_COMPTIME_ASSERT:
@@ -4497,7 +4527,11 @@ static bool check_block(SemaCtx *ctx, const AstBlock *block,
             }
             always_returns = true;
         } else {
-            (void)check_expr(ctx, block->tail_expr, TYPE_ERROR);
+            TypeId unused_ty = TYPE_UNIT;
+            if (check_expr_diverges(ctx, block->tail_expr, TYPE_ERROR,
+                                    &unused_ty)) {
+                always_returns = true;
+            }
         }
     }
 
@@ -4562,6 +4596,7 @@ SemaModule *sema_check_module(const AstModule *mod, Arena *arena,
     ctx.sym_write = interner_intern_cstr(interner, "write");
     ctx.sym_drop_in_place = interner_intern_cstr(interner, "drop_in_place");
     ctx.sym_lt_static = interner_intern_cstr(interner, "'static");
+    ctx.sym_underscore = interner_intern_cstr(interner, "_");
     ctx.cur_self_type = TYPE_ERROR;
 
     size_t n_structs = 0;
@@ -5147,13 +5182,15 @@ SemaModule *sema_check_module(const AstModule *mod, Arena *arena,
             fn->param_var_ids =
                 ARENA_NEW_ARRAY(arena, uint32_t, item->param_count);
             for (size_t p = 0; p < item->param_count; p++) {
-                for (size_t prev = 0; prev < p; prev++) {
-                    if (item->params[prev].name == item->params[p].name) {
-                        diag_error(diags, "E0301", item->params[p].name_span,
-                                   "duplicate parameter '%s'",
-                                   interner_cstr(interner,
-                                                 item->params[p].name));
-                        break;
+                if (item->params[p].name != ctx.sym_underscore) {
+                    for (size_t prev = 0; prev < p; prev++) {
+                        if (item->params[prev].name == item->params[p].name) {
+                            diag_error(diags, "E0301", item->params[p].name_span,
+                                       "duplicate parameter '%s'",
+                                       interner_cstr(interner,
+                                                     item->params[p].name));
+                            break;
+                        }
                     }
                 }
                 fn->param_types[p] =
@@ -5259,7 +5296,8 @@ SemaModule *sema_check_module(const AstModule *mod, Arena *arena,
 
         for (size_t p = 0; p < fn->param_count; p++) {
             const AstParam *param = &fn->ast->params[p];
-            if (scope_lookup_local(ctx.cur_scope, param->name) == NULL) {
+            if (param->name == ctx.sym_underscore ||
+                scope_lookup_local(ctx.cur_scope, param->name) == NULL) {
                 fn->param_var_ids[p] =
                     scope_declare(&ctx, param->name, fn->param_types[p], false,
                                   param->name_span);

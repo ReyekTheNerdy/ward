@@ -182,9 +182,9 @@ ArrayLitExpr       ::= "[" ( Expr ( "," Expr )* ","? )? "]"
 - Omitting `-> Type` on a function declaration defaults its return type to `()` (unit).
 - Only `"C"` is accepted as the `extern` ABI string (`E0203`), for both `extern "C" fn` and `extern "C" struct`.
 - `ExprNoStruct` disallows unparenthesized top-level struct literals (`IDENT { ... }`) in `if`, `if let`, `while`, `for`, and `match` headers so `if flag { ... }` parses unambiguously as a block. Struct literals inside parentheses `(...)`, call arguments, and `[...]` remain allowed anywhere.
-- A `Block` may end with an optional trailing expression (`tail_expr`) without a semicolon. In a function body, the tail expression acts as the function's return value.
+- A `Block` may end with an optional trailing expression (`tail_expr`) without a semicolon. In a function body, the tail expression acts as the function's return value; a diverging `unsafe { ... }` or exhaustive `match` tail expression in any nested block (including `comptime if` and `if`/`else` branches) counts as returning on all paths.
 - `else if ...` and `else comptime if ...` chains are parsed directly as nested `IfStmt`s without requiring extra braces.
-- Generic `Option<T>` and `Result<T, E>` may appear in expression position as first-class `type` values (e.g., `Option<i32>.is_option()`, `unwrap_or(Option<i32>, Some(1))`).
+- Generic `Option<T>`, `Result<T, E>`, slice types `&[T]` / `&mut [T]`, and `comptime -> type` calls (`Boxed(i32)`, `Slot(K, V)`) may appear in expression position as first-class `type` values (e.g., `Option<i32>.is_option()`, `Slot(K, V).size()`, `size_of(&[i32])`, `Boxed(i32)::new(42)`).
 
 ---
 

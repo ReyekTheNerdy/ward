@@ -1991,14 +1991,41 @@ static void lower_stmt(MirBuilder *b, const AstStmt *stmt) {
     case AST_STMT_VAR: {
         uint32_t var_id = 0;
         (void)sema_stmt_var(b->sema, stmt, &var_id);
+        bool is_wildcard =
+            (stmt->as.binding.name != SYM_INVALID &&
+             strcmp(interner_cstr(b->interner, stmt->as.binding.name), "_") ==
+                 0);
         if (stmt->as.binding.init == NULL) {
-            scope_register_local(b, var_id + 1, stmt->span);
+            if (is_wildcard) {
+                MirLocalId loc = var_id + 1;
+                if (loc < b->fn->local_count) {
+                    b->fn->locals[loc].scope_depth = b->scope_depth;
+                    emit_storage_live(b, loc, stmt->span);
+                    emit_storage_dead(b, loc, stmt->span);
+                }
+            } else {
+                scope_register_local(b, var_id + 1, stmt->span);
+            }
             break;
         }
         MirOperand init = lower_expr(b, stmt->as.binding.init);
         if (!block_is_terminated(b, b->cur_bb)) {
-            scope_register_local(b, var_id + 1, stmt->span);
-            emit_assign_op(b, var_id + 1, init, stmt->span);
+            if (is_wildcard) {
+                MirLocalId loc = var_id + 1;
+                if (loc < b->fn->local_count) {
+                    b->fn->locals[loc].scope_depth = b->scope_depth;
+                    emit_storage_live(b, loc, stmt->span);
+                    emit_assign_op(b, loc, init, stmt->span);
+                    if (sema_type_needs_drop(b->sema,
+                                             b->fn->locals[loc].type)) {
+                        emit_scope_drop(b, loc, stmt->span);
+                    }
+                    emit_storage_dead(b, loc, stmt->span);
+                }
+            } else {
+                scope_register_local(b, var_id + 1, stmt->span);
+                emit_assign_op(b, var_id + 1, init, stmt->span);
+            }
         }
         break;
     }

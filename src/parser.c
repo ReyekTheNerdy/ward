@@ -1943,6 +1943,26 @@ static AstExpr *parse_expr_inner(Parser *p, int min_bp) {
             }
             continue;
         }
+        if (check(p, TOK_COLON_COLON) && 80 >= min_bp &&
+            lhs->kind == AST_EXPR_CALL) {
+            chain_depth++;
+            advance(p);
+            if (!expect(p, TOK_IDENT, "E0201")) {
+                return NULL;
+            }
+            AstExpr *path = ARENA_NEW(p->arena, AstExpr);
+            if (path == NULL) {
+                return NULL;
+            }
+            path->kind = AST_EXPR_PATH;
+            path->span = span_merge(lhs->span, p->prev.span);
+            path->as.path.type_call = lhs;
+            path->as.path.type_span = lhs->span;
+            path->as.path.member = p->prev.sym;
+            path->as.path.member_span = p->prev.span;
+            lhs = path;
+            continue;
+        }
         if (check(p, TOK_DOT) && 80 >= min_bp) {
             chain_depth++;
             advance(p);

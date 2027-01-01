@@ -211,6 +211,7 @@ struct AstExpr {
         SymId str_sym;
         SymId ident;
         struct {
+            AstExpr *type_call; /* optional `TypeCall(args)` base for `TypeCall(args)::member` */
             SymId type_name;
             Span type_span;
             SymId member;

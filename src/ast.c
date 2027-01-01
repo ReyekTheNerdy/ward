@@ -418,7 +418,11 @@ static void dump_expr(AstWriter *w, const AstExpr *expr) {
         aw_putc(w, ')');
         break;
     case AST_EXPR_PATH:
-        aw_sym(w, expr->as.path.type_name);
+        if (expr->as.path.type_call != NULL) {
+            dump_expr(w, expr->as.path.type_call);
+        } else {
+            aw_sym(w, expr->as.path.type_name);
+        }
         aw_puts(w, "::");
         aw_sym(w, expr->as.path.member);
         break;
@@ -1083,7 +1087,11 @@ static AstExpr *clone_expr(Arena *arena, const AstExpr *expr) {
     case AST_EXPR_STR_LIT:
     case AST_EXPR_UNIT_LIT:
     case AST_EXPR_IDENT:
+        break;
     case AST_EXPR_PATH:
+        if (expr->as.path.type_call != NULL) {
+            out->as.path.type_call = clone_expr(arena, expr->as.path.type_call);
+        }
         break;
     case AST_EXPR_UNARY:
         out->as.unary.operand = clone_expr(arena, expr->as.unary.operand);

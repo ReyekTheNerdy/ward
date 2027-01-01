@@ -906,6 +906,68 @@ TEST(test_codegen_explicit_array_literals_and_static_lut_runtime) {
     fixture_free(&fx);
 }
 
+TEST(test_codegen_zst_dangling_deref_read_write_reborrow_and_slice) {
+    CodegenFixture fx;
+    fixture_compile_to_mir(
+        &fx,
+        "struct Empty {}\n"
+        "fn reborrow<'a>(r: &'a Empty) -> &'a Empty {\n"
+        "    return &*r;\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    let p: *mut Empty = (1 as usize) as *mut Empty;\n"
+        "    let r: &mut Empty = unsafe { p as &mut Empty };\n"
+        "    let _e: Empty = *r;\n"
+        "    *r = Empty {};\n"
+        "    let r2: &Empty = reborrow(&*r);\n"
+        "    let addr: usize = (r2 as *const Empty) as usize;\n"
+        "    if addr != 1 { return 1; }\n"
+        "    let sl: &[Empty] = unsafe { p.as_slice(4 as usize) };\n"
+        "    let _el: Empty = sl[2 as usize];\n"
+        "    let r3: &Empty = &sl[3 as usize];\n"
+        "    if ((r3 as *const Empty) as usize) != 1 { return 2; }\n"
+        "    return 42;\n"
+        "}\n");
+
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    ASSERT_NOT_NULL(fx.mir);
+
+    char c_buf[16384];
+    size_t n = codegen_c_module(fx.mir, c_buf, sizeof(c_buf));
+    ASSERT_TRUE(n > 0);
+
+    char dir_tmpl[] = "/tmp/ward_cg_zst_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    ASSERT_NOT_NULL(dir);
+
+    char c_path[256];
+    char bin_path[256];
+    snprintf(c_path, sizeof(c_path), "%s/out.c", dir);
+    snprintf(bin_path, sizeof(bin_path), "%s/out_bin", dir);
+
+    FILE *f = fopen(c_path, "w");
+    ASSERT_NOT_NULL(f);
+    fputs(c_buf, f);
+    fclose(f);
+
+    char cc_err[1024];
+    int cc_rc =
+        ward_cc_compile_c11(NULL, c_path, bin_path, cc_err, sizeof(cc_err));
+    if (cc_rc != 0) {
+        fprintf(stderr, "cc failed:\n%s\nC source:\n%s\n", cc_err, c_buf);
+    }
+    ASSERT_EQ_INT(cc_rc, 0);
+
+    int exit_code = -1;
+    ASSERT_EQ_INT(ward_exec_binary(bin_path, &exit_code), 0);
+    ASSERT_EQ_INT(exit_code, 42);
+
+    unlink(c_path);
+    unlink(bin_path);
+    rmdir(dir);
+    fixture_free(&fx);
+}
+
 int main(void) {
     RUN_TEST(test_codegen_mangling_extern_and_cfg_labels);
     RUN_TEST(test_codegen_compiles_and_executes_while_sum);
@@ -920,5 +982,6 @@ int main(void) {
     RUN_TEST(test_codegen_fn_ptr_typedef_npo_and_static_hook_runtime);
     RUN_TEST(test_codegen_new_primitives_floats_chars_and_bytes_runtime);
     RUN_TEST(test_codegen_explicit_array_literals_and_static_lut_runtime);
+    RUN_TEST(test_codegen_zst_dangling_deref_read_write_reborrow_and_slice);
     return TEST_REPORT("codegen_c");
 }

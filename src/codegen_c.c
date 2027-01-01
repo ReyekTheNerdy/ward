@@ -1069,6 +1069,67 @@ static bool place_has_omitted_zst_field(const SemaModule *sema,
     return false;
 }
 
+static bool place_has_deref_proj(const MirPlace *place) {
+    for (size_t i = 0; i < place->proj_count; i++) {
+        if (place->projs[i].kind == MIR_PROJ_DEREF) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool place_has_index_proj(const MirPlace *place) {
+    for (size_t i = 0; i < place->proj_count; i++) {
+        if (place->projs[i].kind == MIR_PROJ_INDEX) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void emit_place_prefix(CWriter *w, const MirFn *fn,
+                              const MirPlace *place, size_t count);
+
+static void emit_place_index_check_at(CWriter *w, const MirFn *fn,
+                                      const MirPlace *place, size_t idx) {
+    const MirProj *p = &place->projs[idx];
+    if (idx >= 1 && place->projs[idx - 1].kind == MIR_PROJ_DEREF &&
+        type_is_slice_ref(w->mir->sema, place_prefix_type(fn, place, idx - 1),
+                          NULL, NULL)) {
+        cw_printf(w, "(void)ward_bounds_check(_%" PRIu32 ", (", p->index_local);
+        emit_place_prefix(w, fn, place, idx - 1);
+        cw_puts(w, ").len)");
+    } else {
+        TypeId arr_ty = place_prefix_type(fn, place, idx);
+        const Type *at = sema_get_type(w->mir->sema, arr_ty);
+        uint64_t alen =
+            (at != NULL && at->kind == TY_ARRAY) ? at->array_len : 0;
+        cw_printf(w, "(void)ward_bounds_check(_%" PRIu32 ", (size_t)%" PRIu64 "ULL)",
+                  p->index_local, alen);
+    }
+}
+
+static void emit_place_bounds_checks_stmt(CWriter *w, const MirFn *fn,
+                                          const MirPlace *place) {
+    for (size_t i = 0; i < place->proj_count; i++) {
+        if (place->projs[i].kind == MIR_PROJ_INDEX) {
+            cw_puts(w, "    ");
+            emit_place_index_check_at(w, fn, place, i);
+            cw_puts(w, ";\n");
+        }
+    }
+}
+
+static void emit_place_bounds_checks_comma(CWriter *w, const MirFn *fn,
+                                           const MirPlace *place) {
+    for (size_t i = 0; i < place->proj_count; i++) {
+        if (place->projs[i].kind == MIR_PROJ_INDEX) {
+            emit_place_index_check_at(w, fn, place, i);
+            cw_puts(w, ", ");
+        }
+    }
+}
+
 static void emit_place_prefix(CWriter *w, const MirFn *fn,
                               const MirPlace *place, size_t count) {
     if (count == 0) {
@@ -1148,10 +1209,20 @@ static void emit_operand(CWriter *w, const MirFn *fn, const MirOperand *op) {
     case MIR_OP_COPY:
     case MIR_OP_MOVE: {
         TypeId pty = place_type(fn, &op->as.place);
-        if (place_has_omitted_zst_field(w->mir->sema, &op->as.place)) {
+        if (place_has_omitted_zst_field(w->mir->sema, &op->as.place) ||
+            (sema_type_is_zst(w->mir->sema, pty) &&
+             place_has_deref_proj(&op->as.place))) {
+            bool has_idx = place_has_index_proj(&op->as.place);
+            if (has_idx) {
+                cw_putc(w, '(');
+                emit_place_bounds_checks_comma(w, fn, &op->as.place);
+            }
             cw_putc(w, '(');
             emit_c_type(w, pty, false);
             cw_puts(w, "){0}");
+            if (has_idx) {
+                cw_putc(w, ')');
+            }
         } else {
             emit_place(w, fn, &op->as.place);
         }
@@ -1381,11 +1452,18 @@ static void emit_stmt(CWriter *w, const MirFn *fn, const MirStmt *stmt) {
         fn->ret_type == TYPE_UNIT) {
         return;
     }
-    if (place_has_omitted_zst_field(w->mir->sema, &stmt->lhs)) {
+    TypeId lhs_ty = place_type(fn, &stmt->lhs);
+    if (place_has_omitted_zst_field(w->mir->sema, &stmt->lhs) ||
+        (sema_type_is_zst(w->mir->sema, lhs_ty) &&
+         place_has_deref_proj(&stmt->lhs))) {
+        emit_place_bounds_checks_stmt(w, fn, &stmt->lhs);
+        if (stmt->rhs.kind == MIR_RVAL_USE &&
+            (stmt->rhs.as.use_op.kind == MIR_OP_COPY ||
+             stmt->rhs.as.use_op.kind == MIR_OP_MOVE)) {
+            emit_place_bounds_checks_stmt(w, fn, &stmt->rhs.as.use_op.as.place);
+        }
         return;
     }
-
-    TypeId lhs_ty = place_type(fn, &stmt->lhs);
 
     if (stmt->rhs.kind == MIR_RVAL_ARRAY_REPEAT) {
         if (sema_type_is_zst(w->mir->sema, lhs_ty)) {
@@ -1585,14 +1663,44 @@ static void emit_stmt(CWriter *w, const MirFn *fn, const MirStmt *stmt) {
         break;
     }
     case MIR_RVAL_REF: {
-        TypeId pty = place_type(fn, &stmt->rhs.as.ref.place);
-        if (place_has_omitted_zst_field(w->mir->sema, &stmt->rhs.as.ref.place)) {
+        const MirPlace *rplace = &stmt->rhs.as.ref.place;
+        TypeId pty = place_type(fn, rplace);
+        if (sema_type_is_zst(w->mir->sema, pty) && rplace->proj_count == 1 &&
+            rplace->projs[0].kind == MIR_PROJ_DEREF) {
+            cw_puts(w, "(");
+            emit_c_type(w, lhs_ty, false);
+            cw_puts(w, ")(");
+            emit_place_prefix(w, fn, rplace, 0);
+            cw_putc(w, ')');
+        } else if (sema_type_is_zst(w->mir->sema, pty) &&
+                   rplace->proj_count == 2 &&
+                   rplace->projs[0].kind == MIR_PROJ_DEREF &&
+                   rplace->projs[1].kind == MIR_PROJ_INDEX &&
+                   type_is_slice_ref(w->mir->sema,
+                                     place_prefix_type(fn, rplace, 0), NULL,
+                                     NULL)) {
+            cw_putc(w, '(');
+            emit_place_index_check_at(w, fn, rplace, 1);
+            cw_puts(w, ", (");
+            emit_c_type(w, lhs_ty, false);
+            cw_puts(w, ")(");
+            emit_place_prefix(w, fn, rplace, 0);
+            cw_puts(w, ").ptr)");
+        } else if (place_has_omitted_zst_field(w->mir->sema, rplace)) {
+            bool has_idx = place_has_index_proj(rplace);
+            if (has_idx) {
+                cw_putc(w, '(');
+                emit_place_bounds_checks_comma(w, fn, rplace);
+            }
             cw_puts(w, "(&(");
             emit_c_type(w, pty, false);
             cw_puts(w, "){0})");
+            if (has_idx) {
+                cw_putc(w, ')');
+            }
         } else {
             cw_puts(w, "(&");
-            emit_place(w, fn, &stmt->rhs.as.ref.place);
+            emit_place(w, fn, rplace);
             cw_putc(w, ')');
         }
         break;
