@@ -1,9 +1,31 @@
 #include "ward/borrowck.h"
 
 #include <inttypes.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static bool safe_mul_size(size_t a, size_t b, size_t *out) {
+    if (a != 0 && b > SIZE_MAX / a) {
+        return false;
+    }
+    *out = a * b;
+    return true;
+}
+
+static void report_borrowck_oom(const MirModule *mir, const MirFn *fn,
+                                DiagBag *diags) {
+    if (diags == NULL) {
+        return;
+    }
+    const char *fname = (mir != NULL && mir->interner != NULL && fn != NULL)
+                            ? interner_cstr(mir->interner, fn->name)
+                            : NULL;
+    diag_error(diags, "E0000", span_make(FILE_ID_INVALID, 0, 0),
+               "borrow checker exceeded memory limit for function '%s'",
+               fname != NULL ? fname : "<unknown>");
+}
 
 /* ---------- Pass 1: Move & Initialization Analysis (CFG Dataflow) ---------- */
 
@@ -306,11 +328,20 @@ static void borrowck_moves_fn(const MirModule *mir, const MirFn *fn,
 
     size_t B = fn->block_count;
     size_t L = fn->local_count;
+    size_t BL = 0;
 
-    uint8_t *in_st = calloc(B * L, sizeof(uint8_t));
-    bool *reachable = calloc(B, sizeof(bool));
-    uint8_t *cur_st = calloc(L, sizeof(uint8_t));
+    uint8_t *in_st = NULL;
+    bool *reachable = NULL;
+    uint8_t *cur_st = NULL;
+    if (!safe_mul_size(B, L, &BL)) {
+        report_borrowck_oom(mir, fn, diags);
+        goto cleanup;
+    }
+    in_st = calloc(BL, sizeof(uint8_t));
+    reachable = calloc(B, sizeof(bool));
+    cur_st = calloc(L, sizeof(uint8_t));
     if (in_st == NULL || reachable == NULL || cur_st == NULL) {
+        report_borrowck_oom(mir, fn, diags);
         goto cleanup;
     }
 
@@ -433,6 +464,8 @@ static bool type_contains_ref_rec(const SemaModule *sema, TypeId id,
                type_contains_ref_rec(sema, t->res_err, depth + 1);
     case TY_ARRAY:
         return type_contains_ref_rec(sema, t->array_elem, depth + 1);
+    case TY_SLICE:
+        return type_contains_ref_rec(sema, t->slice_elem, depth + 1);
     case TY_STRUCT: {
         const SemaStruct *s = sema_get_struct(sema, t->def_id);
         if (s == NULL) {
@@ -493,9 +526,6 @@ static void check_operand_loans(const MirModule *mir, const MirFn *fn,
     if (op->kind != MIR_OP_COPY && op->kind != MIR_OP_MOVE) {
         return;
     }
-    if (place_has_deref(&op->as.place)) {
-        return;
-    }
     MirLocalId loc = op->as.place.local;
     if (loc == 0 || loc >= L) {
         return;
@@ -506,6 +536,13 @@ static void check_operand_loans(const MirModule *mir, const MirFn *fn,
     }
     char fb[32];
     const char *name = local_display_name(mir, fn, loc, fb, sizeof(fb));
+    if (place_has_deref(&op->as.place)) {
+        if (active == LOAN_MUT) {
+            diag_error(diags, "E0403", span,
+                       "cannot use '%s' because it was mutably borrowed", name);
+        }
+        return;
+    }
     if (op->kind == MIR_OP_MOVE) {
         diag_error(diags, "E0404", span,
                    "cannot move out of '%s' because it is borrowed", name);
@@ -531,6 +568,29 @@ static void release_consumed_operand(uint8_t *loans, size_t L,
     } else if (!has_storage_dead[src]) {
         memset(&loans[src * L], LOAN_NONE, L);
     }
+}
+
+static bool place_derefs_inner_shared_ref(const MirModule *mir,
+                                          const MirFn *fn,
+                                          const MirPlace *place) {
+    if (place->local >= fn->local_count) {
+        return false;
+    }
+    TypeId cur_ty = fn->locals[place->local].type;
+    size_t derefs_seen = 0;
+    for (size_t i = 0; i < place->proj_count; i++) {
+        const MirProj *pr = &place->projs[i];
+        if (pr->kind == MIR_PROJ_DEREF) {
+            const Type *t = sema_get_type(mir->sema, cur_ty);
+            if (derefs_seen > 0 && t != NULL && t->kind == TY_REF &&
+                !t->ref_is_mut) {
+                return true;
+            }
+            derefs_seen++;
+        }
+        cur_ty = pr->field_type;
+    }
+    return false;
 }
 
 static void loan_transfer_stmt(const MirModule *mir, const MirFn *fn,
@@ -795,7 +855,33 @@ static void loan_transfer_stmt(const MirModule *mir, const MirFn *fn,
                 row_tmp[base] = kind;
             }
         } else if (base < L) {
-            /* Reborrow through reference `base`: inherit its targets. */
+            /* Reborrow through reference `base`: freeze `base` itself (WARD-05)
+             * unless the projection dereferences through an inner Copy `&T`
+             * (like `&self.slice[i]` where `self.slice: &'a [T]`), AND
+             * inherit/check any targets `base` borrows. */
+            if (!place_derefs_inner_shared_ref(mir, fn, &rv->as.ref.place)) {
+                if (diags != NULL) {
+                    uint8_t active =
+                        target_loan_state(loans, L, base, (MirLocalId)L);
+                    char fb[32];
+                    const char *name =
+                        local_display_name(mir, fn, base, fb, sizeof(fb));
+                    if (is_mut && active != LOAN_NONE) {
+                        diag_error(
+                            diags, "E0403", stmt->span,
+                            "cannot borrow '%s' as mutable because it is "
+                            "already borrowed",
+                            name);
+                    } else if (!is_mut && active == LOAN_MUT) {
+                        diag_error(
+                            diags, "E0403", stmt->span,
+                            "cannot borrow '%s' as immutable because it is "
+                            "also borrowed as mutable",
+                            name);
+                    }
+                }
+                row_tmp[base] = kind;
+            }
             for (size_t t = 0; t < L; t++) {
                 if (loans[base * L + t] != LOAN_NONE) {
                     if (diags != NULL) {
@@ -1086,15 +1172,26 @@ static void borrowck_loans_fn(const MirModule *mir, const MirFn *fn,
 
     size_t B = fn->block_count;
     size_t L = fn->local_count;
-    size_t LL = L * L;
+    size_t LL = 0;
+    size_t BLL = 0;
 
-    uint8_t *in_loans = calloc(B * LL, sizeof(uint8_t));
-    uint8_t *cur_loans = calloc(LL, sizeof(uint8_t));
-    uint8_t *row_tmp = calloc(L, sizeof(uint8_t));
-    bool *reachable = calloc(B, sizeof(bool));
-    bool *has_storage_dead = calloc(L, sizeof(bool));
+    uint8_t *in_loans = NULL;
+    uint8_t *cur_loans = NULL;
+    uint8_t *row_tmp = NULL;
+    bool *reachable = NULL;
+    bool *has_storage_dead = NULL;
+    if (!safe_mul_size(L, L, &LL) || !safe_mul_size(B, LL, &BLL)) {
+        report_borrowck_oom(mir, fn, diags);
+        goto cleanup;
+    }
+    in_loans = calloc(BLL, sizeof(uint8_t));
+    cur_loans = calloc(LL, sizeof(uint8_t));
+    row_tmp = calloc(L, sizeof(uint8_t));
+    reachable = calloc(B, sizeof(bool));
+    has_storage_dead = calloc(L, sizeof(bool));
     if (in_loans == NULL || cur_loans == NULL || row_tmp == NULL ||
         reachable == NULL || has_storage_dead == NULL) {
+        report_borrowck_oom(mir, fn, diags);
         goto cleanup;
     }
 
@@ -1209,8 +1306,401 @@ cleanup:
 enum {
     ORIG_NONE = 0,
     ORIG_STACK_ADDR = 1,     /* Points to stack local/param `t` */
-    ORIG_PARAM_INCOMPAT = 2  /* Referent from param `t` whose lifetime cannot escape to return */
+    ORIG_PARAM_INCOMPAT = 2, /* Referent from param `t` whose lifetime cannot escape to return */
+    ORIG_PARAM_REF = 4,      /* Holds reference derived from param `t` */
+    ORIG_EXT_PARAM = 8,      /* Mutable ref reaching caller storage of param `t` */
+    ORIG_EXT_STATIC = 16     /* Mutable ref reaching `'static` storage (column 0) */
 };
+
+static bool type_contains_mut_ref_rec(const SemaModule *sema, TypeId id,
+                                      int depth) {
+    if (depth > 32) {
+        return false;
+    }
+    const Type *t = sema_get_type(sema, id);
+    if (t == NULL) {
+        return false;
+    }
+    switch (t->kind) {
+    case TY_REF:
+        return t->ref_is_mut ||
+               type_contains_mut_ref_rec(sema, t->ref_inner, depth + 1);
+    case TY_OPTION:
+        return type_contains_mut_ref_rec(sema, t->opt_inner, depth + 1);
+    case TY_RESULT:
+        return type_contains_mut_ref_rec(sema, t->res_ok, depth + 1) ||
+               type_contains_mut_ref_rec(sema, t->res_err, depth + 1);
+    case TY_ARRAY:
+        return type_contains_mut_ref_rec(sema, t->array_elem, depth + 1);
+    case TY_SLICE:
+        return type_contains_mut_ref_rec(sema, t->slice_elem, depth + 1);
+    case TY_STRUCT: {
+        const SemaStruct *s = sema_get_struct(sema, t->def_id);
+        if (s == NULL) {
+            return false;
+        }
+        for (size_t i = 0; i < s->field_count; i++) {
+            if (type_contains_mut_ref_rec(sema, s->fields[i].type, depth + 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    case TY_ENUM: {
+        const SemaEnum *e = sema_get_enum(sema, t->def_id);
+        if (e == NULL) {
+            return false;
+        }
+        for (size_t v = 0; v < e->variant_count; v++) {
+            for (size_t p = 0; p < e->variants[v].payload_count; p++) {
+                if (type_contains_mut_ref_rec(sema,
+                                              e->variants[v].payload_types[p],
+                                              depth + 1)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    default:
+        return false;
+    }
+}
+
+static bool type_has_mut_ref_to_ref_rec(const SemaModule *sema, TypeId id,
+                                        int depth) {
+    if (depth > 32) {
+        return false;
+    }
+    const Type *t = sema_get_type(sema, id);
+    if (t == NULL) {
+        return false;
+    }
+    switch (t->kind) {
+    case TY_REF:
+        if (t->ref_is_mut && type_contains_ref_rec(sema, t->ref_inner, 0)) {
+            return true;
+        }
+        return type_has_mut_ref_to_ref_rec(sema, t->ref_inner, depth + 1);
+    case TY_OPTION:
+        return type_has_mut_ref_to_ref_rec(sema, t->opt_inner, depth + 1);
+    case TY_RESULT:
+        return type_has_mut_ref_to_ref_rec(sema, t->res_ok, depth + 1) ||
+               type_has_mut_ref_to_ref_rec(sema, t->res_err, depth + 1);
+    case TY_ARRAY:
+        return type_has_mut_ref_to_ref_rec(sema, t->array_elem, depth + 1);
+    case TY_SLICE:
+        return type_has_mut_ref_to_ref_rec(sema, t->slice_elem, depth + 1);
+    case TY_STRUCT: {
+        const SemaStruct *s = sema_get_struct(sema, t->def_id);
+        if (s == NULL) {
+            return false;
+        }
+        for (size_t i = 0; i < s->field_count; i++) {
+            if (type_has_mut_ref_to_ref_rec(sema, s->fields[i].type,
+                                            depth + 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    case TY_ENUM: {
+        const SemaEnum *e = sema_get_enum(sema, t->def_id);
+        if (e == NULL) {
+            return false;
+        }
+        for (size_t v = 0; v < e->variant_count; v++) {
+            for (size_t p = 0; p < e->variants[v].payload_count; p++) {
+                if (type_has_mut_ref_to_ref_rec(
+                        sema, e->variants[v].payload_types[p], depth + 1)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    default:
+        return false;
+    }
+}
+
+static size_t type_ref_depth_rec(const SemaModule *sema, TypeId id, int depth) {
+    if (depth > 32) {
+        return 0;
+    }
+    const Type *t = sema_get_type(sema, id);
+    if (t == NULL) {
+        return 0;
+    }
+    switch (t->kind) {
+    case TY_REF:
+        return 1 + type_ref_depth_rec(sema, t->ref_inner, depth + 1);
+    case TY_OPTION:
+        return type_ref_depth_rec(sema, t->opt_inner, depth + 1);
+    case TY_RESULT: {
+        size_t a = type_ref_depth_rec(sema, t->res_ok, depth + 1);
+        size_t b = type_ref_depth_rec(sema, t->res_err, depth + 1);
+        return a > b ? a : b;
+    }
+    case TY_ARRAY:
+        return type_ref_depth_rec(sema, t->array_elem, depth + 1);
+    case TY_SLICE:
+        return type_ref_depth_rec(sema, t->slice_elem, depth + 1);
+    case TY_STRUCT: {
+        const SemaStruct *s = sema_get_struct(sema, t->def_id);
+        if (s == NULL) {
+            return 0;
+        }
+        size_t best = 0;
+        for (size_t i = 0; i < s->field_count; i++) {
+            size_t d = type_ref_depth_rec(sema, s->fields[i].type, depth + 1);
+            if (d > best) {
+                best = d;
+            }
+        }
+        return best;
+    }
+    case TY_ENUM: {
+        const SemaEnum *e = sema_get_enum(sema, t->def_id);
+        if (e == NULL) {
+            return 0;
+        }
+        size_t best = 0;
+        for (size_t v = 0; v < e->variant_count; v++) {
+            for (size_t p = 0; p < e->variants[v].payload_count; p++) {
+                size_t d = type_ref_depth_rec(
+                    sema, e->variants[v].payload_types[p], depth + 1);
+                if (d > best) {
+                    best = d;
+                }
+            }
+        }
+        return best;
+    }
+    default:
+        return 0;
+    }
+}
+
+static size_t place_deref_count(const MirPlace *place) {
+    size_t n = 0;
+    for (size_t i = 0; i < place->proj_count; i++) {
+        if (place->projs[i].kind == MIR_PROJ_DEREF) {
+            n++;
+        }
+    }
+    return n;
+}
+
+typedef struct LtScratch {
+    uint8_t *row_tmp;
+    uint8_t *cur_set;
+    uint8_t *next_set;
+    uint8_t *ext_params;
+} LtScratch;
+
+static bool lt_collect_arg_origins(const uint8_t *origins, LtScratch *sc,
+                                   size_t L, MirLocalId src_local,
+                                   size_t extra_derefs, uint8_t *out_row) {
+    if (src_local >= L) {
+        return false;
+    }
+    bool any = false;
+    if (extra_derefs == 0) {
+        for (size_t t = 0; t < L; t++) {
+            if (origins[src_local * L + t] != ORIG_NONE) {
+                out_row[t] |= origins[src_local * L + t];
+                any = true;
+            }
+        }
+        return any;
+    }
+
+    memset(sc->cur_set, 0, L);
+    sc->cur_set[src_local] = 1;
+    for (size_t step = 0; step < extra_derefs; step++) {
+        memset(sc->next_set, 0, L);
+        for (size_t u = 0; u < L; u++) {
+            if (!sc->cur_set[u]) {
+                continue;
+            }
+            for (size_t k = 0; k < L; k++) {
+                uint8_t o = origins[u * L + k];
+                if ((o & ORIG_STACK_ADDR) != 0) {
+                    sc->next_set[k] = 1;
+                }
+                if ((o & (ORIG_PARAM_REF | ORIG_PARAM_INCOMPAT)) != 0) {
+                    out_row[k] |= (uint8_t)(o & (ORIG_PARAM_REF |
+                                                 ORIG_PARAM_INCOMPAT));
+                    any = true;
+                }
+            }
+        }
+        memcpy(sc->cur_set, sc->next_set, L);
+    }
+
+    for (size_t u = 0; u < L; u++) {
+        if (!sc->cur_set[u]) {
+            continue;
+        }
+        for (size_t t = 0; t < L; t++) {
+            if (origins[u * L + t] != ORIG_NONE) {
+                out_row[t] |= origins[u * L + t];
+                any = true;
+            }
+        }
+    }
+    return any;
+}
+
+static void lt_write_through_deref(const MirModule *mir, const MirFn *fn,
+                                   uint8_t *origins, const uint8_t *val_orig,
+                                   size_t L, MirLocalId ptr_local,
+                                   size_t deref_count, Span span,
+                                   DiagBag *diags, LtScratch *sc) {
+    if (ptr_local >= L || deref_count == 0) {
+        return;
+    }
+    bool any_val_orig = false;
+    for (size_t t = 0; t < L; t++) {
+        if ((val_orig[t] &
+             (ORIG_STACK_ADDR | ORIG_PARAM_INCOMPAT | ORIG_PARAM_REF)) != 0) {
+            any_val_orig = true;
+            break;
+        }
+    }
+    if (!any_val_orig) {
+        return;
+    }
+
+    memset(sc->cur_set, 0, L);
+    memset(sc->ext_params, 0, L);
+    sc->cur_set[ptr_local] = 1;
+    bool hits_static = false;
+
+    for (size_t step = 0; step < deref_count; step++) {
+        memset(sc->next_set, 0, L);
+        for (size_t u = 0; u < L; u++) {
+            if (!sc->cur_set[u]) {
+                continue;
+            }
+            for (size_t k = 0; k < L; k++) {
+                uint8_t o = origins[u * L + k];
+                if ((o & ORIG_STACK_ADDR) != 0) {
+                    sc->next_set[k] = 1;
+                }
+                if ((o & ORIG_EXT_PARAM) != 0) {
+                    sc->ext_params[k] = 1;
+                }
+                if ((o & ORIG_EXT_STATIC) != 0) {
+                    hits_static = true;
+                }
+            }
+        }
+        memcpy(sc->cur_set, sc->next_set, L);
+    }
+
+    const SemaFn *sfn = &mir->sema->fns[fn->id];
+
+    /* 1. Writing into `'static` storage (e.g. `static mut`). */
+    if (hits_static && diags != NULL) {
+        for (size_t t = 0; t < L; t++) {
+            if ((val_orig[t] & ORIG_STACK_ADDR) != 0) {
+                uint32_t t_depth = fn->locals[t].scope_depth;
+                if (t_depth != UINT32_MAX && t_depth > 0) {
+                    char fb[32];
+                    const char *name = local_display_name(
+                        mir, fn, (MirLocalId)t, fb, sizeof(fb));
+                    diag_error(diags, "E0405", span,
+                               "'%s' does not live long enough", name);
+                }
+            } else if ((val_orig[t] & ORIG_PARAM_REF) != 0 && t >= 1 &&
+                       t <= fn->param_count) {
+                if (sfn->param_is_static_ref == NULL ||
+                    !sfn->param_is_static_ref[t - 1]) {
+                    char fb[32];
+                    const char *name = local_display_name(
+                        mir, fn, (MirLocalId)t, fb, sizeof(fb));
+                    diag_error(diags, "E0405", span,
+                               "borrowed data from parameter '%s' cannot "
+                               "escape into 'static' storage",
+                               name);
+                }
+            }
+        }
+    }
+
+    /* 2. Writing into caller storage reached via a `&mut` parameter. */
+    for (size_t ep = 1; ep <= fn->param_count && ep < L; ep++) {
+        if (!sc->ext_params[ep]) {
+            continue;
+        }
+        if (diags == NULL) {
+            continue;
+        }
+        for (size_t t = 0; t < L; t++) {
+            if ((val_orig[t] & ORIG_STACK_ADDR) != 0) {
+                uint32_t t_depth = fn->locals[t].scope_depth;
+                if (t_depth != UINT32_MAX && t_depth > 0) {
+                    char fb[32];
+                    const char *name = local_display_name(
+                        mir, fn, (MirLocalId)t, fb, sizeof(fb));
+                    diag_error(diags, "E0405", span,
+                               "'%s' does not live long enough", name);
+                }
+            } else if ((val_orig[t] & ORIG_PARAM_REF) != 0 && t >= 1 &&
+                       t <= fn->param_count) {
+                bool allowed =
+                    (sfn->param_can_write_to != NULL &&
+                     sfn->param_can_write_to[(ep - 1) * fn->param_count +
+                                             (t - 1)]);
+                if (!allowed) {
+                    char fb_src[32];
+                    char fb_dst[32];
+                    const char *src_name = local_display_name(
+                        mir, fn, (MirLocalId)t, fb_src, sizeof(fb_src));
+                    const char *dst_name = local_display_name(
+                        mir, fn, (MirLocalId)ep, fb_dst, sizeof(fb_dst));
+                    diag_error(diags, "E0405", span,
+                               "borrowed data from parameter '%s' escapes "
+                               "into parameter '%s' with incompatible lifetime",
+                               src_name, dst_name);
+                }
+            }
+        }
+    }
+
+    /* 3. Writing into local stack slots reached through pointer indirection. */
+    for (size_t dst = 0; dst < L; dst++) {
+        if (!sc->cur_set[dst]) {
+            continue;
+        }
+        if (!type_contains_ref_rec(mir->sema, fn->locals[dst].type, 0)) {
+            continue;
+        }
+        uint32_t dst_depth = fn->locals[dst].scope_depth;
+        for (size_t t = 0; t < L; t++) {
+            uint8_t bits = val_orig[t];
+            if (bits == ORIG_NONE) {
+                continue;
+            }
+            if ((bits & ORIG_STACK_ADDR) != 0) {
+                uint32_t t_depth = fn->locals[t].scope_depth;
+                if (t_depth != UINT32_MAX && t_depth > dst_depth) {
+                    if (diags != NULL) {
+                        char fb[32];
+                        const char *name = local_display_name(
+                            mir, fn, (MirLocalId)t, fb, sizeof(fb));
+                        diag_error(diags, "E0405", span,
+                                   "'%s' does not live long enough", name);
+                    }
+                    bits &= (uint8_t)(~ORIG_STACK_ADDR);
+                }
+            }
+            origins[dst * L + t] |= bits;
+        }
+    }
+}
 
 static TypeId mir_place_type(const MirFn *fn, const MirPlace *place) {
     if (place->proj_count > 0) {
@@ -1223,7 +1713,7 @@ static TypeId mir_place_type(const MirFn *fn, const MirPlace *place) {
 }
 
 static void lt_transfer_stmt(const MirModule *mir, const MirFn *fn,
-                             uint8_t *origins, uint8_t *row_tmp, size_t L,
+                             uint8_t *origins, LtScratch *sc, size_t L,
                              const bool *has_storage_dead, const MirStmt *stmt,
                              DiagBag *diags) {
     if (stmt->kind == MIR_STMT_STORAGE_LIVE) {
@@ -1259,6 +1749,7 @@ static void lt_transfer_stmt(const MirModule *mir, const MirFn *fn,
         return;
     }
 
+    uint8_t *row_tmp = sc->row_tmp;
     const MirRvalue *rv = &stmt->rhs;
     memset(row_tmp, ORIG_NONE, L);
 
@@ -1283,6 +1774,13 @@ static void lt_transfer_stmt(const MirModule *mir, const MirFn *fn,
                 MirLocalId src = rv->as.use_op.as.place.local;
                 memcpy(row_tmp, &origins[src * L], L);
             }
+        } else if (rv->as.use_op.kind == MIR_OP_CONST &&
+                   rv->as.use_op.as.constant.kind ==
+                       MIR_CONST_NAMED_STATIC_REF &&
+                   type_contains_mut_ref_rec(mir->sema,
+                                             rv->as.use_op.as.constant.type,
+                                             0)) {
+            row_tmp[0] |= ORIG_EXT_STATIC;
         }
         break;
     case MIR_RVAL_UNSIZE:
@@ -1328,8 +1826,31 @@ static void lt_transfer_stmt(const MirModule *mir, const MirFn *fn,
             }
         }
         break;
+    case MIR_RVAL_ARRAY_REPEAT: {
+        const MirOperand *eop = &rv->as.array_repeat.elem;
+        if ((eop->kind == MIR_OP_COPY || eop->kind == MIR_OP_MOVE) &&
+            eop->as.place.local < L) {
+            TypeId pty = mir_place_type(fn, &eop->as.place);
+            if (type_contains_ref_rec(mir->sema, pty, 0)) {
+                MirLocalId src = eop->as.place.local;
+                memcpy(row_tmp, &origins[src * L], L);
+            }
+        }
+        break;
+    }
+    case MIR_RVAL_OPTION_TAKE:
+        (void)lt_collect_arg_origins(origins, sc, L, rv->as.opt_take.ref_local,
+                                     1, row_tmp);
+        break;
     default:
         break;
+    }
+
+    size_t lhs_derefs = place_deref_count(&stmt->lhs);
+    if (lhs_derefs > 0) {
+        lt_write_through_deref(mir, fn, origins, row_tmp, L, stmt->lhs.local,
+                               lhs_derefs, stmt->span, diags, sc);
+        return;
     }
 
     MirLocalId dst = stmt->lhs.local;
@@ -1390,10 +1911,100 @@ static void lt_transfer_stmt(const MirModule *mir, const MirFn *fn,
     }
 }
 
+static void lt_propagate_call_outparams(const MirModule *mir, const MirFn *fn,
+                                        uint8_t *origins, LtScratch *sc,
+                                        size_t L, const MirOperand *args,
+                                        size_t arg_count,
+                                        const bool *param_can_write_to,
+                                        size_t matrix_n, Span span,
+                                        DiagBag *diags) {
+    for (size_t i = 0; i < arg_count; i++) {
+        const MirOperand *ai = &args[i];
+        if ((ai->kind != MIR_OP_COPY && ai->kind != MIR_OP_MOVE) ||
+            ai->as.place.local >= L) {
+            continue;
+        }
+        TypeId pty_i = mir_place_type(fn, &ai->as.place);
+        if (!type_has_mut_ref_to_ref_rec(mir->sema, pty_i, 0)) {
+            continue;
+        }
+        size_t dst_ref_depth = type_ref_depth_rec(mir->sema, pty_i, 0);
+        size_t dst_inner_depth = dst_ref_depth > 0 ? dst_ref_depth - 1 : 0;
+
+        memset(sc->row_tmp, ORIG_NONE, L);
+        bool any = false;
+        for (size_t j = 0; j < arg_count; j++) {
+            if (j == i) {
+                continue;
+            }
+            if (param_can_write_to != NULL && i < matrix_n && j < matrix_n &&
+                !param_can_write_to[i * matrix_n + j]) {
+                continue;
+            }
+            const MirOperand *aj = &args[j];
+            if ((aj->kind != MIR_OP_COPY && aj->kind != MIR_OP_MOVE) ||
+                aj->as.place.local >= L) {
+                continue;
+            }
+            TypeId pty_j = mir_place_type(fn, &aj->as.place);
+            if (!type_contains_ref_rec(mir->sema, pty_j, 0)) {
+                continue;
+            }
+            size_t src_ref_depth = type_ref_depth_rec(mir->sema, pty_j, 0);
+            size_t extra_derefs =
+                (src_ref_depth > dst_inner_depth)
+                    ? (src_ref_depth - dst_inner_depth)
+                    : 0;
+            if (lt_collect_arg_origins(origins, sc, L, aj->as.place.local,
+                                       extra_derefs +
+                                           place_deref_count(&aj->as.place),
+                                       sc->row_tmp)) {
+                any = true;
+            }
+        }
+        if (any) {
+            lt_write_through_deref(mir, fn, origins, sc->row_tmp, L,
+                                   ai->as.place.local,
+                                   1 + place_deref_count(&ai->as.place), span,
+                                   diags, sc);
+        }
+    }
+}
+
 static void lt_transfer_term(const MirModule *mir, const MirFn *fn,
-                             uint8_t *origins, uint8_t *row_tmp, size_t L,
-                             const MirTerminator *term) {
+                             uint8_t *origins, LtScratch *sc, size_t L,
+                             const MirTerminator *term, DiagBag *diags) {
+    uint8_t *row_tmp = sc->row_tmp;
     if (term->kind == MIR_TERM_CALL_DYN) {
+        lt_propagate_call_outparams(mir, fn, origins, sc, L,
+                                    term->as.call_dyn.args,
+                                    term->as.call_dyn.arg_count, NULL, 0,
+                                    term->span, diags);
+        /* Receiver `&dyn`/`&mut dyn` may also flow references into `&mut` out-params. */
+        const MirOperand *rop_out = &term->as.call_dyn.receiver;
+        if ((rop_out->kind == MIR_OP_COPY || rop_out->kind == MIR_OP_MOVE) &&
+            rop_out->as.place.local < L) {
+            for (size_t i = 0; i < term->as.call_dyn.arg_count; i++) {
+                const MirOperand *ai = &term->as.call_dyn.args[i];
+                if ((ai->kind != MIR_OP_COPY && ai->kind != MIR_OP_MOVE) ||
+                    ai->as.place.local >= L) {
+                    continue;
+                }
+                TypeId pty_i = mir_place_type(fn, &ai->as.place);
+                if (!type_has_mut_ref_to_ref_rec(mir->sema, pty_i, 0)) {
+                    continue;
+                }
+                memset(sc->row_tmp, ORIG_NONE, L);
+                if (lt_collect_arg_origins(
+                        origins, sc, L, rop_out->as.place.local,
+                        place_deref_count(&rop_out->as.place), sc->row_tmp)) {
+                    lt_write_through_deref(
+                        mir, fn, origins, sc->row_tmp, L, ai->as.place.local,
+                        1 + place_deref_count(&ai->as.place), term->span, diags,
+                        sc);
+                }
+            }
+        }
         const SemaTrait *tr =
             sema_get_trait(mir->sema, term->as.call_dyn.trait_id);
         TypeId ret_ty =
@@ -1418,6 +2029,10 @@ static void lt_transfer_term(const MirModule *mir, const MirFn *fn,
         return;
     }
     if (term->kind == MIR_TERM_CALL_INDIRECT) {
+        lt_propagate_call_outparams(mir, fn, origins, sc, L,
+                                    term->as.call_indirect.args,
+                                    term->as.call_indirect.arg_count, NULL, 0,
+                                    term->span, diags);
         memset(row_tmp, ORIG_NONE, L);
         if (type_contains_ref_rec(mir->sema, term->as.call_indirect.ret_type,
                                   0)) {
@@ -1443,6 +2058,14 @@ static void lt_transfer_term(const MirModule *mir, const MirFn *fn,
     }
     const MirFn *callee = &mir->fns[term->as.call.callee_fn_id];
     const SemaFn *callee_sfn = &mir->sema->fns[term->as.call.callee_fn_id];
+
+    const bool *write_matrix =
+        callee->is_extern ? NULL : callee_sfn->param_can_write_to;
+    size_t matrix_n = callee->is_extern ? 0 : callee_sfn->param_count;
+    lt_propagate_call_outparams(mir, fn, origins, sc, L, term->as.call.args,
+                                term->as.call.arg_count, write_matrix, matrix_n,
+                                term->span, diags);
+
     bool ret_has_ref = type_contains_ref_rec(mir->sema, callee->ret_type, 0);
     memset(row_tmp, ORIG_NONE, L);
 
@@ -1497,17 +2120,37 @@ static void borrowck_lifetimes_fn(const MirModule *mir, const MirFn *fn,
 
     size_t B = fn->block_count;
     size_t L = fn->local_count;
-    size_t LL = L * L;
+    size_t LL = 0;
+    size_t BLL = 0;
 
-    uint8_t *in_orig = calloc(B * LL, sizeof(uint8_t));
-    uint8_t *cur_orig = calloc(LL, sizeof(uint8_t));
-    uint8_t *row_tmp = calloc(L, sizeof(uint8_t));
-    bool *reachable = calloc(B, sizeof(bool));
-    bool *has_storage_dead = calloc(L, sizeof(bool));
-    if (in_orig == NULL || cur_orig == NULL || row_tmp == NULL ||
-        reachable == NULL || has_storage_dead == NULL) {
+    uint8_t *in_orig = NULL;
+    uint8_t *cur_orig = NULL;
+    uint8_t *row_tmp = NULL;
+    uint8_t *cur_set = NULL;
+    uint8_t *next_set = NULL;
+    uint8_t *ext_params = NULL;
+    bool *reachable = NULL;
+    bool *has_storage_dead = NULL;
+    if (!safe_mul_size(L, L, &LL) || !safe_mul_size(B, LL, &BLL)) {
+        report_borrowck_oom(mir, fn, diags);
         goto cleanup;
     }
+    in_orig = calloc(BLL, sizeof(uint8_t));
+    cur_orig = calloc(LL, sizeof(uint8_t));
+    row_tmp = calloc(L, sizeof(uint8_t));
+    cur_set = calloc(L, sizeof(uint8_t));
+    next_set = calloc(L, sizeof(uint8_t));
+    ext_params = calloc(L, sizeof(uint8_t));
+    reachable = calloc(B, sizeof(bool));
+    has_storage_dead = calloc(L, sizeof(bool));
+    if (in_orig == NULL || cur_orig == NULL || row_tmp == NULL ||
+        cur_set == NULL || next_set == NULL || ext_params == NULL ||
+        reachable == NULL || has_storage_dead == NULL) {
+        report_borrowck_oom(mir, fn, diags);
+        goto cleanup;
+    }
+
+    LtScratch sc = {row_tmp, cur_set, next_set, ext_params};
 
     for (size_t l = 1; l <= fn->param_count && l < L; l++) {
         has_storage_dead[l] = true;
@@ -1522,13 +2165,19 @@ static void borrowck_lifetimes_fn(const MirModule *mir, const MirFn *fn,
         }
     }
 
-    /* Initialize incompatible-lifetime reference parameters at bb0 entry. */
+    /* Initialize parameter reference & out-parameter origins at bb0 entry. */
     const SemaFn *sfn = &mir->sema->fns[fn->id];
     reachable[0] = true;
     for (size_t p = 1; p <= fn->param_count && p < L; p++) {
-        if (type_contains_ref_rec(mir->sema, fn->locals[p].type, 0) &&
-            sfn->param_can_return != NULL && !sfn->param_can_return[p - 1]) {
-            in_orig[p * L + p] = ORIG_PARAM_INCOMPAT;
+        TypeId pty = fn->locals[p].type;
+        if (type_contains_ref_rec(mir->sema, pty, 0)) {
+            in_orig[p * L + p] |= ORIG_PARAM_REF;
+            if (sfn->param_can_return != NULL && !sfn->param_can_return[p - 1]) {
+                in_orig[p * L + p] |= ORIG_PARAM_INCOMPAT;
+            }
+        }
+        if (type_contains_mut_ref_rec(mir->sema, pty, 0)) {
+            in_orig[p * L + p] |= ORIG_EXT_PARAM;
         }
     }
 
@@ -1543,10 +2192,10 @@ static void borrowck_lifetimes_fn(const MirModule *mir, const MirFn *fn,
             const MirBlock *blk = &fn->blocks[bb];
             memcpy(cur_orig, &in_orig[bb * LL], LL);
             for (size_t s = 0; s < blk->stmt_count; s++) {
-                lt_transfer_stmt(mir, fn, cur_orig, row_tmp, L,
-                                 has_storage_dead, &blk->stmts[s], NULL);
+                lt_transfer_stmt(mir, fn, cur_orig, &sc, L, has_storage_dead,
+                                 &blk->stmts[s], NULL);
             }
-            lt_transfer_term(mir, fn, cur_orig, row_tmp, L, &blk->term);
+            lt_transfer_term(mir, fn, cur_orig, &sc, L, &blk->term, NULL);
 
             switch (blk->term.kind) {
             case MIR_TERM_GOTO:
@@ -1604,16 +2253,19 @@ static void borrowck_lifetimes_fn(const MirModule *mir, const MirFn *fn,
         const MirBlock *blk = &fn->blocks[bb];
         memcpy(cur_orig, &in_orig[bb * LL], LL);
         for (size_t s = 0; s < blk->stmt_count; s++) {
-            lt_transfer_stmt(mir, fn, cur_orig, row_tmp, L, has_storage_dead,
+            lt_transfer_stmt(mir, fn, cur_orig, &sc, L, has_storage_dead,
                              &blk->stmts[s], diags);
         }
-        lt_transfer_term(mir, fn, cur_orig, row_tmp, L, &blk->term);
+        lt_transfer_term(mir, fn, cur_orig, &sc, L, &blk->term, diags);
     }
 
 cleanup:
     free(in_orig);
     free(cur_orig);
     free(row_tmp);
+    free(cur_set);
+    free(next_set);
+    free(ext_params);
     free(reachable);
     free(has_storage_dead);
 }

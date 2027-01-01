@@ -31,6 +31,7 @@ typedef uint32_t TypeId;
 #define TYPE_U16 ((TypeId)16)
 #define TYPE_F32 ((TypeId)17)
 #define TYPE_F64 ((TypeId)18)
+#define TYPE_SELF_PLACEHOLDER ((TypeId)19)
 
 typedef enum TypeKind {
     TY_ERROR = 0,
@@ -57,7 +58,8 @@ typedef enum TypeKind {
     TY_ARRAY,
     TY_SLICE,
     TY_DYN,
-    TY_FN_PTR
+    TY_FN_PTR,
+    TY_SELF_PARAM
 } TypeKind;
 
 typedef struct Type {
@@ -125,6 +127,7 @@ typedef struct SemaTraitMethod {
     size_t param_count;
     bool has_self_ref;
     bool self_is_mut;
+    bool is_object_safe;
     TypeId *param_types; /* param 0 is TYPE_ERROR (receiver), params 1..N-1 resolved */
     TypeId ret_type;
 } SemaTraitMethod;
@@ -133,6 +136,7 @@ typedef struct SemaTrait {
     uint32_t id;
     const AstItem *ast;
     SymId name;
+    bool is_object_safe;
     SemaTraitMethod *methods;
     size_t method_count;
 } SemaTrait;
@@ -157,6 +161,7 @@ typedef struct SemaFn {
     uint32_t id;
     const AstItem *ast;
     SymId name;
+    SymId method_name; /* Unmangled method name for impl methods */
     bool is_extern;
     bool is_unsafe;
     bool is_pub;
@@ -168,6 +173,8 @@ typedef struct SemaFn {
     TypeId *param_types;
     uint32_t *param_var_ids;
     bool *param_can_return;
+    bool *param_can_write_to; /* param_count * param_count: [dst * N + src] */
+    bool *param_is_static_ref;
     size_t param_count;
     TypeId ret_type;
     uint32_t local_count;

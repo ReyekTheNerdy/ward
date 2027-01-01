@@ -664,7 +664,10 @@ typedef struct RewriteCtx {
     SymId *locals;
     size_t local_count;
     size_t local_cap;
+    uint32_t depth;
 } RewriteCtx;
+
+#define RW_MAX_DEPTH 512u
 
 static void rw_push_local(RewriteCtx *rc, SymId sym) {
     if (sym == SYM_INVALID) {
@@ -719,15 +722,13 @@ static SymId rw_resolve_qualified(RewriteCtx *rc, const SymId *mod_path,
     return exp != NULL ? exp->canonical_name : name;
 }
 
+static void rw_type(RewriteCtx *rc, AstType *ty);
 static void rw_expr(RewriteCtx *rc, AstExpr *e);
 static void rw_block(RewriteCtx *rc, AstBlock *blk);
 static void rw_stmt(RewriteCtx *rc, AstStmt *s);
 static void rw_fn_item(RewriteCtx *rc, AstItem *fn, bool rename_top);
 
-static void rw_type(RewriteCtx *rc, AstType *ty) {
-    if (ty == NULL) {
-        return;
-    }
+static void rw_type_inner(RewriteCtx *rc, AstType *ty) {
     switch (ty->kind) {
     case AST_TYPE_UNIT:
     case AST_TYPE_TYPE:
@@ -798,6 +799,15 @@ static void rw_type(RewriteCtx *rc, AstType *ty) {
         rw_type(rc, ty->as.fn_ptr.ret_type);
         return;
     }
+}
+
+static void rw_type(RewriteCtx *rc, AstType *ty) {
+    if (ty == NULL || rc->depth >= RW_MAX_DEPTH) {
+        return;
+    }
+    rc->depth++;
+    rw_type_inner(rc, ty);
+    rc->depth--;
 }
 
 static void rw_pattern(RewriteCtx *rc, AstPattern *pat, bool push_bindings) {
@@ -930,7 +940,7 @@ static void rw_path_expr(RewriteCtx *rc, AstExpr *e) {
     }
 }
 
-static void rw_expr(RewriteCtx *rc, AstExpr *e) {
+static void rw_expr_inner(RewriteCtx *rc, AstExpr *e) {
     if (e == NULL) {
         return;
     }
@@ -1066,7 +1076,16 @@ static void rw_expr(RewriteCtx *rc, AstExpr *e) {
     }
 }
 
-static void rw_stmt(RewriteCtx *rc, AstStmt *s) {
+static void rw_expr(RewriteCtx *rc, AstExpr *e) {
+    if (e == NULL || rc->depth >= RW_MAX_DEPTH) {
+        return;
+    }
+    rc->depth++;
+    rw_expr_inner(rc, e);
+    rc->depth--;
+}
+
+static void rw_stmt_inner(RewriteCtx *rc, AstStmt *s) {
     if (s == NULL) {
         return;
     }
@@ -1129,16 +1148,27 @@ static void rw_stmt(RewriteCtx *rc, AstStmt *s) {
     }
 }
 
-static void rw_block(RewriteCtx *rc, AstBlock *blk) {
-    if (blk == NULL) {
+static void rw_stmt(RewriteCtx *rc, AstStmt *s) {
+    if (s == NULL || rc->depth >= RW_MAX_DEPTH) {
         return;
     }
+    rc->depth++;
+    rw_stmt_inner(rc, s);
+    rc->depth--;
+}
+
+static void rw_block(RewriteCtx *rc, AstBlock *blk) {
+    if (blk == NULL || rc->depth >= RW_MAX_DEPTH) {
+        return;
+    }
+    rc->depth++;
     size_t saved = rc->local_count;
     for (size_t i = 0; i < blk->stmt_count; i++) {
         rw_stmt(rc, blk->stmts[i]);
     }
     rw_expr(rc, blk->tail_expr);
     rc->local_count = saved;
+    rc->depth--;
 }
 
 static void rw_fn_item(RewriteCtx *rc, AstItem *fn, bool rename_top) {

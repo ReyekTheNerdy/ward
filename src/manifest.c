@@ -6,6 +6,59 @@
 #include <stdio.h>
 #include <string.h>
 
+static bool is_ascii_alpha(char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+static bool is_ascii_alnum(char c) {
+    return is_ascii_alpha(c) || (c >= '0' && c <= '9');
+}
+
+bool scroll_name_is_valid(const char *name) {
+    if (name == NULL || name[0] == '\0') {
+        return false;
+    }
+    if (!is_ascii_alnum(name[0]) && name[0] != '_') {
+        return false;
+    }
+    for (size_t i = 1; name[i] != '\0'; i++) {
+        char c = name[i];
+        if (!is_ascii_alnum(c) && c != '_' && c != '-') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool scroll_member_path_is_valid(const char *path) {
+    if (path == NULL || path[0] == '\0') {
+        return false;
+    }
+    /* Reject POSIX absolute, UNC/root backslash, and Windows drive-letter paths. */
+    if (path[0] == '/' || path[0] == '\\') {
+        return false;
+    }
+    if (is_ascii_alpha(path[0]) && path[1] == ':') {
+        return false;
+    }
+    /* Reject any '..' path component separated by '/' or '\'. */
+    const char *p = path;
+    while (*p != '\0') {
+        const char *seg = p;
+        while (*p != '\0' && *p != '/' && *p != '\\') {
+            p++;
+        }
+        size_t len = (size_t)(p - seg);
+        if (len == 2 && seg[0] == '.' && seg[1] == '.') {
+            return false;
+        }
+        while (*p == '/' || *p == '\\') {
+            p++;
+        }
+    }
+    return true;
+}
+
 static const char *join_path(Arena *arena, const char *base_dir,
                              const char *rel) {
     if (rel == NULL) {
@@ -167,10 +220,19 @@ ScrollManifest *scroll_manifest_parse(FileId fid, const SourceMap *sm,
         if (members_val->kind == TOML_ARRAY) {
             for (size_t i = 0; i < members_val->as.array.count; i++) {
                 const TomlVal *elem = members_val->as.array.items[i];
-                if (elem->kind == TOML_STRING && elem->as.str[0] == '\0') {
-                    diag_error(diags, "E0602", elem->span,
-                               "workspace member path cannot be empty");
-                    return NULL;
+                if (elem->kind == TOML_STRING) {
+                    if (elem->as.str[0] == '\0') {
+                        diag_error(diags, "E0602", elem->span,
+                                   "workspace member path cannot be empty");
+                        return NULL;
+                    }
+                    if (!scroll_member_path_is_valid(elem->as.str)) {
+                        diag_error(diags, "E0602", elem->span,
+                                   "workspace member path '%s' must be a "
+                                   "relative path within the workspace",
+                                   elem->as.str);
+                        return NULL;
+                    }
                 }
             }
         }
@@ -198,10 +260,22 @@ ScrollManifest *scroll_manifest_parse(FileId fid, const SourceMap *sm,
         return m;
     }
 
-    const char *name = toml_table_get_str(scroll, "name");
+    const TomlVal *name_val = toml_table_get(scroll, "name");
+    const char *name =
+        (name_val != NULL && name_val->kind == TOML_STRING) ? name_val->as.str
+                                                            : NULL;
     if (name == NULL || name[0] == '\0') {
-        diag_error(diags, "E0602", span_make(fid, 0, 0),
+        diag_error(diags, "E0602",
+                   name_val != NULL ? name_val->span : span_make(fid, 0, 0),
                    "missing required 'name' string in [scroll]");
+        return NULL;
+    }
+    if (!scroll_name_is_valid(name)) {
+        diag_error(diags, "E0602", name_val->span,
+                   "invalid scroll name '%s': must start with an ASCII "
+                   "letter, digit, or '_' and contain only ASCII letters, "
+                   "digits, '_', or '-'",
+                   name);
         return NULL;
     }
     m->has_scroll = true;

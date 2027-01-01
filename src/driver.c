@@ -335,6 +335,27 @@ static const char *canonical_dir(Arena *arena, const char *dir) {
     return arena_strndup(arena, dir, strlen(dir));
 }
 
+static bool path_is_within_dir(const char *root_canon,
+                               const char *child_canon) {
+    if (root_canon == NULL || child_canon == NULL || root_canon[0] == '\0' ||
+        child_canon[0] == '\0') {
+        return false;
+    }
+    size_t rlen = strlen(root_canon);
+    while (rlen > 1 &&
+           (root_canon[rlen - 1] == '/' || root_canon[rlen - 1] == '\\')) {
+        rlen--;
+    }
+    if (rlen == 1 && (root_canon[0] == '/' || root_canon[0] == '\\')) {
+        return child_canon[0] == root_canon[0];
+    }
+    if (strncmp(child_canon, root_canon, rlen) != 0) {
+        return false;
+    }
+    return child_canon[rlen] == '\0' || child_canon[rlen] == '/' ||
+           child_canon[rlen] == '\\';
+}
+
 static bool load_scroll_rec(ScrollGraph *g, const char *dir, bool is_root,
                             size_t *out_scroll_idx) {
     const char *canon = canonical_dir(g->arena, dir);
@@ -707,17 +728,30 @@ static int run_single_scroll(const WardOptions *opts, const char *scroll_dir,
         return 0;
     }
 
+    if (!scroll_name_is_valid(graph.root->name)) {
+        diag_error(&bag, "E0602", span_make(FILE_ID_INVALID, 0, 0),
+                   "invalid scroll name '%s'",
+                   graph.root->name != NULL ? graph.root->name : "");
+        emit_diag_bag(&sm, &bag, err_stream);
+        arena_free_all(&arena);
+        return 1;
+    }
+
     const char *out_root =
         (build_root_dir != NULL && build_root_dir[0] != '\0') ? build_root_dir
                                                               : graph.root->dir;
-    char ward_dir[512];
-    char build_dir[544];
-    char c_path[640];
-    char default_bin[640];
-    char default_obj[640];
-    (void)snprintf(ward_dir, sizeof(ward_dir), "%s/.ward", out_root);
-    (void)snprintf(build_dir, sizeof(build_dir), "%s/build", ward_dir);
-    if (ensure_dir(ward_dir) != 0 || ensure_dir(build_dir) != 0) {
+    char ward_dir[1024];
+    char build_dir[1056];
+    char build_real[4096];
+    char c_path[4352];
+    char default_bin[4352];
+    char default_obj[4352];
+    int wn = snprintf(ward_dir, sizeof(ward_dir), "%s/.ward", out_root);
+    int bn = snprintf(build_dir, sizeof(build_dir), "%s/build", ward_dir);
+    if (wn < 0 || (size_t)wn >= sizeof(ward_dir) || bn < 0 ||
+        (size_t)bn >= sizeof(build_dir) || ensure_dir(ward_dir) != 0 ||
+        ensure_dir(build_dir) != 0 ||
+        !ward_plat_realpath(build_dir, build_real, sizeof(build_real))) {
         diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
                    "failed to create build directory '%s': %s", build_dir,
                    strerror(errno));
@@ -725,12 +759,21 @@ static int run_single_scroll(const WardOptions *opts, const char *scroll_dir,
         arena_free_all(&arena);
         return 1;
     }
-    (void)snprintf(c_path, sizeof(c_path), "%s/%s.c", build_dir,
-                   graph.root->name);
-    (void)snprintf(default_bin, sizeof(default_bin), "%s/%s%s", build_dir,
-                   graph.root->name, WARD_EXE_SUFFIX);
-    (void)snprintf(default_obj, sizeof(default_obj), "%s/%s.o", build_dir,
-                   graph.root->name);
+    int cn = snprintf(c_path, sizeof(c_path), "%s/%s.c", build_real,
+                      graph.root->name);
+    int dn = snprintf(default_bin, sizeof(default_bin), "%s/%s%s", build_real,
+                      graph.root->name, WARD_EXE_SUFFIX);
+    int on = snprintf(default_obj, sizeof(default_obj), "%s/%s.o", build_real,
+                      graph.root->name);
+    if (cn < 0 || (size_t)cn >= sizeof(c_path) || dn < 0 ||
+        (size_t)dn >= sizeof(default_bin) || on < 0 ||
+        (size_t)on >= sizeof(default_obj)) {
+        diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
+                   "output build path exceeds maximum length");
+        emit_diag_bag(&sm, &bag, err_stream);
+        arena_free_all(&arena);
+        return 1;
+    }
     if (write_text_file(c_path, c_src) != 0) {
         diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
                    "failed to write generated C file '%s': %s", c_path,
@@ -751,9 +794,16 @@ static int run_single_scroll(const WardOptions *opts, const char *scroll_dir,
             if (obj_count >= 128) {
                 break;
             }
-            char obuf[640];
-            (void)snprintf(obuf, sizeof(obuf), "%s/%s_cdep_%zu_%zu.o",
-                           build_dir, graph.root->name, di, si);
+            char obuf[4352];
+            int obn = snprintf(obuf, sizeof(obuf), "%s/%s_cdep_%zu_%zu.o",
+                               build_real, graph.root->name, di, si);
+            if (obn < 0 || (size_t)obn >= sizeof(obuf)) {
+                diag_error(&bag, "E0000", span_make(FILE_ID_INVALID, 0, 0),
+                           "C dependency object path exceeds maximum length");
+                emit_diag_bag(&sm, &bag, err_stream);
+                arena_free_all(&arena);
+                return 1;
+            }
             const char *opath = arena_strndup(&arena, obuf, strlen(obuf));
 
             char *argv[256];
@@ -923,6 +973,13 @@ static int run_workspace(const WardOptions *opts, const ScrollManifest *ws,
         }
 
         const char *mcanon = canonical_dir(arena, mdir);
+        if (!path_is_within_dir(ws_canon, mcanon)) {
+            diag_error(bag, "E0602", span_make(FILE_ID_INVALID, 0, 0),
+                       "workspace member '%s' resolves outside workspace root",
+                       mdir);
+            emit_diag_bag(sm, bag, err_stream);
+            return 1;
+        }
         for (size_t j = 0; j < seen_member_count; j++) {
             if (strcmp(seen_member_canons[j], mcanon) == 0) {
                 diag_error(bag, "E0602", span_make(FILE_ID_INVALID, 0, 0),
@@ -1019,12 +1076,12 @@ static int run_workspace(const WardOptions *opts, const ScrollManifest *ws,
     build_opts.cmd = WARD_CMD_BUILD;
 
     size_t runnable_count = 0;
-    char runnable_bin[640];
+    char runnable_bin[4352];
     runnable_bin[0] = '\0';
 
     for (size_t i = 0; i < target_count; i++) {
         bool has_main = false;
-        char bin_buf[640];
+        char bin_buf[4352];
         int rc =
             run_single_scroll(&build_opts, targets[i].dir, ws->dir, false,
                               out_stream, err_stream, &has_main, bin_buf,
@@ -1115,17 +1172,10 @@ int ward_driver_run(const WardOptions *opts, FILE *out_stream,
             (opts->input_path != NULL && opts->input_path[0] != '\0')
                 ? opts->input_path
                 : ".";
-        char ward_dir[512];
-        (void)snprintf(ward_dir, sizeof(ward_dir), "%s/.ward", base);
-        if (rm_rf(ward_dir) != 0) {
-            if (err_stream != NULL) {
-                fprintf(err_stream, "error: failed to clean '%s': %s\n",
-                        ward_dir, strerror(errno));
-            }
-            return 1;
-        }
-        /* If base is a workspace, also clean any member `.ward` directories. */
-        char probe[544];
+
+        /* If base is a workspace, validate manifest & member containment
+         * before deleting anything. */
+        char probe[1056];
         (void)snprintf(probe, sizeof(probe), "%s/scroll.toml", base);
         if (path_exists_file(probe)) {
             Arena clean_arena;
@@ -1136,16 +1186,79 @@ int ward_driver_run(const WardOptions *opts, FILE *out_stream,
             diag_bag_init(&clean_diags, &clean_arena);
             ScrollManifest *wm = scroll_manifest_load(
                 base, &clean_sm, &clean_arena, &clean_diags);
-            if (wm != NULL && !diag_has_errors(&clean_diags) &&
-                wm->is_workspace) {
+            if (wm == NULL || diag_has_errors(&clean_diags)) {
+                emit_diag_bag(&clean_sm, &clean_diags, err_stream);
+                arena_free_all(&clean_arena);
+                return 1;
+            }
+            if (wm->is_workspace) {
+                char ws_real[4096];
+                if (!ward_plat_realpath(base, ws_real, sizeof(ws_real))) {
+                    if (err_stream != NULL) {
+                        fprintf(err_stream,
+                                "error: failed to resolve workspace directory "
+                                "'%s'\n",
+                                base);
+                    }
+                    arena_free_all(&clean_arena);
+                    return 1;
+                }
+                const char **clean_targets =
+                    wm->workspace_member_count > 0
+                        ? ARENA_NEW_ARRAY(&clean_arena, const char *,
+                                          wm->workspace_member_count)
+                        : NULL;
+                size_t clean_target_count = 0;
                 for (size_t i = 0; i < wm->workspace_member_count; i++) {
-                    char mward[640];
-                    (void)snprintf(mward, sizeof(mward), "%s/.ward",
+                    char m_real[4096];
+                    if (!ward_plat_realpath(wm->workspace_members[i], m_real,
+                                            sizeof(m_real))) {
+                        continue; /* Non-existent member dir has no .ward */
+                    }
+                    if (!path_is_within_dir(ws_real, m_real)) {
+                        diag_error(&clean_diags, "E0602",
+                                   span_make(FILE_ID_INVALID, 0, 0),
+                                   "workspace member '%s' resolves outside "
+                                   "workspace root",
                                    wm->workspace_members[i]);
+                        emit_diag_bag(&clean_sm, &clean_diags, err_stream);
+                        arena_free_all(&clean_arena);
+                        return 1;
+                    }
+                    clean_targets[clean_target_count++] =
+                        arena_strndup(&clean_arena, m_real, strlen(m_real));
+                }
+
+                char ward_dir[4128];
+                (void)snprintf(ward_dir, sizeof(ward_dir), "%s/.ward", ws_real);
+                if (rm_rf(ward_dir) != 0) {
+                    if (err_stream != NULL) {
+                        fprintf(err_stream, "error: failed to clean '%s': %s\n",
+                                ward_dir, strerror(errno));
+                    }
+                    arena_free_all(&clean_arena);
+                    return 1;
+                }
+                for (size_t i = 0; i < clean_target_count; i++) {
+                    char mward[4128];
+                    (void)snprintf(mward, sizeof(mward), "%s/.ward",
+                                   clean_targets[i]);
                     (void)rm_rf(mward);
                 }
+                arena_free_all(&clean_arena);
+                return 0;
             }
             arena_free_all(&clean_arena);
+        }
+
+        char ward_dir[1056];
+        (void)snprintf(ward_dir, sizeof(ward_dir), "%s/.ward", base);
+        if (rm_rf(ward_dir) != 0) {
+            if (err_stream != NULL) {
+                fprintf(err_stream, "error: failed to clean '%s': %s\n",
+                        ward_dir, strerror(errno));
+            }
+            return 1;
         }
         return 0;
     }

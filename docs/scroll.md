@@ -61,7 +61,7 @@ link = ["m"]
 ### Sections
 
 #### `[scroll]` (Required unless `[workspace]` is present)
-- `name = "..."` *(required)*: Scroll package name; used as the default binary filename in `.ward/build/<name>` (or `<name>.o` for library scrolls without `fn main`).
+- `name = "..."` *(required)*: Scroll package name; used as the default binary filename in `.ward/build/<name>` (or `<name>.o` for library scrolls without `fn main`). Must start with an ASCII letter, digit, or `_` and contain only ASCII letters, digits, `_`, or `-` (path separators, `..`, and leading `-` are rejected with `E0602`).
 - `version = "..."` *(optional)*: Semantic version string (defaults to `"0.1.0"`).
 - `entry = "..."` *(optional)*: Relative path to the scroll's entry `.wd` file. When omitted, Ward defaults to `src/main.wd` if present, otherwise `src/lib.wd`.
 
@@ -76,7 +76,7 @@ members = [
 ]
 ```
 
-- `members = [...]` *(required in `[workspace]`)*: Array of non-empty directory paths relative to the workspace root, each pointing to a member scroll containing its own `scroll.toml` with a `[scroll]` section.
+- `members = [...]` *(required in `[workspace]`)*: Array of non-empty directory paths relative to the workspace root, each pointing to a member scroll containing its own `scroll.toml` with a `[scroll]` section. Absolute paths, `..` parent segments, and symlink targets resolving outside the canonical workspace root are rejected with `E0602` (including during `ward clean`).
 - Virtual workspace manifests (without `[scroll]`) may not declare package-only sections (`[dependencies]`, `[features]`, `[c-dependencies]`).
 - Duplicate member paths, missing member `scroll.toml` files, and nested virtual workspaces are rejected with `E0602`.
 - Running `ward check` or `ward build` at the workspace root checks or builds all members (plus the root `[scroll]` in hybrid workspaces). Running `ward run` executes the unique binary member, or use `-p <name>` / `--package <name>` to target a specific member.

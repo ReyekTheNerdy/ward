@@ -670,11 +670,133 @@ TEST(test_e2e_cross_scroll_use_and_visibility) {
     (void)ward_plat_rm_rf(ws_dir);
 }
 
+/* E2E Test 6 (WARD-02 & WARD-03): Path traversal defense for [scroll] name
+ * and [workspace] members (including `ward clean` and symlink escapes). */
+TEST(test_e2e_manifest_path_traversal_defense) {
+    char ward_bin[PATH_MAX];
+    get_abs_ward(ward_bin, sizeof(ward_bin));
+
+    char root_tmpl[] = "/tmp/ward_sec_trav_XXXXXX";
+    char *root_dir = mkdtemp(root_tmpl);
+    ASSERT_NOT_NULL(root_dir);
+
+    char out[1024];
+    char err[2048];
+
+    /* 1. WARD-02: `[scroll] name` with `../` must fail without writing outside */
+    {
+        char victim_dir[512], proj_dir[512], proj_src[544];
+        (void)snprintf(victim_dir, sizeof(victim_dir), "%s/victim", root_dir);
+        (void)snprintf(proj_dir, sizeof(proj_dir), "%s/proj", root_dir);
+        (void)snprintf(proj_src, sizeof(proj_src), "%s/src", proj_dir);
+        mk_dir(victim_dir);
+        mk_dir(proj_dir);
+        mk_dir(proj_src);
+
+        char p[768];
+        (void)snprintf(p, sizeof(p), "%s/scroll.toml", proj_dir);
+        ASSERT_TRUE(write_text(
+            p,
+            "[scroll]\n"
+            "name = \"../../../victim/pwned\"\n"
+            "version = \"0.1.0\"\n"));
+        (void)snprintf(p, sizeof(p), "%s/main.wd", proj_src);
+        ASSERT_TRUE(write_text(p, "fn main() -> i32 { return 0; }\n"));
+
+        const char *build_argv[] = {ward_bin, "build", NULL};
+        ASSERT_NE(run_cmd_in_dir(proj_dir, NULL, build_argv, out, sizeof(out),
+                                 err, sizeof(err)),
+                  0);
+        ASSERT_STR_CONTAINS(err, "E0602");
+
+        char escaped_c[768], escaped_bin[768];
+        (void)snprintf(escaped_c, sizeof(escaped_c), "%s/pwned.c", victim_dir);
+        (void)snprintf(escaped_bin, sizeof(escaped_bin), "%s/pwned%s",
+                       victim_dir, WARD_EXE_SUFFIX);
+        ASSERT_FALSE(exists_path(escaped_c));
+        ASSERT_FALSE(exists_path(escaped_bin));
+    }
+
+    /* 2. WARD-03: `ward clean` must not delete `<outside>/.ward` via `..`,
+     * absolute path, or symlink workspace member */
+    {
+        char outside_dir[512], outside_ward[544], sentinel[600];
+        char ws_dir[512];
+        (void)snprintf(outside_dir, sizeof(outside_dir), "%s/outside", root_dir);
+        (void)snprintf(outside_ward, sizeof(outside_ward), "%s/.ward",
+                       outside_dir);
+        (void)snprintf(sentinel, sizeof(sentinel), "%s/precious.txt",
+                       outside_ward);
+        (void)snprintf(ws_dir, sizeof(ws_dir), "%s/ws", root_dir);
+        mk_dir(outside_dir);
+        mk_dir(outside_ward);
+        mk_dir(ws_dir);
+        ASSERT_TRUE(write_text(sentinel, "keep me"));
+
+        char ws_toml[768];
+        (void)snprintf(ws_toml, sizeof(ws_toml), "%s/scroll.toml", ws_dir);
+
+        /* 2a. Relative traversal `../outside` */
+        ASSERT_TRUE(write_text(ws_toml,
+                               "[workspace]\n"
+                               "members = [\"../outside\"]\n"));
+        const char *clean_argv[] = {ward_bin, "clean", NULL};
+        ASSERT_NE(run_cmd_in_dir(ws_dir, NULL, clean_argv, out, sizeof(out),
+                                 err, sizeof(err)),
+                  0);
+        ASSERT_STR_CONTAINS(err, "E0602");
+        ASSERT_TRUE(exists_path(sentinel));
+
+        /* 2b. Absolute member path */
+        char abs_toml[768];
+        (void)snprintf(abs_toml, sizeof(abs_toml),
+                       "[workspace]\nmembers = [\"%s\"]\n", outside_dir);
+        ASSERT_TRUE(write_text(ws_toml, abs_toml));
+        ASSERT_NE(run_cmd_in_dir(ws_dir, NULL, clean_argv, out, sizeof(out),
+                                 err, sizeof(err)),
+                  0);
+        ASSERT_STR_CONTAINS(err, "E0602");
+        ASSERT_TRUE(exists_path(sentinel));
+
+        /* 2c. Symlink inside workspace pointing outside */
+        char link_path[640];
+        (void)snprintf(link_path, sizeof(link_path), "%s/link_out", ws_dir);
+        ASSERT_EQ_INT(symlink(outside_dir, link_path), 0);
+
+        char out_toml[768], out_src[640], out_main[768];
+        (void)snprintf(out_toml, sizeof(out_toml), "%s/scroll.toml",
+                       outside_dir);
+        (void)snprintf(out_src, sizeof(out_src), "%s/src", outside_dir);
+        mk_dir(out_src);
+        (void)snprintf(out_main, sizeof(out_main), "%s/lib.wd", out_src);
+        ASSERT_TRUE(write_text(out_toml, "[scroll]\nname = \"outside\"\n"));
+        ASSERT_TRUE(write_text(out_main, "fn f() -> i32 { return 0; }\n"));
+
+        ASSERT_TRUE(write_text(ws_toml,
+                               "[workspace]\n"
+                               "members = [\"link_out\"]\n"));
+        ASSERT_NE(run_cmd_in_dir(ws_dir, NULL, clean_argv, out, sizeof(out),
+                                 err, sizeof(err)),
+                  0);
+        ASSERT_STR_CONTAINS(err, "E0602");
+        ASSERT_TRUE(exists_path(sentinel));
+
+        const char *check_argv[] = {ward_bin, "check", NULL};
+        ASSERT_NE(run_cmd_in_dir(ws_dir, NULL, check_argv, out, sizeof(out),
+                                 err, sizeof(err)),
+                  0);
+        ASSERT_STR_CONTAINS(err, "E0602");
+    }
+
+    (void)ward_plat_rm_rf(root_dir);
+}
+
 int main(void) {
     RUN_TEST(test_e2e_virtual_workspace_check_build_run_clean);
     RUN_TEST(test_e2e_workspace_multiple_binaries_and_package_selection);
     RUN_TEST(test_e2e_hybrid_workspace_with_root_scroll);
     RUN_TEST(test_e2e_workspace_error_cases);
     RUN_TEST(test_e2e_cross_scroll_use_and_visibility);
+    RUN_TEST(test_e2e_manifest_path_traversal_defense);
     return TEST_REPORT("workspace_e2e");
 }

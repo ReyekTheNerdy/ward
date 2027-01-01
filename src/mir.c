@@ -34,8 +34,11 @@ typedef struct MirBuilder {
     MirBlockId cur_bb;
     MirScope *scope;
     uint32_t scope_depth;
+    uint32_t walk_depth;
     MirLoopTarget *loop;
 } MirBuilder;
+
+#define MIR_MAX_DEPTH 512u
 
 static MirPlace make_local_place(MirLocalId local) {
     MirPlace p;
@@ -1927,7 +1930,12 @@ static MirOperand lower_expr_inner(MirBuilder *b, const AstExpr *expr) {
 }
 
 static MirOperand lower_expr(MirBuilder *b, const AstExpr *expr) {
+    if (expr == NULL || b->walk_depth >= MIR_MAX_DEPTH) {
+        return make_unit_const();
+    }
+    b->walk_depth++;
     MirOperand op = lower_expr_inner(b, expr);
+    b->walk_depth--;
     TypeId dst_ty = TYPE_ERROR;
     uint32_t trait_id = 0;
     TypeId src_inner = TYPE_ERROR;
@@ -2589,6 +2597,8 @@ MirModule *mir_lower_module(const SemaModule *sema, Arena *arena,
         b.fn = mfn;
         b.scope = NULL;
         b.scope_depth = 0;
+        b.walk_depth = 0;
+        b.loop = NULL;
 
         /* _0: return place */
         (void)mir_add_local(&b, sfn->ret_type, SYM_INVALID, true, false);

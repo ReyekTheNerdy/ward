@@ -2,6 +2,7 @@
 
 #include "test_harness.h"
 #include "ward/driver.h"
+#include "ward/platform.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -289,6 +290,39 @@ TEST(test_parse_run_forwarded_args_after_double_dash) {
     ASSERT_STR_CONTAINS(err, "--");
 }
 
+TEST(test_platform_ward08_win_arg_quoting) {
+    char buf[256];
+    size_t len = 0;
+    buf[0] = '\0';
+
+    /* Plain arg (no quoting needed) */
+    ASSERT_TRUE(ward_plat_win_append_arg(buf, sizeof(buf), &len, "cc"));
+    ASSERT_STREQ(buf, "cc");
+
+    /* Empty arg -> "" */
+    ASSERT_TRUE(ward_plat_win_append_arg(buf, sizeof(buf), &len, ""));
+    ASSERT_STREQ(buf, "cc \"\"");
+
+    /* Space + trailing backslash must double trailing backslash before closing quote */
+    len = 0;
+    buf[0] = '\0';
+    ASSERT_TRUE(
+        ward_plat_win_append_arg(buf, sizeof(buf), &len, "C:\\my dir\\"));
+    ASSERT_STREQ(buf, "\"C:\\my dir\\\\\"");
+
+    /* Backslashes immediately before embedded quote must be doubled + escape quote */
+    len = 0;
+    buf[0] = '\0';
+    ASSERT_TRUE(ward_plat_win_append_arg(buf, sizeof(buf), &len, "a\\\\\"b"));
+    ASSERT_STREQ(buf, "\"a\\\\\\\\\\\"b\"");
+
+    /* Backslashes NOT before quote or end stay literal */
+    len = 0;
+    buf[0] = '\0';
+    ASSERT_TRUE(ward_plat_win_append_arg(buf, sizeof(buf), &len, "a\\b c"));
+    ASSERT_STREQ(buf, "\"a\\b c\"");
+}
+
 int main(void) {
     RUN_TEST(test_parse_build_and_run_basic);
     RUN_TEST(test_parse_emit_flags_and_output_path);
@@ -297,5 +331,6 @@ int main(void) {
     RUN_TEST(test_driver_help_and_version_output);
     RUN_TEST(test_cc_wrapper_compile_and_exec);
     RUN_TEST(test_parse_run_forwarded_args_after_double_dash);
+    RUN_TEST(test_platform_ward08_win_arg_quoting);
     return TEST_REPORT("driver");
 }

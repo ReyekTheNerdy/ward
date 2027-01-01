@@ -842,6 +842,144 @@ TEST(test_parse_type_aliases_and_use_as_renaming) {
     fixture_free(&fx);
 }
 
+TEST(test_parse_ward04_nesting_depth_limits) {
+    /* Verify deeply nested expressions, unary chains, binary chains, blocks,
+     * else-if chains, and nested types are rejected cleanly with E0201 rather
+     * than overflowing the call stack. */
+    const size_t N = 2000;
+
+    /* 1. Nested parentheses: (((...1...))) */
+    {
+        size_t cap = N * 2 + 64;
+        char *src = malloc(cap);
+        ASSERT_NOT_NULL(src);
+        size_t pos = (size_t)snprintf(src, cap, "fn f() -> i32 { return ");
+        for (size_t i = 0; i < N; i++) {
+            src[pos++] = '(';
+        }
+        src[pos++] = '1';
+        for (size_t i = 0; i < N; i++) {
+            src[pos++] = ')';
+        }
+        (void)snprintf(src + pos, cap - pos, "; }\n");
+
+        ParseFixture fx;
+        fixture_init(&fx, src);
+        (void)parser_parse_module(&fx.parser);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0201");
+        fixture_free(&fx);
+        free(src);
+    }
+
+    /* 2. Unary chain: ---...1 */
+    {
+        size_t cap = N + 64;
+        char *src = malloc(cap);
+        ASSERT_NOT_NULL(src);
+        size_t pos = (size_t)snprintf(src, cap, "fn f() -> i32 { return ");
+        for (size_t i = 0; i < N; i++) {
+            src[pos++] = '-';
+        }
+        (void)snprintf(src + pos, cap - pos, "1; }\n");
+
+        ParseFixture fx;
+        fixture_init(&fx, src);
+        (void)parser_parse_module(&fx.parser);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0201");
+        fixture_free(&fx);
+        free(src);
+    }
+
+    /* 3. Binary chain: 1 + 1 + 1 + ... */
+    {
+        size_t cap = N * 4 + 64;
+        char *src = malloc(cap);
+        ASSERT_NOT_NULL(src);
+        size_t pos = (size_t)snprintf(src, cap, "fn f() -> i32 { return 1");
+        for (size_t i = 0; i < N; i++) {
+            memcpy(src + pos, " + 1", 4);
+            pos += 4;
+        }
+        (void)snprintf(src + pos, cap - pos, "; }\n");
+
+        ParseFixture fx;
+        fixture_init(&fx, src);
+        (void)parser_parse_module(&fx.parser);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0201");
+        fixture_free(&fx);
+        free(src);
+    }
+
+    /* 4. Nested blocks: {{{...}}} */
+    {
+        size_t cap = N * 2 + 64;
+        char *src = malloc(cap);
+        ASSERT_NOT_NULL(src);
+        size_t pos = (size_t)snprintf(src, cap, "fn f() ");
+        for (size_t i = 0; i < N; i++) {
+            src[pos++] = '{';
+        }
+        for (size_t i = 0; i < N; i++) {
+            src[pos++] = '}';
+        }
+        src[pos] = '\0';
+
+        ParseFixture fx;
+        fixture_init(&fx, src);
+        (void)parser_parse_module(&fx.parser);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0201");
+        fixture_free(&fx);
+        free(src);
+    }
+
+    /* 5. Nested else-if chain */
+    {
+        size_t cap = N * 20 + 64;
+        char *src = malloc(cap);
+        ASSERT_NOT_NULL(src);
+        size_t pos =
+            (size_t)snprintf(src, cap, "fn f(c: bool) { if c {}");
+        for (size_t i = 0; i < N; i++) {
+            pos += (size_t)snprintf(src + pos, cap - pos, " else if c {}");
+        }
+        (void)snprintf(src + pos, cap - pos, " }\n");
+
+        ParseFixture fx;
+        fixture_init(&fx, src);
+        (void)parser_parse_module(&fx.parser);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0201");
+        fixture_free(&fx);
+        free(src);
+    }
+
+    /* 6. Deeply nested reference type: & & & ... i32 */
+    {
+        size_t cap = N * 2 + 64;
+        char *src = malloc(cap);
+        ASSERT_NOT_NULL(src);
+        size_t pos = (size_t)snprintf(src, cap, "type Deep = ");
+        for (size_t i = 0; i < N; i++) {
+            src[pos++] = '&';
+            src[pos++] = ' ';
+        }
+        (void)snprintf(src + pos, cap - pos, "i32;\n");
+
+        ParseFixture fx;
+        fixture_init(&fx, src);
+        (void)parser_parse_module(&fx.parser);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0201");
+        ASSERT_STR_CONTAINS(fx.diags.items[0].message, "nesting depth");
+        fixture_free(&fx);
+        free(src);
+    }
+}
+
 int main(void) {
     RUN_TEST(test_parse_pratt_precedence_and_associativity);
     RUN_TEST(test_parse_extern_c_and_pointer_types);
@@ -869,5 +1007,6 @@ int main(void) {
     RUN_TEST(test_parse_char_byte_and_float_literals_and_patterns);
     RUN_TEST(test_parse_explicit_array_literals_and_empty_array);
     RUN_TEST(test_parse_type_aliases_and_use_as_renaming);
+    RUN_TEST(test_parse_ward04_nesting_depth_limits);
     return TEST_REPORT("parser");
 }

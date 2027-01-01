@@ -37,4 +37,10 @@ int  ward_plat_mkdtemp(const char *prefix, char *out_buf, size_t out_size);
  * Returns true on success, false if resolution failed. */
 bool ward_plat_realpath(const char *path, char *out_buf, size_t out_size);
 
+/* Append one argument to a Windows CreateProcess command line buffer using
+ * exact CommandLineToArgvW backslash/quote escaping rules. Exposed across
+ * platforms for unit testing. */
+bool ward_plat_win_append_arg(char *dst, size_t cap, size_t *len,
+                              const char *arg);
+
 #endif /* WARD_PLATFORM_H */

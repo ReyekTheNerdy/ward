@@ -728,9 +728,13 @@ static void elaborate_fn(MirModule *mir, MirFn *fn, Interner *interner) {
 
     size_t orig_blocks = fn->block_count;
     size_t orig_locals = fn->local_count;
+    if (orig_blocks != 0 && orig_locals > SIZE_MAX / orig_blocks) {
+        return;
+    }
+    size_t bl_size = orig_blocks * orig_locals;
 
-    uint8_t *in_st = calloc(orig_blocks * orig_locals, sizeof(uint8_t));
-    uint8_t *out_st = calloc(orig_blocks * orig_locals, sizeof(uint8_t));
+    uint8_t *in_st = calloc(bl_size, sizeof(uint8_t));
+    uint8_t *out_st = calloc(bl_size, sizeof(uint8_t));
     bool *reachable = calloc(orig_blocks, sizeof(bool));
     bool *needs_flag = calloc(orig_locals, sizeof(bool));
     MirLocalId *flag_local = calloc(orig_locals, sizeof(MirLocalId));

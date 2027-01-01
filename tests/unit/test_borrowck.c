@@ -904,6 +904,384 @@ TEST(test_borrowck_explicit_array_literals_moves_aliasing_and_lifetimes) {
     fixture_free(&fx);
 }
 
+TEST(test_borrowck_ward01_should_fail_deref_write_and_outparam_escapes) {
+    /* 1. Direct `*q = &b` where `q: &mut &i32` points to outer `r` (b before q) */
+    {
+        BorrowckFixture fx;
+        fixture_run(&fx,
+                    "fn bad() -> i32 {\n"
+                    "    let a: i32 = 1;\n"
+                    "    var r: &i32 = &a;\n"
+                    "    {\n"
+                    "        let b: i32 = 2;\n"
+                    "        let q: &mut &i32 = &mut r;\n"
+                    "        *q = &b;\n"
+                    "    }\n"
+                    "    return *r;\n"
+                    "}\n");
+        ASSERT_FALSE(fx.ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0405");
+        fixture_free(&fx);
+    }
+
+    /* 2. Loop `*q = &b` escaping to outer `r` */
+    {
+        BorrowckFixture fx;
+        fixture_run(&fx,
+                    "fn bad_loop() -> i32 {\n"
+                    "    let a: i32 = 1;\n"
+                    "    var r: &i32 = &a;\n"
+                    "    var i: i32 = 0;\n"
+                    "    while i < 1 {\n"
+                    "        let b: i32 = 2;\n"
+                    "        let q: &mut &i32 = &mut r;\n"
+                    "        *q = &b;\n"
+                    "        i = i + 1;\n"
+                    "    }\n"
+                    "    return *r;\n"
+                    "}\n");
+        ASSERT_FALSE(fx.ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0405");
+        fixture_free(&fx);
+    }
+
+    /* 3. Double deref `**pp = &b` escaping to outer `r` */
+    {
+        BorrowckFixture fx;
+        fixture_run(&fx,
+                    "fn bad_double() -> i32 {\n"
+                    "    let a: i32 = 1;\n"
+                    "    var r: &i32 = &a;\n"
+                    "    {\n"
+                    "        let b: i32 = 2;\n"
+                    "        var p: &mut &i32 = &mut r;\n"
+                    "        let pp: &mut &mut &i32 = &mut p;\n"
+                    "        **pp = &b;\n"
+                    "    }\n"
+                    "    return *r;\n"
+                    "}\n");
+        ASSERT_FALSE(fx.ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0405");
+        fixture_free(&fx);
+    }
+
+    /* 4. Out-parameter aliased to local `let p = out; *p = &b;` */
+    {
+        BorrowckFixture fx;
+        fixture_run(&fx,
+                    "fn stash_local(out: &mut &i32) {\n"
+                    "    let b: i32 = 1234;\n"
+                    "    let p: &mut &i32 = out;\n"
+                    "    *p = &b;\n"
+                    "}\n");
+        ASSERT_FALSE(fx.ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0405");
+        fixture_free(&fx);
+    }
+
+    /* 5. Out-parameter written with address of by-value parameter */
+    {
+        BorrowckFixture fx;
+        fixture_run(&fx,
+                    "fn stash_param(out: &mut &i32, b: i32) {\n"
+                    "    *out = &b;\n"
+                    "}\n");
+        ASSERT_FALSE(fx.ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0405");
+        fixture_free(&fx);
+    }
+
+    /* 6. Unannotated helper `fn set(p: &mut &i32, v: &i32) { *p = v; }` */
+    {
+        BorrowckFixture fx;
+        fixture_run(&fx,
+                    "fn set(p: &mut &i32, v: &i32) {\n"
+                    "    *p = v;\n"
+                    "}\n");
+        ASSERT_FALSE(fx.ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0405");
+        fixture_free(&fx);
+    }
+
+    /* 7. Annotated helper `set<'a>` called to stash `&local` into `out` */
+    {
+        BorrowckFixture fx;
+        fixture_run(&fx,
+                    "fn set<'a>(p: &mut &'a i32, v: &'a i32) {\n"
+                    "    *p = v;\n"
+                    "}\n"
+                    "fn stash(out: &mut &i32) {\n"
+                    "    let b: i32 = 1234;\n"
+                    "    set(out, &b);\n"
+                    "}\n");
+        ASSERT_FALSE(fx.ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0405");
+        fixture_free(&fx);
+    }
+
+    /* 8. Annotated helper `set<'a>` called from inner block into outer `r` */
+    {
+        BorrowckFixture fx;
+        fixture_run(&fx,
+                    "fn set<'a>(p: &mut &'a i32, v: &'a i32) {\n"
+                    "    *p = v;\n"
+                    "}\n"
+                    "fn bad() -> i32 {\n"
+                    "    let a: i32 = 1;\n"
+                    "    var r: &i32 = &a;\n"
+                    "    {\n"
+                    "        let b: i32 = 2;\n"
+                    "        set(&mut r, &b);\n"
+                    "    }\n"
+                    "    return *r;\n"
+                    "}\n");
+        ASSERT_FALSE(fx.ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0405");
+        fixture_free(&fx);
+    }
+
+    /* 9. Struct field write through `&mut Holder` with by-value param */
+    {
+        BorrowckFixture fx;
+        fixture_run(&fx,
+                    "struct Holder<'a> { r: &'a i32 }\n"
+                    "fn bad_field(h: &mut Holder, b: i32) {\n"
+                    "    h.r = &b;\n"
+                    "}\n");
+        ASSERT_FALSE(fx.ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0405");
+        fixture_free(&fx);
+    }
+
+    /* 10. Mutable slice element write through `&mut [&i32]` with by-value param */
+    {
+        BorrowckFixture fx;
+        fixture_run(&fx,
+                    "fn bad_slice_out(s: &mut [&i32], b: i32) {\n"
+                    "    s[0] = &b;\n"
+                    "}\n");
+        ASSERT_FALSE(fx.ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0405");
+        fixture_free(&fx);
+    }
+
+    /* 11. Escaping local reference into `static mut` */
+    {
+        BorrowckFixture fx;
+        fixture_run(&fx,
+                    "static A: i32 = 1;\n"
+                    "static mut G: &i32 = &A;\n"
+                    "fn bad_static() {\n"
+                    "    let b: i32 = 2;\n"
+                    "    unsafe { G = &b; }\n"
+                    "}\n");
+        ASSERT_FALSE(fx.ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0405");
+        fixture_free(&fx);
+    }
+
+    /* 12. Swapping outer `&i32` with inner `&i32` via `swap<'a>` escapes inner */
+    {
+        BorrowckFixture fx;
+        fixture_run(&fx,
+                    "fn swap<'a>(a: &mut &'a i32, b: &mut &'a i32) {\n"
+                    "    let tmp: &'a i32 = *a;\n"
+                    "    *a = *b;\n"
+                    "    *b = tmp;\n"
+                    "}\n"
+                    "fn bad_swap() -> i32 {\n"
+                    "    let a: i32 = 1;\n"
+                    "    var r1: &i32 = &a;\n"
+                    "    {\n"
+                    "        let b: i32 = 2;\n"
+                    "        var r2: &i32 = &b;\n"
+                    "        swap(&mut r1, &mut r2);\n"
+                    "    }\n"
+                    "    return *r1;\n"
+                    "}\n");
+        ASSERT_FALSE(fx.ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0405");
+        fixture_free(&fx);
+    }
+
+    /* 13. Returning `Option::take()` of local ref & `[&local; 2]` repeat */
+    {
+        BorrowckFixture fx;
+        fixture_run(&fx,
+                    "fn bad_take<'a>() -> Option<&'a i32> {\n"
+                    "    let b: i32 = 42;\n"
+                    "    var opt: Option<&i32> = Some(&b);\n"
+                    "    return opt.take();\n"
+                    "}\n");
+        ASSERT_FALSE(fx.ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0405");
+        fixture_free(&fx);
+    }
+    {
+        BorrowckFixture fx;
+        fixture_run(&fx,
+                    "fn bad_repeat<'a>() -> [&'a i32; 2] {\n"
+                    "    let b: i32 = 42;\n"
+                    "    return [&b; 2];\n"
+                    "}\n");
+        ASSERT_FALSE(fx.ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0405");
+        fixture_free(&fx);
+    }
+}
+
+TEST(test_borrowck_ward01_positive_valid_deref_writes_and_outparams) {
+    BorrowckFixture fx;
+    fixture_run(
+        &fx,
+        "struct View<'a> {\n"
+        "    data: &'a i32,\n"
+        "}\n"
+        "impl<'a> View<'a> {\n"
+        "    fn compare(&mut self, other: &i32) -> bool {\n"
+        "        return *self.data == *other;\n"
+        "    }\n"
+        "    fn update(&mut self, v: &'a i32) {\n"
+        "        self.data = v;\n"
+        "    }\n"
+        "}\n"
+        "fn set<'a>(p: &mut &'a i32, v: &'a i32) {\n"
+        "    *p = v;\n"
+        "}\n"
+        "fn swap<'a>(a: &mut &'a i32, b: &mut &'a i32) {\n"
+        "    let tmp: &'a i32 = *a;\n"
+        "    *a = *b;\n"
+        "    *b = tmp;\n"
+        "}\n"
+        "fn set_opt<'a>(p: &mut Option<&'a i32>, v: &'a i32) {\n"
+        "    *p = Some(v);\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    let a: i32 = 10;\n"
+        "    let b: i32 = 32;\n"
+        "    var r1: &i32 = &a;\n"
+        "    var r2: &i32 = &b;\n"
+        "    {\n"
+        "        let q: &mut &i32 = &mut r1;\n"
+        "        *q = &b;\n"
+        "    }\n"
+        "    set(&mut r1, &a);\n"
+        "    swap(&mut r1, &mut r2);\n"
+        "    var v: View = View { data: r1 };\n"
+        "    {\n"
+        "        let inner: i32 = 32;\n"
+        "        if v.compare(&inner) {\n"
+        "            v.update(&b);\n"
+        "        }\n"
+        "    }\n"
+        "    var opt: Option<&i32> = None;\n"
+        "    set_opt(&mut opt, &a);\n"
+        "    return *v.data + *r2;\n"
+        "}\n");
+    ASSERT_TRUE(fx.ok);
+    ASSERT_FALSE(diag_has_errors(&fx.diags));
+    fixture_free(&fx);
+}
+
+TEST(test_borrowck_ward05_shared_reborrow_freezes_mut_ref) {
+    /* 1. Local `&mut`: shared reborrow `&*r` must forbid `*r = 2` */
+    {
+        BorrowckFixture fx;
+        fixture_run(&fx,
+                    "fn bad() -> i32 {\n"
+                    "    var x: i32 = 1;\n"
+                    "    let r: &mut i32 = &mut x;\n"
+                    "    let s: &i32 = &*r;\n"
+                    "    *r = 2;\n"
+                    "    return *s;\n"
+                    "}\n");
+        ASSERT_FALSE(fx.ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0404");
+        fixture_free(&fx);
+    }
+
+    /* 2. Parameter `&mut`: shared reborrow `&*r` must forbid `*r = 2` */
+    {
+        BorrowckFixture fx;
+        fixture_run(&fx,
+                    "fn bad_param(r: &mut i32) -> i32 {\n"
+                    "    let s: &i32 = &*r;\n"
+                    "    *r = 2;\n"
+                    "    return *s;\n"
+                    "}\n");
+        ASSERT_FALSE(fx.ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0404");
+        fixture_free(&fx);
+    }
+
+    /* 3. Shared reborrow `&*r` followed by mutable reborrow `&mut *r` */
+    {
+        BorrowckFixture fx;
+        fixture_run(&fx,
+                    "fn bad_mut_reborrow(r: &mut i32) -> i32 {\n"
+                    "    let s: &i32 = &*r;\n"
+                    "    let m: &mut i32 = &mut *r;\n"
+                    "    *m = 3;\n"
+                    "    return *s;\n"
+                    "}\n");
+        ASSERT_FALSE(fx.ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0403");
+        fixture_free(&fx);
+    }
+
+    /* 4. Mutable reborrow `&mut *r` followed by reading `*r` while active */
+    {
+        BorrowckFixture fx;
+        fixture_run(&fx,
+                    "fn bad_read_under_mut_reborrow(r: &mut i32) -> i32 {\n"
+                    "    let m: &mut i32 = &mut *r;\n"
+                    "    let y: i32 = *r;\n"
+                    "    *m = 5;\n"
+                    "    return y;\n"
+                    "}\n");
+        ASSERT_FALSE(fx.ok);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0403");
+        fixture_free(&fx);
+    }
+
+    /* 5. Positive: scoped shared reborrow expires, multiple shared reborrows OK */
+    {
+        BorrowckFixture fx;
+        fixture_run(&fx,
+                    "fn ok(r: &mut i32) -> i32 {\n"
+                    "    var sum: i32 = 0;\n"
+                    "    {\n"
+                    "        let s1: &i32 = &*r;\n"
+                    "        let s2: &i32 = &*r;\n"
+                    "        sum = *s1 + *s2;\n"
+                    "    }\n"
+                    "    *r = sum;\n"
+                    "    return *r;\n"
+                    "}\n");
+        ASSERT_TRUE(fx.ok);
+        ASSERT_FALSE(diag_has_errors(&fx.diags));
+        fixture_free(&fx);
+    }
+}
+
 int main(void) {
     RUN_TEST(test_borrowck_should_fail_use_after_move);
     RUN_TEST(test_borrowck_should_fail_move_in_if_branch_then_use);
@@ -925,5 +1303,8 @@ int main(void) {
     RUN_TEST(test_borrowck_v02_should_fail_dangling_slices_and_aliasing);
     RUN_TEST(test_borrowck_v02_positive_slices_and_lifetimes);
     RUN_TEST(test_borrowck_explicit_array_literals_moves_aliasing_and_lifetimes);
+    RUN_TEST(test_borrowck_ward01_should_fail_deref_write_and_outparam_escapes);
+    RUN_TEST(test_borrowck_ward01_positive_valid_deref_writes_and_outparams);
+    RUN_TEST(test_borrowck_ward05_shared_reborrow_freezes_mut_ref);
     return TEST_REPORT("borrowck");
 }

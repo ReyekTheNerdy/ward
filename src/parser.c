@@ -3,6 +3,27 @@
 #include <stdbool.h>
 #include <string.h>
 
+#define PARSER_MAX_DEPTH 256u
+
+static bool parser_enter(Parser *p, Span sp) {
+    if (p->depth_exceeded) {
+        return false;
+    }
+    if (p->depth >= PARSER_MAX_DEPTH) {
+        diag_error(p->diags, "E0201", sp, "maximum nesting depth exceeded");
+        p->depth_exceeded = true;
+        return false;
+    }
+    p->depth++;
+    return true;
+}
+
+static void parser_leave(Parser *p) {
+    if (p->depth > 0) {
+        p->depth--;
+    }
+}
+
 static void advance(Parser *p) {
     p->prev = p->cur;
     p->cur = lexer_next(&p->lexer);
@@ -334,7 +355,7 @@ static AstPattern *parse_atom_pattern(Parser *p) {
     return NULL;
 }
 
-static AstPattern *parse_pattern(Parser *p) {
+static AstPattern *parse_pattern_inner(Parser *p) {
     AstPattern *first = parse_atom_pattern(p);
     if (first == NULL) {
         return NULL;
@@ -383,6 +404,15 @@ static AstPattern *parse_pattern(Parser *p) {
     return or_pat;
 }
 
+static AstPattern *parse_pattern(Parser *p) {
+    if (!parser_enter(p, p->cur.span)) {
+        return NULL;
+    }
+    AstPattern *res = parse_pattern_inner(p);
+    parser_leave(p);
+    return res;
+}
+
 static AstType *make_unit_type(Parser *p, Span span) {
     AstType *ty = ARENA_NEW(p->arena, AstType);
     if (ty == NULL) {
@@ -399,7 +429,7 @@ static AstItem *parse_fn_item(Parser *p, bool is_extern, SymId abi,
 static bool parse_lifetime_params(Parser *p, SymId **out_syms,
                                   Span **out_spans, size_t *out_count);
 
-static AstType *parse_type(Parser *p) {
+static AstType *parse_type_inner(Parser *p) {
     if (check(p, TOK_KW_TYPE)) {
         Token tok = p->cur;
         advance(p);
@@ -876,6 +906,15 @@ static AstType *parse_type(Parser *p) {
     return NULL;
 }
 
+static AstType *parse_type(Parser *p) {
+    if (!parser_enter(p, p->cur.span)) {
+        return NULL;
+    }
+    AstType *res = parse_type_inner(p);
+    parser_leave(p);
+    return res;
+}
+
 static bool infix_binding_power(TokenKind kind, int *out_lbp, int *out_rbp,
                                 AstBinOp *out_op) {
     switch (kind) {
@@ -974,7 +1013,7 @@ static bool infix_binding_power(TokenKind kind, int *out_lbp, int *out_rbp,
     }
 }
 
-static AstExpr *parse_prefix_expr(Parser *p) {
+static AstExpr *parse_prefix_expr_inner(Parser *p) {
     Token tok = p->cur;
     switch (tok.kind) {
     case TOK_INT_LIT: {
@@ -1814,6 +1853,15 @@ static AstExpr *parse_prefix_expr(Parser *p) {
     }
 }
 
+static AstExpr *parse_prefix_expr(Parser *p) {
+    if (!parser_enter(p, p->cur.span)) {
+        return NULL;
+    }
+    AstExpr *res = parse_prefix_expr_inner(p);
+    parser_leave(p);
+    return res;
+}
+
 static AstExpr *parse_call_postfix(Parser *p, AstExpr *callee) {
     advance(p); /* consume '(' */
 
@@ -1869,15 +1917,26 @@ static AstExpr *parse_call_postfix(Parser *p, AstExpr *callee) {
     return call;
 }
 
-static AstExpr *parse_expr(Parser *p, int min_bp) {
+static AstExpr *parse_expr_inner(Parser *p, int min_bp) {
     AstExpr *lhs = parse_prefix_expr(p);
     if (lhs == NULL) {
         return NULL;
     }
 
+    uint32_t chain_depth = 0;
     for (;;) {
+        if (p->depth_exceeded) {
+            return NULL;
+        }
+        if (p->depth + chain_depth >= PARSER_MAX_DEPTH) {
+            diag_error(p->diags, "E0201", p->cur.span,
+                       "maximum nesting depth exceeded");
+            p->depth_exceeded = true;
+            return NULL;
+        }
         /* Postfix call and field access have binding power 80. */
         if (check(p, TOK_LPAREN) && 80 >= min_bp) {
+            chain_depth++;
             lhs = parse_call_postfix(p, lhs);
             if (lhs == NULL) {
                 return NULL;
@@ -1885,6 +1944,7 @@ static AstExpr *parse_expr(Parser *p, int min_bp) {
             continue;
         }
         if (check(p, TOK_DOT) && 80 >= min_bp) {
+            chain_depth++;
             advance(p);
             if (!expect(p, TOK_IDENT, "E0201")) {
                 return NULL;
@@ -1902,6 +1962,7 @@ static AstExpr *parse_expr(Parser *p, int min_bp) {
             continue;
         }
         if (check(p, TOK_LBRACKET) && 80 >= min_bp) {
+            chain_depth++;
             advance(p);
             bool saved = p->allow_struct_lit;
             p->allow_struct_lit = true;
@@ -1976,6 +2037,7 @@ static AstExpr *parse_expr(Parser *p, int min_bp) {
             continue;
         }
         if (check(p, TOK_QUESTION) && 80 >= min_bp) {
+            chain_depth++;
             advance(p);
             AstExpr *try_e = ARENA_NEW(p->arena, AstExpr);
             if (try_e == NULL) {
@@ -1989,6 +2051,7 @@ static AstExpr *parse_expr(Parser *p, int min_bp) {
         }
         /* Explicit `as Type` cast binds tighter than `* / %` (60), looser than unary (70). */
         if (check(p, TOK_KW_AS) && 65 >= min_bp) {
+            chain_depth++;
             advance(p);
             AstType *target_ty = parse_type(p);
             if (target_ty == NULL) {
@@ -2016,6 +2079,7 @@ static AstExpr *parse_expr(Parser *p, int min_bp) {
             break;
         }
 
+        chain_depth++;
         advance(p); /* consume operator */
         AstExpr *rhs = parse_expr(p, rbp);
         if (rhs == NULL) {
@@ -2035,6 +2099,15 @@ static AstExpr *parse_expr(Parser *p, int min_bp) {
     }
 
     return lhs;
+}
+
+static AstExpr *parse_expr(Parser *p, int min_bp) {
+    if (!parser_enter(p, p->cur.span)) {
+        return NULL;
+    }
+    AstExpr *res = parse_expr_inner(p, min_bp);
+    parser_leave(p);
+    return res;
 }
 
 static AstStmt *parse_binding_stmt(Parser *p, AstStmtKind kind) {
@@ -2096,7 +2169,7 @@ static AstStmt *parse_binding_stmt(Parser *p, AstStmtKind kind) {
     return stmt;
 }
 
-static AstStmt *parse_if_stmt(Parser *p) {
+static AstStmt *parse_if_stmt_inner(Parser *p) {
     Span start = p->cur.span;
     advance(p); /* consume 'if' */
 
@@ -2210,6 +2283,15 @@ static AstStmt *parse_if_stmt(Parser *p) {
     stmt->as.if_stmt.else_if = else_if;
     stmt->as.if_stmt.else_block = else_block;
     return stmt;
+}
+
+static AstStmt *parse_if_stmt(Parser *p) {
+    if (!parser_enter(p, p->cur.span)) {
+        return NULL;
+    }
+    AstStmt *res = parse_if_stmt_inner(p);
+    parser_leave(p);
+    return res;
 }
 
 static AstStmt *parse_while_stmt(Parser *p) {
@@ -2410,7 +2492,7 @@ static AstStmt *parse_comptime_stmt(Parser *p) {
     return NULL;
 }
 
-static AstStmt *parse_stmt(Parser *p) {
+static AstStmt *parse_stmt_inner(Parser *p) {
     switch (p->cur.kind) {
     case TOK_KW_LET:
         return parse_binding_stmt(p, AST_STMT_LET);
@@ -2450,7 +2532,16 @@ static AstStmt *parse_stmt(Parser *p) {
     return NULL;
 }
 
-static AstBlock *parse_block(Parser *p) {
+static AstStmt *parse_stmt(Parser *p) {
+    if (!parser_enter(p, p->cur.span)) {
+        return NULL;
+    }
+    AstStmt *res = parse_stmt_inner(p);
+    parser_leave(p);
+    return res;
+}
+
+static AstBlock *parse_block_inner(Parser *p) {
     Span start = p->cur.span;
     if (!expect(p, TOK_LBRACE, "E0201")) {
         return NULL;
@@ -2461,7 +2552,7 @@ static AstBlock *parse_block(Parser *p) {
     size_t cap = 0;
     AstExpr *tail_expr = NULL;
 
-    while (!check(p, TOK_RBRACE) && !check(p, TOK_EOF)) {
+    while (!check(p, TOK_RBRACE) && !check(p, TOK_EOF) && !p->depth_exceeded) {
         AstStmt *stmt = NULL;
 
         if (check(p, TOK_KW_LET) || check(p, TOK_KW_VAR) ||
@@ -2579,6 +2670,15 @@ static AstBlock *parse_block(Parser *p) {
     block->stmt_count = count;
     block->tail_expr = tail_expr;
     return block;
+}
+
+static AstBlock *parse_block(Parser *p) {
+    if (!parser_enter(p, p->cur.span)) {
+        return NULL;
+    }
+    AstBlock *res = parse_block_inner(p);
+    parser_leave(p);
+    return res;
 }
 
 static bool parse_lifetime_params(Parser *p, SymId **out_syms,
@@ -3118,24 +3218,9 @@ static AstItem *parse_impl_item(Parser *p) {
         return NULL;
     }
 
-    if (!expect(p, TOK_IDENT, "E0201")) {
+    AstType *first_ty = parse_type(p);
+    if (first_ty == NULL) {
         return NULL;
-    }
-    SymId first_segs[16];
-    Span first_spans[16];
-    size_t first_count = 0;
-    first_segs[first_count] = p->prev.sym;
-    first_spans[first_count] = p->prev.span;
-    first_count++;
-    while (match(p, TOK_COLON_COLON)) {
-        if (!expect(p, TOK_IDENT, "E0201")) {
-            return NULL;
-        }
-        if (first_count < 16) {
-            first_segs[first_count] = p->prev.sym;
-            first_spans[first_count] = p->prev.span;
-            first_count++;
-        }
     }
 
     SymId trait_name = SYM_INVALID;
@@ -3144,132 +3229,57 @@ static AstItem *parse_impl_item(Parser *p) {
     Span *trait_mod_path_spans = NULL;
     size_t trait_mod_path_len = 0;
 
-    SymId target_segs[16];
-    Span target_spans[16];
-    size_t target_seg_count = 0;
-
+    AstType *raw_target = first_ty;
     if (match(p, TOK_KW_FOR)) {
-        trait_name = first_segs[first_count - 1];
-        trait_span = first_spans[first_count - 1];
-        if (first_count > 1) {
-            trait_mod_path_len = first_count - 1;
-            trait_mod_path =
-                ARENA_NEW_ARRAY(p->arena, SymId, trait_mod_path_len);
-            trait_mod_path_spans =
-                ARENA_NEW_ARRAY(p->arena, Span, trait_mod_path_len);
-            memcpy(trait_mod_path, first_segs,
-                   trait_mod_path_len * sizeof(SymId));
-            memcpy(trait_mod_path_spans, first_spans,
-                   trait_mod_path_len * sizeof(Span));
-        }
-        if (!expect(p, TOK_IDENT, "E0201")) {
+        if (first_ty->kind != AST_TYPE_NAMED ||
+            first_ty->as.named.type_arg_count > 0 ||
+            first_ty->as.named.lifetime_arg_count > 0) {
+            diag_error(p->diags, "E0201", first_ty->span,
+                       "expected trait name before 'for' in impl block");
             return NULL;
         }
-        target_segs[target_seg_count] = p->prev.sym;
-        target_spans[target_seg_count] = p->prev.span;
-        target_seg_count++;
-        while (match(p, TOK_COLON_COLON)) {
-            if (!expect(p, TOK_IDENT, "E0201")) {
-                return NULL;
-            }
-            if (target_seg_count < 16) {
-                target_segs[target_seg_count] = p->prev.sym;
-                target_spans[target_seg_count] = p->prev.span;
-                target_seg_count++;
-            }
+        trait_name = first_ty->as.named.name;
+        trait_span = first_ty->span;
+        trait_mod_path = first_ty->as.named.mod_path;
+        trait_mod_path_spans = first_ty->as.named.mod_path_spans;
+        trait_mod_path_len = first_ty->as.named.mod_path_len;
+
+        raw_target = parse_type(p);
+        if (raw_target == NULL) {
+            return NULL;
         }
-    } else {
-        target_seg_count = first_count;
-        memcpy(target_segs, first_segs, first_count * sizeof(SymId));
-        memcpy(target_spans, first_spans, first_count * sizeof(Span));
     }
 
-    SymId target = target_segs[target_seg_count - 1];
-    Span target_span = target_spans[target_seg_count - 1];
+    SymId target = SYM_INVALID;
+    Span target_span = raw_target->span;
     SymId *target_mod_path = NULL;
     Span *target_mod_path_spans = NULL;
     size_t target_mod_path_len = 0;
-    if (target_seg_count > 1) {
-        target_mod_path_len = target_seg_count - 1;
-        target_mod_path =
-            ARENA_NEW_ARRAY(p->arena, SymId, target_mod_path_len);
-        target_mod_path_spans =
-            ARENA_NEW_ARRAY(p->arena, Span, target_mod_path_len);
-        memcpy(target_mod_path, target_segs,
-               target_mod_path_len * sizeof(SymId));
-        memcpy(target_mod_path_spans, target_spans,
-               target_mod_path_len * sizeof(Span));
-    }
-
-    AstType *target_type = NULL;
-    if (match(p, TOK_LPAREN)) {
-        AstExpr **args = NULL;
-        size_t acount = 0;
-        size_t acap = 0;
-        if (!check(p, TOK_RPAREN)) {
-            for (;;) {
-                bool saved = p->allow_struct_lit;
-                p->allow_struct_lit = true;
-                AstExpr *arg = parse_expr(p, 0);
-                p->allow_struct_lit = saved;
-                if (arg == NULL) {
-                    return NULL;
-                }
-                if (acount == acap) {
-                    size_t ncap = acap == 0 ? 4 : acap * 2;
-                    AstExpr **next =
-                        ARENA_NEW_ARRAY(p->arena, AstExpr *, ncap);
-                    if (next == NULL) {
-                        return NULL;
-                    }
-                    if (acount > 0) {
-                        memcpy(next, args, acount * sizeof(AstExpr *));
-                    }
-                    args = next;
-                    acap = ncap;
-                }
-                args[acount++] = arg;
-                if (!match(p, TOK_COMMA)) {
-                    break;
-                }
-                if (check(p, TOK_RPAREN)) {
-                    break;
-                }
-            }
-        }
-        if (!expect(p, TOK_RPAREN, "E0201")) {
-            return NULL;
-        }
-        target_type = ARENA_NEW(p->arena, AstType);
-        if (target_type == NULL) {
-            return NULL;
-        }
-        target_type->kind = AST_TYPE_CALL;
-        target_type->span = span_merge(target_spans[0], p->prev.span);
-        target_type->as.type_call.mod_path = target_mod_path;
-        target_type->as.type_call.mod_path_spans = target_mod_path_spans;
-        target_type->as.type_call.mod_path_len = target_mod_path_len;
-        target_type->as.type_call.callee = target;
-        target_type->as.type_call.callee_span = target_span;
-        target_type->as.type_call.args = args;
-        target_type->as.type_call.arg_count = acount;
-        target_mod_path = NULL;
-        target_mod_path_spans = NULL;
-        target_mod_path_len = 0;
-    }
-
     SymId *target_lts = NULL;
     Span *target_lt_spans = NULL;
     size_t target_lt_count = 0;
-    if (!parse_lifetime_params(p, &target_lts, &target_lt_spans,
-                               &target_lt_count)) {
-        return NULL;
-    }
-    if (target_type != NULL && target_lt_count > 0) {
-        target_type->as.type_call.lifetime_args = target_lts;
-        target_type->as.type_call.lifetime_arg_spans = target_lt_spans;
-        target_type->as.type_call.lifetime_arg_count = target_lt_count;
-        target_type->span = span_merge(target_type->span, p->prev.span);
+    AstType *target_type = NULL;
+
+    if (raw_target->kind == AST_TYPE_NAMED &&
+        raw_target->as.named.type_arg_count == 0) {
+        target = raw_target->as.named.name;
+        target_span = raw_target->span;
+        target_mod_path = raw_target->as.named.mod_path;
+        target_mod_path_spans = raw_target->as.named.mod_path_spans;
+        target_mod_path_len = raw_target->as.named.mod_path_len;
+        target_lts = raw_target->as.named.lifetime_args;
+        target_lt_spans = raw_target->as.named.lifetime_arg_spans;
+        target_lt_count = raw_target->as.named.lifetime_arg_count;
+    } else {
+        target_type = raw_target;
+        if (raw_target->kind == AST_TYPE_NAMED) {
+            target = raw_target->as.named.name;
+        } else if (raw_target->kind == AST_TYPE_CALL) {
+            target = raw_target->as.type_call.callee;
+            target_lts = raw_target->as.type_call.lifetime_args;
+            target_lt_spans = raw_target->as.type_call.lifetime_arg_spans;
+            target_lt_count = raw_target->as.type_call.lifetime_arg_count;
+        }
     }
 
     if (!expect(p, TOK_LBRACE, "E0201")) {
@@ -3747,6 +3757,8 @@ void parser_init(Parser *parser, FileId file_id, const SourceMap *sm,
     parser->diags = diags;
     parser->file_id = file_id;
     parser->allow_struct_lit = true;
+    parser->depth = 0;
+    parser->depth_exceeded = false;
     parser->prev.kind = TOK_EOF;
     parser->prev.span = span_make(file_id, 0, 0);
     parser->prev.sym = SYM_INVALID;
@@ -3768,9 +3780,12 @@ AstModule *parser_parse_module(Parser *parser) {
     mod->item_count = 0;
 
     size_t cap = 0;
-    while (!check(parser, TOK_EOF)) {
+    while (!check(parser, TOK_EOF) && !parser->depth_exceeded) {
         AstItem *item = parse_item(parser);
         if (item == NULL) {
+            if (parser->depth_exceeded) {
+                break;
+            }
             sync_item(parser);
             continue;
         }

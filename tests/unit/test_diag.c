@@ -232,6 +232,54 @@ TEST(test_diag_format_all_and_truncation) {
     arena_free_all(&arena);
 }
 
+TEST(test_diag_ward06_cap_and_long_line_truncation) {
+    Arena arena;
+    arena_init(&arena, 0);
+
+    SourceMap sm;
+    source_map_init(&sm, &arena);
+
+    /* 20 KB single-line source */
+    const size_t LINE_SZ = 20000;
+    char *long_src = arena_alloc_aligned(&arena, LINE_SZ + 1, 1);
+    ASSERT_NOT_NULL(long_src);
+    memset(long_src, 'a', LINE_SZ);
+    long_src[10000] = 'X';
+    long_src[10001] = 'Y';
+    long_src[10002] = 'Z';
+    long_src[LINE_SZ] = '\0';
+    FileId fid = source_map_add(&sm, "huge.wd", long_src, LINE_SZ);
+
+    DiagBag bag;
+    diag_bag_init(&bag, &arena);
+    for (uint32_t i = 0; i < 500; i++) {
+        diag_error(&bag, "E0101", span_make(fid, 10000, 3), "invalid token");
+    }
+
+    ASSERT_TRUE(diag_has_errors(&bag));
+    ASSERT_EQ_UINT(bag.error_count, 500);
+    ASSERT_TRUE(bag.count <= 100);
+
+    /* Formatted single diagnostic must truncate the 20 KB line to a compact window */
+    char one[1024];
+    size_t one_n = diag_format_one(&sm, &bag.items[0], one, sizeof(one));
+    ASSERT_TRUE(one_n > 0);
+    ASSERT_TRUE(one_n < sizeof(one));
+    ASSERT_STR_CONTAINS(one, "...");
+    ASSERT_STR_CONTAINS(one, "XYZ");
+    ASSERT_STR_CONTAINS(one, "^^^");
+
+    /* Formatted bag must stay compact and report suppressed diagnostics */
+    size_t all_needed = diag_format_all(&sm, &bag, NULL, 0);
+    ASSERT_TRUE(all_needed < 65536);
+    char *all_buf = arena_alloc_aligned(&arena, all_needed + 1, 1);
+    ASSERT_NOT_NULL(all_buf);
+    (void)diag_format_all(&sm, &bag, all_buf, all_needed + 1);
+    ASSERT_STR_CONTAINS(all_buf, "suppressed");
+
+    arena_free_all(&arena);
+}
+
 int main(void) {
     RUN_TEST(test_source_map_single_and_multi_line_loc);
     RUN_TEST(test_source_map_crlf_and_empty_file);
@@ -239,5 +287,6 @@ int main(void) {
     RUN_TEST(test_diag_format_error_with_code_and_caret);
     RUN_TEST(test_diag_warning_note_and_multiline_clamp);
     RUN_TEST(test_diag_format_all_and_truncation);
+    RUN_TEST(test_diag_ward06_cap_and_long_line_truncation);
     return TEST_REPORT("diag");
 }

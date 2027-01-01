@@ -202,6 +202,7 @@ typedef struct CtCtx {
     CtScope *scope;
     uint32_t steps;
     uint32_t call_depth;
+    uint32_t eval_depth;
     uint32_t next_rodata_id;
     uint32_t next_anon_struct_id;
     uint32_t cur_mod_id;
@@ -468,6 +469,9 @@ static uint32_t ct_find_named_type(CtCtx *ctx, SymId name) {
     }
     if (name == ctx->sym_bool) {
         return CT_TYID_BOOL;
+    }
+    if (name == ctx->sym_str) {
+        return ct_intern_slice(ctx, CT_TYID_U8);
     }
     for (size_t i = 0; i < ctx->type_count; i++) {
         if ((ctx->types[i].kind == CT_TY_STRUCT ||
@@ -784,7 +788,17 @@ static const AstItem *ct_find_trait(const CtCtx *ctx, SymId name) {
     return NULL;
 }
 
-static bool ct_type_implements_trait(const CtCtx *ctx, uint32_t tid,
+static uint32_t ct_resolve_ast_type(CtCtx *ctx, const AstType *ty);
+
+static bool ct_impl_matches_type(CtCtx *ctx, const AstItem *it, uint32_t tid,
+                                 SymId tname) {
+    if (it->target_type != NULL) {
+        return ct_resolve_ast_type(ctx, it->target_type) == tid;
+    }
+    return tname != SYM_INVALID && it->name == tname;
+}
+
+static bool ct_type_implements_trait(CtCtx *ctx, uint32_t tid,
                                      SymId trait_name) {
     const CtType *t = ct_get_type(ctx, tid);
     if (t == NULL) {
@@ -819,21 +833,19 @@ static bool ct_type_implements_trait(const CtCtx *ctx, uint32_t tid,
         tname = ctx->sym_f64;
     } else if (t->kind == CT_TY_BOOL) {
         tname = ctx->sym_bool;
-    } else {
-        return false;
     }
 
     for (size_t i = 0; i < ctx->mod->item_count; i++) {
         const AstItem *it = ctx->mod->items[i];
         if (it->kind == AST_ITEM_IMPL && it->trait_name == trait_name &&
-            it->name == tname) {
+            ct_impl_matches_type(ctx, it, tid, tname)) {
             return true;
         }
     }
     for (size_t i = 0; i < ctx->gen_item_count; i++) {
         const AstItem *it = ctx->gen_items[i];
         if (it->kind == AST_ITEM_IMPL && it->trait_name == trait_name &&
-            it->name == tname) {
+            ct_impl_matches_type(ctx, it, tid, tname)) {
             return true;
         }
     }
@@ -1875,6 +1887,18 @@ static CtVal ct_eval_type_intrinsic(CtCtx *ctx, uint32_t tid, SymId method,
     return ct_err();
 }
 
+static CtVal ct_coerce_comptime_arg(const CtCtx *ctx, const AstParam *param,
+                                    CtVal val) {
+    if (val.kind == CT_UNIT && param != NULL && param->type != NULL) {
+        if (param->type->kind == AST_TYPE_TYPE ||
+            (param->type->kind == AST_TYPE_NAMED &&
+             ct_find_trait(ctx, param->type->as.named.name) != NULL)) {
+            return ct_type_val(CT_TYID_UNIT);
+        }
+    }
+    return val;
+}
+
 static CtVal ct_eval_fn_invocation(CtCtx *ctx, const AstItem *fn,
                                    const CtVal *arg_vals, size_t arg_count,
                                    Span span) {
@@ -1897,6 +1921,19 @@ static CtVal ct_eval_fn_invocation(CtCtx *ctx, const AstItem *fn,
                    "comptime call recursion depth exceeded");
         return ct_err();
     }
+
+    CtVal *norm_args = NULL;
+    if (arg_count > 0) {
+        norm_args = ARENA_NEW_ARRAY(ctx->arena, CtVal, arg_count);
+        if (norm_args == NULL) {
+            return ct_err();
+        }
+        for (size_t i = 0; i < arg_count; i++) {
+            norm_args[i] =
+                ct_coerce_comptime_arg(ctx, &fn->params[i], arg_vals[i]);
+        }
+    }
+    arg_vals = norm_args;
 
     bool is_type_fn = (fn->ret_type != NULL && fn->ret_type->kind == AST_TYPE_TYPE);
     if (is_type_fn) {
@@ -2489,11 +2526,26 @@ static void ct_register_const(CtCtx *ctx, SymId name, CtVal val) {
     ctx->const_count++;
 }
 
+#define CT_MAX_EVAL_DEPTH 512u
+
+static CtVal ct_eval_expr_inner(CtCtx *ctx, const AstExpr *expr);
+
 static CtVal ct_eval_expr(CtCtx *ctx, const AstExpr *expr) {
     if (expr == NULL || !ct_tick(ctx, expr->span)) {
         return ct_err();
     }
+    if (ctx->eval_depth >= CT_MAX_EVAL_DEPTH) {
+        diag_error(ctx->diags, "E0504", expr->span,
+                   "comptime expression nesting depth exceeded");
+        return ct_err();
+    }
+    ctx->eval_depth++;
+    CtVal res = ct_eval_expr_inner(ctx, expr);
+    ctx->eval_depth--;
+    return res;
+}
 
+static CtVal ct_eval_expr_inner(CtCtx *ctx, const AstExpr *expr) {
     switch (expr->kind) {
     case AST_EXPR_UNIT_LIT:
         return ct_unit();
@@ -3854,7 +3906,9 @@ static bool ct_specialize_method_call(CtCtx *ctx, AstExpr *expr,
     for (size_t i = param_start_idx; i < meth->param_count; i++) {
         size_t aidx = i - param_start_idx;
         if (meth->params[i].is_comptime) {
-            CtVal v = ct_eval_expr(ctx, expr->as.call.args[aidx]);
+            CtVal v = ct_coerce_comptime_arg(
+                ctx, &meth->params[i],
+                ct_eval_expr(ctx, expr->as.call.args[aidx]));
             if (!ct_validate_comptime_arg(ctx, &meth->params[i], v,
                                           expr->as.call.args[aidx]->span)) {
                 ok = false;
@@ -4020,7 +4074,9 @@ static AstExpr *expand_expr(CtCtx *ctx, AstExpr *expr) {
                 bool ok = true;
                 for (size_t i = 0; i < fn->param_count; i++) {
                     if (fn->params[i].is_comptime) {
-                        CtVal v = ct_eval_expr(ctx, expr->as.call.args[i]);
+                        CtVal v = ct_coerce_comptime_arg(
+                            ctx, &fn->params[i],
+                            ct_eval_expr(ctx, expr->as.call.args[i]));
                         if (!ct_validate_comptime_arg(
                                 ctx, &fn->params[i], v,
                                 expr->as.call.args[i]->span)) {
@@ -4791,7 +4847,8 @@ AstModule *comptime_eval_module_full(AstModule *ast, Arena *arena,
         }
         if (item->target_type != NULL) {
             AstType *expanded = expand_type(&ctx, item->target_type);
-            if (expanded != NULL && expanded->kind == AST_TYPE_NAMED) {
+            if (expanded != NULL && expanded->kind == AST_TYPE_NAMED &&
+                expanded->as.named.type_arg_count == 0) {
                 item->name = expanded->as.named.name;
                 if (item->target_lifetime_arg_count == 0 &&
                     expanded->as.named.lifetime_arg_count > 0) {
@@ -4803,6 +4860,8 @@ AstModule *comptime_eval_module_full(AstModule *ast, Arena *arena,
                         expanded->as.named.lifetime_arg_count;
                 }
                 item->target_type = NULL;
+            } else if (expanded != NULL) {
+                item->target_type = expanded;
             }
         }
         for (size_t m = 0; m < item->method_count; m++) {
@@ -4850,7 +4909,10 @@ AstModule *comptime_eval_module_full(AstModule *ast, Arena *arena,
             SymId saved_self_sym = ctx.cur_self_sym;
             uint32_t saved_self_tid = ctx.cur_self_type_id;
             ctx.cur_self_sym = item->name;
-            ctx.cur_self_type_id = ct_find_named_type(&ctx, item->name);
+            ctx.cur_self_type_id =
+                item->target_type != NULL
+                    ? ct_resolve_ast_type(&ctx, item->target_type)
+                    : ct_find_named_type(&ctx, item->name);
             for (size_t m = 0; m < item->method_count; m++) {
                 AstItem *meth = item->methods[m];
                 if (!fn_is_comptime_template(meth)) {

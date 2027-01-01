@@ -10,28 +10,16 @@
 
 #include <errno.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static void plat_set_err(char *buf, size_t size, const char *fmt, ...) {
-    if (buf == NULL || size == 0) {
-        return;
+bool ward_plat_win_append_arg(char *dst, size_t cap, size_t *len,
+                              const char *arg) {
+    if (dst == NULL || len == NULL || arg == NULL || cap == 0) {
+        return false;
     }
-    va_list args;
-    va_start(args, fmt);
-    (void)vsnprintf(buf, size, fmt, args);
-    va_end(args);
-}
-
-#ifdef _WIN32
-
-#define WIN32_LEAN_AND_MEAN
-#include <direct.h>
-#include <windows.h>
-
-static bool append_win_arg(char *dst, size_t cap, size_t *len,
-                           const char *arg) {
     bool needs_quote = (arg[0] == '\0');
     for (const char *p = arg; *p != '\0'; p++) {
         if (*p == ' ' || *p == '\t' || *p == '"') {
@@ -59,18 +47,40 @@ static bool append_win_arg(char *dst, size_t cap, size_t *len,
         return false;
     }
     dst[(*len)++] = '"';
-    for (const char *p = arg; *p != '\0'; p++) {
-        if (*p == '"') {
-            if (*len + 2 >= cap) {
+    for (const char *p = arg; *p != '\0';) {
+        size_t bs = 0;
+        while (*p == '\\') {
+            bs++;
+            p++;
+        }
+        if (*p == '\0') {
+            /* Backslashes before closing quote must be doubled. */
+            if (*len + bs * 2 >= cap) {
                 return false;
             }
-            dst[(*len)++] = '\\';
+            for (size_t i = 0; i < bs * 2; i++) {
+                dst[(*len)++] = '\\';
+            }
+            break;
+        } else if (*p == '"') {
+            /* Backslashes before '"' must be doubled, plus one to escape '"'. */
+            if (*len + bs * 2 + 2 >= cap) {
+                return false;
+            }
+            for (size_t i = 0; i < bs * 2 + 1; i++) {
+                dst[(*len)++] = '\\';
+            }
             dst[(*len)++] = '"';
+            p++;
         } else {
-            if (*len + 1 >= cap) {
+            /* Literal backslashes not followed by '"' or end of arg. */
+            if (*len + bs + 1 >= cap) {
                 return false;
             }
-            dst[(*len)++] = *p;
+            for (size_t i = 0; i < bs; i++) {
+                dst[(*len)++] = '\\';
+            }
+            dst[(*len)++] = *p++;
         }
     }
     if (*len + 2 >= cap) {
@@ -79,6 +89,35 @@ static bool append_win_arg(char *dst, size_t cap, size_t *len,
     dst[(*len)++] = '"';
     dst[*len] = '\0';
     return true;
+}
+
+static void plat_set_err(char *buf, size_t size, const char *fmt, ...) {
+    if (buf == NULL || size == 0) {
+        return;
+    }
+    va_list args;
+    va_start(args, fmt);
+    (void)vsnprintf(buf, size, fmt, args);
+    va_end(args);
+}
+
+#ifdef _WIN32
+
+#define WIN32_LEAN_AND_MEAN
+#include <direct.h>
+#include <inttypes.h>
+#include <windows.h>
+
+static bool append_win_arg(char *dst, size_t cap, size_t *len,
+                           const char *arg) {
+    return ward_plat_win_append_arg(dst, cap, len, arg);
+}
+
+static uint64_t win_splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
 }
 
 int ward_plat_run_process(const char *program, char *const *argv,
@@ -297,12 +336,18 @@ int ward_plat_mkdtemp(const char *prefix, char *out_buf, size_t out_size) {
     if (n == 0 || n >= sizeof(tmp_root)) {
         return -1;
     }
-    static unsigned long counter = 0;
+    static uint64_t counter = 0;
     DWORD pid = GetCurrentProcessId();
+    LARGE_INTEGER qpc;
+    qpc.QuadPart = 0;
+    (void)QueryPerformanceCounter(&qpc);
+    uint64_t seed = ((uint64_t)pid << 32) ^ (uint64_t)GetTickCount64() ^
+                    (uint64_t)qpc.QuadPart ^ (uint64_t)(uintptr_t)&seed;
     for (unsigned int attempt = 0; attempt < 256; attempt++) {
         counter++;
-        int written = snprintf(out_buf, out_size, "%s%s%lu_%lu", tmp_root,
-                               prefix, (unsigned long)pid, counter);
+        uint64_t rnd = win_splitmix64(seed ^ counter);
+        int written = snprintf(out_buf, out_size, "%s%s%016" PRIx64, tmp_root,
+                               prefix, rnd);
         if (written < 0 || (size_t)written >= out_size) {
             return -1;
         }

@@ -1,0 +1,390 @@
+#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
+
+#include "test_harness.h"
+#include "ward/platform.h"
+
+#include <errno.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifndef WARD_BIN
+#define WARD_BIN "build/san/bin/ward"
+#endif
+
+static const char *get_ward_bin(void) {
+    const char *env = getenv("WARD_BIN");
+    return (env != NULL && env[0] != '\0') ? env : WARD_BIN;
+}
+
+static int run_ward(const char *const *argv, char *out_buf, size_t out_size,
+                    char *err_buf, size_t err_size) {
+    int out_pipe[2];
+    int err_pipe[2];
+    if (pipe(out_pipe) != 0) {
+        return -1;
+    }
+    if (pipe(err_pipe) != 0) {
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        return -1;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        (void)dup2(out_pipe[1], STDOUT_FILENO);
+        (void)dup2(err_pipe[1], STDERR_FILENO);
+        close(out_pipe[1]);
+        close(err_pipe[1]);
+        setenv("WARD_CC_FLAGS",
+               "-fsanitize=address,undefined -fno-sanitize-recover=all", 1);
+        execv(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+
+    if (out_buf != NULL && out_size > 0) {
+        size_t used = 0;
+        out_buf[0] = '\0';
+        char tmp[256];
+        for (;;) {
+            ssize_t n = read(out_pipe[0], tmp, sizeof(tmp));
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (n == 0) {
+                break;
+            }
+            if (used + 1 < out_size) {
+                size_t avail = out_size - 1 - used;
+                size_t copy = (size_t)n < avail ? (size_t)n : avail;
+                memcpy(out_buf + used, tmp, copy);
+                used += copy;
+                out_buf[used] = '\0';
+            }
+        }
+    }
+    close(out_pipe[0]);
+
+    if (err_buf != NULL && err_size > 0) {
+        size_t used = 0;
+        err_buf[0] = '\0';
+        char tmp[256];
+        for (;;) {
+            ssize_t n = read(err_pipe[0], tmp, sizeof(tmp));
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (n == 0) {
+                break;
+            }
+            if (used + 1 < err_size) {
+                size_t avail = err_size - 1 - used;
+                size_t copy = (size_t)n < avail ? (size_t)n : avail;
+                memcpy(err_buf + used, tmp, copy);
+                used += copy;
+                err_buf[used] = '\0';
+            }
+        }
+    }
+    close(err_pipe[0]);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            return -1;
+        }
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int run_wd_src(const char *src, bool check_only, char *out,
+                      size_t out_sz, char *err, size_t err_sz) {
+    char dir_tmpl[] = "/tmp/ward_stdc_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    if (dir == NULL) {
+        return -1;
+    }
+    char path[256];
+    (void)snprintf(path, sizeof(path), "%s/main.wd", dir);
+    FILE *f = fopen(path, "wb");
+    if (f == NULL) {
+        (void)ward_plat_rm_rf(dir);
+        return -1;
+    }
+    (void)fwrite(src, 1, strlen(src), f);
+    fclose(f);
+
+    const char *ward = get_ward_bin();
+    const char *argv[] = {ward, check_only ? "check" : "run", path, NULL};
+    int rc = run_ward(argv, out, out_sz, err, err_sz);
+    (void)ward_plat_rm_rf(dir);
+    return rc;
+}
+
+/* 1. Non-receiver `Self` in trait method signatures (`Eq`, `Clone`, bounded
+ * `comptime T: Eq`, and non-object-safe `&dyn Eq` rejection). */
+TEST(test_e2e_trait_non_receiver_self_and_object_safety) {
+    char out[512];
+    char err[2048];
+
+    const char *src =
+        "pub trait Eq {\n"
+        "    fn eq(self: &Self, other: &Self) -> bool;\n"
+        "}\n"
+        "pub trait Clone {\n"
+        "    fn clone(self: &Self) -> Self;\n"
+        "}\n"
+        "struct Num {\n"
+        "    v: i32,\n"
+        "}\n"
+        "impl Eq for Num {\n"
+        "    fn eq(self: &Self, other: &Self) -> bool {\n"
+        "        return self.v == other.v;\n"
+        "    }\n"
+        "}\n"
+        "impl Clone for Num {\n"
+        "    fn clone(self: &Self) -> Self {\n"
+        "        return Num { v: self.v };\n"
+        "    }\n"
+        "}\n"
+        "fn are_equal(comptime T: Eq, a: &T, b: &T) -> bool {\n"
+        "    return a.eq(b);\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    let a: Num = Num { v: 21 };\n"
+        "    let b: Num = a.clone();\n"
+        "    if a.eq(&b) && are_equal(Num, &a, &b) {\n"
+        "        return a.v + b.v;\n"
+        "    }\n"
+        "    return 1;\n"
+        "}\n";
+
+    int rc = run_wd_src(src, false, out, sizeof(out), err, sizeof(err));
+    if (rc != 42) {
+        fprintf(stderr, "non-receiver Self failed (rc=%d):\n%s\n", rc, err);
+    }
+    ASSERT_EQ_INT(rc, 42);
+    ASSERT_STREQ(err, "");
+
+    /* Non-object-safe trait (`Eq`) must be rejected when used as `&dyn Eq` */
+    const char *bad_dyn =
+        "pub trait Eq {\n"
+        "    fn eq(self: &Self, other: &Self) -> bool;\n"
+        "}\n"
+        "fn take(x: &dyn Eq) -> bool {\n"
+        "    return false;\n"
+        "}\n"
+        "fn main() -> i32 { return 0; }\n";
+    int bad_rc =
+        run_wd_src(bad_dyn, true, out, sizeof(out), err, sizeof(err));
+    ASSERT_NE(bad_rc, 0);
+    ASSERT_STR_CONTAINS(err, "E0304");
+}
+
+/* 2. Direct trait method calls on primitive receivers (`x.hash()`, `(&x).hash()`,
+ * `(7).hash()`, `a.eq(&b)` on primitives). */
+TEST(test_e2e_primitive_trait_method_calls) {
+    char out[512];
+    char err[2048];
+
+    const char *src =
+        "pub trait Hash {\n"
+        "    fn hash(self: &Self) -> u64;\n"
+        "}\n"
+        "pub trait Eq {\n"
+        "    fn eq(self: &Self, other: &Self) -> bool;\n"
+        "}\n"
+        "impl Hash for i32 {\n"
+        "    fn hash(self: &Self) -> u64 {\n"
+        "        return *self as u64;\n"
+        "    }\n"
+        "}\n"
+        "impl Eq for i32 {\n"
+        "    fn eq(self: &Self, other: &Self) -> bool {\n"
+        "        return *self == *other;\n"
+        "    }\n"
+        "}\n"
+        "impl Hash for bool {\n"
+        "    fn hash(self: &Self) -> u64 {\n"
+        "        if *self { return 1; }\n"
+        "        return 0;\n"
+        "    }\n"
+        "}\n"
+        "fn hash_dyn(v: &dyn Hash) -> u64 {\n"
+        "    return v.hash();\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    let x: i32 = 20;\n"
+        "    let y: i32 = 20;\n"
+        "    let r: &i32 = &x;\n"
+        "    let flag: bool = true;\n"
+        "    let h1: u64 = x.hash();\n"
+        "    let h2: u64 = r.hash();\n"
+        "    let h3: u64 = hash_dyn(&x);\n"
+        "    let h4: u64 = flag.hash();\n"
+        "    let h5: u64 = (1 as i32).hash();\n"
+        "    if x.eq(&y) && h1 == 20 && h2 == 20 && h3 == 20 {\n"
+        "        return (h1 + h2 + h4 + h5) as i32;\n" /* 20 + 20 + 1 + 1 = 42 */
+        "    }\n"
+        "    return 1;\n"
+        "}\n";
+
+    int rc = run_wd_src(src, false, out, sizeof(out), err, sizeof(err));
+    if (rc != 42) {
+        fprintf(stderr, "primitive trait methods failed (rc=%d):\n%s\n", rc,
+                err);
+    }
+    ASSERT_EQ_INT(rc, 42);
+    ASSERT_STREQ(err, "");
+}
+
+/* 3. `impl Trait for &str` (direct call, `&dyn Trait`, bounded `comptime`,
+ * and `T.implements(Trait)`). */
+TEST(test_e2e_impl_trait_for_ref_str_and_unit) {
+    char out[512];
+    char err[2048];
+
+    const char *src =
+        "pub trait Len {\n"
+        "    fn byte_len(self: &Self) -> usize;\n"
+        "}\n"
+        "impl Len for &str {\n"
+        "    fn byte_len(self: &Self) -> usize {\n"
+        "        return (*self).len();\n"
+        "    }\n"
+        "}\n"
+        "impl Len for () {\n"
+        "    fn byte_len(self: &Self) -> usize {\n"
+        "        return 0;\n"
+        "    }\n"
+        "}\n"
+        "fn dyn_len(v: &dyn Len) -> usize {\n"
+        "    return v.byte_len();\n"
+        "}\n"
+        "fn generic_len(comptime T: Len, v: &T) -> usize {\n"
+        "    comptime assert(T.implements(Len), \"must impl Len\");\n"
+        "    return v.byte_len();\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    let s: &str = \"hello!\";\n" /* len 6 */
+        "    let u: () = ();\n"
+        "    let a: usize = s.byte_len();\n"
+        "    let b: usize = dyn_len(&s);\n"
+        "    let c: usize = generic_len(&str, &s);\n"
+        "    let d: usize = u.byte_len();\n"
+        "    let e: usize = generic_len((), &u);\n"
+        "    if a == 6 && b == 6 && c == 6 && d == 0 && e == 0 {\n"
+        "        return (a * 7) as i32;\n" /* 42 */
+        "    }\n"
+        "    return 1;\n"
+        "}\n";
+
+    int rc = run_wd_src(src, false, out, sizeof(out), err, sizeof(err));
+    if (rc != 42) {
+        fprintf(stderr, "impl Trait for &str failed (rc=%d):\n%s\n", rc, err);
+    }
+    ASSERT_EQ_INT(rc, 42);
+    ASSERT_STREQ(err, "");
+}
+
+/* 4. Literal `()` as a `comptime T: type` argument (including memoization with
+ * `type Unit = ()` and type-generating functions). */
+TEST(test_e2e_comptime_unit_type_arg) {
+    char out[512];
+    char err[2048];
+
+    const char *src =
+        "type Unit = ();\n"
+        "fn size_of(comptime T: type) -> usize {\n"
+        "    return T.size() as usize;\n"
+        "}\n"
+        "fn Box(comptime T: type) -> type {\n"
+        "    return struct { val: T, tag: i32 };\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    comptime assert(Box(()) == Box(Unit), \"() and Unit memoize identically\");\n"
+        "    let s: usize = size_of(());\n"
+        "    let UnitBox = Box(());\n"
+        "    let b: Box(()) = UnitBox { val: (), tag: 42 };\n"
+        "    if s == 0 {\n"
+        "        return b.tag;\n"
+        "    }\n"
+        "    return 1;\n"
+        "}\n";
+
+    int rc = run_wd_src(src, false, out, sizeof(out), err, sizeof(err));
+    if (rc != 42) {
+        fprintf(stderr, "comptime () type arg failed (rc=%d):\n%s\n", rc, err);
+    }
+    ASSERT_EQ_INT(rc, 42);
+    ASSERT_STREQ(err, "");
+}
+
+/* 5. Inherent & trait `impl` on concrete built-in `Option<T>` and `Result<T, E>`. */
+TEST(test_e2e_impl_on_concrete_option_and_result) {
+    char out[512];
+    char err[2048];
+
+    const char *src =
+        "impl Option<i32> {\n"
+        "    fn unwrap_or(self: &Self, fallback: i32) -> i32 {\n"
+        "        match *self {\n"
+        "            Some(v) => v,\n"
+        "            None => fallback,\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "impl Result<i32, i32> {\n"
+        "    fn ok_or_zero(self: &Self) -> i32 {\n"
+        "        match *self {\n"
+        "            Ok(v) => v,\n"
+        "            Err(_) => 0,\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    let o1: Option<i32> = Some(30);\n"
+        "    let o2: Option<i32> = None;\n"
+        "    let r1: Result<i32, i32> = Ok(10);\n"
+        "    let r2: Result<i32, i32> = Err(99);\n"
+        "    return o1.unwrap_or(0) + o2.unwrap_or(2) + r1.ok_or_zero() + r2.ok_or_zero();\n"
+        "}\n"; /* 30 + 2 + 10 + 0 = 42 */
+
+    int rc = run_wd_src(src, false, out, sizeof(out), err, sizeof(err));
+    if (rc != 42) {
+        fprintf(stderr, "impl Option/Result failed (rc=%d):\n%s\n", rc, err);
+    }
+    ASSERT_EQ_INT(rc, 42);
+    ASSERT_STREQ(err, "");
+}
+
+int main(void) {
+    RUN_TEST(test_e2e_trait_non_receiver_self_and_object_safety);
+    RUN_TEST(test_e2e_primitive_trait_method_calls);
+    RUN_TEST(test_e2e_impl_trait_for_ref_str_and_unit);
+    RUN_TEST(test_e2e_comptime_unit_type_arg);
+    RUN_TEST(test_e2e_impl_on_concrete_option_and_result);
+    return TEST_REPORT("stdlib_compat_e2e");
+}

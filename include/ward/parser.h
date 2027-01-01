@@ -16,6 +16,8 @@ typedef struct Parser {
     DiagBag *diags;
     FileId file_id;
     bool allow_struct_lit;
+    uint32_t depth;
+    bool depth_exceeded;
 } Parser;
 
 void parser_init(Parser *parser, FileId file_id, const SourceMap *sm,

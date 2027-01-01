@@ -227,6 +227,9 @@ static void emit_type_mangled(CWriter *w, TypeId id) {
     case TY_FN_PTR:
         cw_printf(w, "fn_%" PRIu32, id);
         break;
+    case TY_SELF_PARAM:
+        cw_puts(w, "self");
+        break;
     }
 }
 
@@ -382,6 +385,7 @@ static void emit_c_type(CWriter *w, TypeId id, bool is_return) {
         break;
     case TY_SLICE:
     case TY_DYN:
+    case TY_SELF_PARAM:
         cw_puts(w, "void");
         break;
     case TY_FN_PTR:
@@ -452,6 +456,9 @@ static void emit_c_zero_init(CWriter *w, TypeId id) {
         break;
     case TY_FN_PTR:
         cw_puts(w, "NULL");
+        break;
+    case TY_SELF_PARAM:
+        cw_puts(w, "0");
         break;
     }
 }
@@ -798,6 +805,9 @@ static void emit_all_trait_fat_ptr_types(CWriter *w) {
     }
     for (size_t i = 0; i < sema->trait_count; i++) {
         const SemaTrait *tr = &sema->traits[i];
+        if (!tr->is_object_safe) {
+            continue;
+        }
         const char *tname = interner_cstr(w->mir->interner, tr->name);
         cw_printf(w, "typedef struct ward_VTable_%s ward_VTable_%s;\n", tname,
                   tname);
@@ -820,6 +830,9 @@ static void emit_all_trait_vtable_types(CWriter *w) {
     }
     for (size_t i = 0; i < sema->trait_count; i++) {
         const SemaTrait *tr = &sema->traits[i];
+        if (!tr->is_object_safe) {
+            continue;
+        }
         const char *tname = interner_cstr(w->mir->interner, tr->name);
         cw_printf(w, "struct ward_VTable_%s {\n", tname);
         cw_puts(w, "    size_t size;\n");
@@ -957,12 +970,17 @@ static void emit_used_vtable_instances(CWriter *w) {
                   tname);
         emit_vtable_target_mangle(w, impl->target_type);
         cw_puts(w, " = {\n");
-        cw_puts(w, "    .size = sizeof(");
-        emit_c_type(w, impl->target_type, false);
-        cw_puts(w, "),\n");
-        cw_puts(w, "    .align = _Alignof(");
-        emit_c_type(w, impl->target_type, false);
-        cw_puts(w, "),\n");
+        if (sema_type_is_zst(sema, impl->target_type)) {
+            cw_puts(w, "    .size = 0,\n");
+            cw_puts(w, "    .align = 1,\n");
+        } else {
+            cw_puts(w, "    .size = sizeof(");
+            emit_c_type(w, impl->target_type, false);
+            cw_puts(w, "),\n");
+            cw_puts(w, "    .align = _Alignof(");
+            emit_c_type(w, impl->target_type, false);
+            cw_puts(w, "),\n");
+        }
         cw_printf(w, "    .drop_in_place = ward_vtable_drop_%s__", tname);
         emit_vtable_target_mangle(w, impl->target_type);
         cw_puts(w, ",\n");

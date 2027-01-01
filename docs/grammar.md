@@ -95,7 +95,7 @@ TypeList           ::= Type ( "," Type )* ","?
 TraitDecl          ::= "pub"? "trait" IDENT "{" TraitMethodSig* "}"
 TraitMethodSig     ::= "fn" IDENT LifetimeParams? "(" ParamList? ")" ( "->" Type )? ";"
 
-ImplBlock          ::= "impl" LifetimeParams? ( QualIdent "for" )? QualIdent ( "(" ArgList? ")" )? LifetimeParams? "{" FnDecl* "}"
+ImplBlock          ::= "impl" LifetimeParams? ( QualIdent "for" )? Type "{" FnDecl* "}"
 
 LifetimeParams     ::= "<" ( LIFETIME ( "," LIFETIME )* ","? )? ">"
 GenericArgList     ::= GenericArg ( "," GenericArg )* ","?
@@ -219,6 +219,6 @@ FieldInit     ::= IDENT ":" Expr
 | `E0102` | Lexer | Unterminated string literal |
 | `E0103` | Lexer | Invalid escape sequence in string literal |
 | `E0104` | Lexer | Integer literal overflow |
-| `E0201` | Parser | Unexpected token / syntax error |
+| `E0201` | Parser | Unexpected token, syntax error, or maximum nesting depth exceeded (256) |
 | `E0202` | Parser | Expected type expression or malformed pointer/reference/array type |
 | `E0203` | Parser | Unsupported `extern` ABI (only `"C"` is supported) |

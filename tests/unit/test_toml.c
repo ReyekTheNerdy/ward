@@ -331,6 +331,88 @@ TEST(test_manifest_workspace_validation_errors) {
     }
 }
 
+TEST(test_manifest_ward02_scroll_name_validation) {
+    /* Valid package names (letters, digits, underscore, interior hyphen) */
+    const char *valid[] = {"app", "ward-std", "my_scroll_2", "a", "_internal"};
+    for (size_t i = 0; i < sizeof(valid) / sizeof(valid[0]); i++) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "[scroll]\nname = \"%s\"\n", valid[i]);
+        TomlFixture fx;
+        fx_init(&fx, buf);
+        ScrollManifest *m = scroll_manifest_parse(fx.fid, &fx.sm, "/work/app",
+                                                  &fx.arena, &fx.diags);
+        ASSERT_NOT_NULL(m);
+        ASSERT_FALSE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(m->name, valid[i]);
+        fx_free(&fx);
+    }
+
+    /* Invalid / traversal package names must be rejected with E0602 */
+    const char *invalid[] = {
+        "../../../victim/pwned",
+        "../escape",
+        "sub/dir",
+        "sub\\\\dir",
+        "..",
+        ".",
+        "-leading-dash",
+        "has space",
+        "C:drive",
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "[scroll]\nname = \"%s\"\n", invalid[i]);
+        TomlFixture fx;
+        fx_init(&fx, buf);
+        ScrollManifest *m = scroll_manifest_parse(fx.fid, &fx.sm, "/work/app",
+                                                  &fx.arena, &fx.diags);
+        ASSERT_NULL(m);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0602");
+        fx_free(&fx);
+    }
+}
+
+TEST(test_manifest_ward03_workspace_member_path_validation) {
+    /* Reject parent traversal and absolute paths in [workspace] members */
+    const char *invalid[] = {
+        "../outside",
+        "..",
+        "sub/../../outside",
+        "/abs/path",
+        "\\\\unc\\\\share",
+        "sub\\\\..\\\\outside",
+        "C:/outside",
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        char buf[160];
+        snprintf(buf, sizeof(buf), "[workspace]\nmembers = [\"%s\"]\n",
+                 invalid[i]);
+        TomlFixture fx;
+        fx_init(&fx, buf);
+        ScrollManifest *m = scroll_manifest_parse(fx.fid, &fx.sm, "/work/ws",
+                                                  &fx.arena, &fx.diags);
+        ASSERT_NULL(m);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0602");
+        fx_free(&fx);
+    }
+
+    /* Relative in-workspace paths including `./a` and nested `a/b` stay valid */
+    {
+        TomlFixture fx;
+        fx_init(&fx,
+                "[workspace]\n"
+                "members = [\"./a\", \"libs/math\", \"sub..name\"]\n");
+        ScrollManifest *m = scroll_manifest_parse(fx.fid, &fx.sm, "/work/ws",
+                                                  &fx.arena, &fx.diags);
+        ASSERT_NOT_NULL(m);
+        ASSERT_FALSE(diag_has_errors(&fx.diags));
+        ASSERT_EQ_SIZE(m->workspace_member_count, 3);
+        fx_free(&fx);
+    }
+}
+
 TEST(test_comptime_config_feature_switching) {
     const char *src =
         "fn compute() -> i32 {\n"
@@ -420,6 +502,8 @@ int main(void) {
     RUN_TEST(test_manifest_virtual_workspace);
     RUN_TEST(test_manifest_hybrid_scroll_and_workspace);
     RUN_TEST(test_manifest_workspace_validation_errors);
+    RUN_TEST(test_manifest_ward02_scroll_name_validation);
+    RUN_TEST(test_manifest_ward03_workspace_member_path_validation);
     RUN_TEST(test_comptime_config_feature_switching);
     return TEST_REPORT("toml");
 }

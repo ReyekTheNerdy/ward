@@ -250,12 +250,23 @@ void diag_bag_init(DiagBag *bag, Arena *arena) {
     bag->count = 0;
     bag->cap = 0;
     bag->error_count = 0;
+    bag->suppressed_count = 0;
 }
 
 void diag_emit_v(DiagBag *bag, DiagLevel level, const char *code, Span span,
                  const char *fmt, va_list args) {
     if (bag == NULL || bag->arena == NULL || fmt == NULL ||
         bag->count == UINT32_MAX) {
+        return;
+    }
+
+    if (bag->count >= DIAG_MAX_ITEMS) {
+        if (level == DIAG_ERROR && bag->error_count < UINT32_MAX) {
+            bag->error_count++;
+        }
+        if (bag->suppressed_count < UINT32_MAX) {
+            bag->suppressed_count++;
+        }
         return;
     }
 
@@ -374,26 +385,59 @@ static void diag_format_into(const SourceMap *sm, const Diagnostic *diag,
         bw_repeat(bw, ' ', gutter);
         bw_puts(bw, " |\n");
 
+        size_t col0 = (size_t)(loc.col - 1);
+        size_t win_start = 0;
+        size_t win_end = line_len;
+        bool trunc_left = false;
+        bool trunc_right = false;
+        if (line_len > DIAG_MAX_LINE_DISPLAY) {
+            size_t focus = col0 < line_len ? col0 : line_len;
+            win_start = focus > 40 ? focus - 40 : 0;
+            win_end = win_start + DIAG_MAX_LINE_DISPLAY;
+            if (win_end > line_len) {
+                win_end = line_len;
+                win_start = win_end > DIAG_MAX_LINE_DISPLAY
+                                ? win_end - DIAG_MAX_LINE_DISPLAY
+                                : 0;
+            }
+            trunc_left = (win_start > 0);
+            trunc_right = (win_end < line_len);
+        }
+
         bw_printf(bw, "%u | ", loc.line);
-        if (line_ptr != NULL && line_len > 0) {
-            bw_putn(bw, line_ptr, line_len);
+        if (trunc_left) {
+            bw_puts(bw, "...");
+        }
+        if (line_ptr != NULL && win_end > win_start) {
+            bw_putn(bw, line_ptr + win_start, win_end - win_start);
+        }
+        if (trunc_right) {
+            bw_puts(bw, "...");
         }
         bw_putc(bw, '\n');
 
         bw_repeat(bw, ' ', gutter);
         bw_puts(bw, " | ");
 
-        size_t col0 = (size_t)(loc.col - 1);
-        for (size_t i = 0; i < col0; i++) {
-            char pad = (line_ptr != NULL && i < line_len && line_ptr[i] == '\t')
+        if (trunc_left) {
+            bw_puts(bw, "   ");
+        }
+        size_t vis_col0 = col0 >= win_start ? col0 - win_start : 0;
+        if (vis_col0 > win_end - win_start) {
+            vis_col0 = win_end - win_start;
+        }
+        for (size_t i = 0; i < vis_col0; i++) {
+            size_t src_i = win_start + i;
+            char pad = (line_ptr != NULL && src_i < line_len &&
+                        line_ptr[src_i] == '\t')
                            ? '\t'
                            : ' ';
             bw_putc(bw, pad);
         }
 
         size_t caret_len = diag->span.len == 0 ? 1 : (size_t)diag->span.len;
-        if (col0 < line_len) {
-            size_t avail_on_line = line_len - col0;
+        if (col0 < win_end) {
+            size_t avail_on_line = win_end - col0;
             if (caret_len > avail_on_line) {
                 caret_len = avail_on_line;
             }
@@ -425,6 +469,10 @@ size_t diag_format_all(const SourceMap *sm, const DiagBag *bag, char *buf,
     if (bag != NULL) {
         for (uint32_t i = 0; i < bag->count; i++) {
             diag_format_into(sm, &bag->items[i], &bw);
+        }
+        if (bag->suppressed_count > 0) {
+            bw_printf(&bw, "note: %u additional diagnostic(s) suppressed\n",
+                      bag->suppressed_count);
         }
     }
     bw_finish(&bw);

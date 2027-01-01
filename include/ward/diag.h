@@ -52,12 +52,16 @@ typedef struct Diagnostic {
     const char *message;
 } Diagnostic;
 
+#define DIAG_MAX_ITEMS 100u
+#define DIAG_MAX_LINE_DISPLAY 160u
+
 typedef struct DiagBag {
     Arena *arena;
     Diagnostic *items;
     uint32_t count;
     uint32_t cap;
     uint32_t error_count;
+    uint32_t suppressed_count;
 } DiagBag;
 
 static inline Span span_make(FileId file_id, uint32_t offset, uint32_t len) {

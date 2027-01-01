@@ -73,8 +73,10 @@ typedef struct SemaCtx {
     const SymId *cur_outer_lifetimes;
     size_t cur_outer_lifetime_count;
     bool in_struct_def;
+    bool in_trait_def;
     uint32_t loop_depth;
     uint32_t unsafe_depth;
+    uint32_t walk_depth;
     uint32_t cur_mod_id;
     SemaFn *cur_fn;
     Scope *cur_scope;
@@ -194,6 +196,39 @@ static void scan_ast_type_lifetimes(const SemaCtx *ctx, const AstType *ty,
     }
 }
 
+static void scan_mut_ref_inner_lifetimes(const SemaCtx *ctx, const AstType *ty,
+                                         LtScan *out) {
+    if (ty == NULL) {
+        return;
+    }
+    if (ty->kind == AST_TYPE_REF) {
+        if (ty->as.ref.is_mut) {
+            scan_ast_type_lifetimes(ctx, ty->as.ref.inner, out);
+        }
+        return;
+    }
+    if (ty->kind == AST_TYPE_NAMED) {
+        SymId name = ty->as.named.name;
+        if (name == ctx->sym_option || name == ctx->sym_result) {
+            for (size_t i = 0; i < ty->as.named.type_arg_count; i++) {
+                scan_mut_ref_inner_lifetimes(ctx, ty->as.named.type_args[i],
+                                             out);
+            }
+            return;
+        }
+        scan_ast_type_lifetimes(ctx, ty, out);
+        return;
+    }
+    if (ty->kind == AST_TYPE_ARRAY) {
+        scan_mut_ref_inner_lifetimes(ctx, ty->as.array.elem, out);
+        return;
+    }
+    if (ty->kind == AST_TYPE_SLICE) {
+        scan_mut_ref_inner_lifetimes(ctx, ty->as.slice_elem, out);
+        return;
+    }
+}
+
 static void check_fn_lifetime_elision(SemaCtx *ctx, SemaFn *fn) {
     if (fn->is_extern || fn->ast == NULL) {
         return;
@@ -201,6 +236,55 @@ static void check_fn_lifetime_elision(SemaCtx *ctx, SemaFn *fn) {
     if (fn->param_count > 0) {
         fn->param_can_return =
             ARENA_NEW_ARRAY(ctx->arena, bool, fn->param_count);
+        fn->param_can_write_to = ARENA_NEW_ARRAY(
+            ctx->arena, bool, fn->param_count * fn->param_count);
+        fn->param_is_static_ref =
+            ARENA_NEW_ARRAY(ctx->arena, bool, fn->param_count);
+
+        LtScan *param_scans =
+            ARENA_NEW_ARRAY(ctx->arena, LtScan, fn->param_count);
+        for (size_t p = 0; p < fn->param_count; p++) {
+            memset(&param_scans[p], 0, sizeof(LtScan));
+            scan_ast_type_lifetimes(ctx, fn->ast->params[p].type,
+                                    &param_scans[p]);
+            if (param_scans[p].has_ref && !param_scans[p].has_elided &&
+                param_scans[p].explicit_count > 0) {
+                bool all_static = true;
+                for (size_t k = 0; k < param_scans[p].explicit_count; k++) {
+                    if (param_scans[p].explicit_lts[k] != ctx->sym_lt_static) {
+                        all_static = false;
+                        break;
+                    }
+                }
+                fn->param_is_static_ref[p] = all_static;
+            }
+        }
+
+        for (size_t dst = 0; dst < fn->param_count; dst++) {
+            LtScan dst_inner;
+            memset(&dst_inner, 0, sizeof(dst_inner));
+            scan_mut_ref_inner_lifetimes(ctx, fn->ast->params[dst].type,
+                                         &dst_inner);
+            for (size_t src = 0; src < fn->param_count; src++) {
+                bool ok = false;
+                if (dst == src || fn->param_is_static_ref[src]) {
+                    ok = true;
+                } else if (dst_inner.has_ref && param_scans[src].has_ref) {
+                    for (size_t i = 0;
+                         i < dst_inner.explicit_count && !ok; i++) {
+                        for (size_t j = 0; j < param_scans[src].explicit_count;
+                             j++) {
+                            if (dst_inner.explicit_lts[i] ==
+                                param_scans[src].explicit_lts[j]) {
+                                ok = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                fn->param_can_write_to[dst * fn->param_count + src] = ok;
+            }
+        }
     }
 
     LtScan ret_scan;
@@ -246,6 +330,10 @@ static void check_fn_lifetime_elision(SemaCtx *ctx, SemaFn *fn) {
 
     /* Explicit return lifetime(s): match against input parameter lifetimes */
     for (size_t p = 0; p < fn->param_count; p++) {
+        if (fn->param_is_static_ref != NULL && fn->param_is_static_ref[p]) {
+            fn->param_can_return[p] = true;
+            continue;
+        }
         LtScan ps;
         memset(&ps, 0, sizeof(ps));
         scan_ast_type_lifetimes(ctx, fn->ast->params[p].type, &ps);
@@ -644,6 +732,9 @@ static void init_builtin_types(SemaModule *m) {
 
     t.kind = TY_F64;
     (void)add_type(m, t); /* 18: TYPE_F64 */
+
+    t.kind = TY_SELF_PARAM;
+    (void)add_type(m, t); /* 19: TYPE_SELF_PLACEHOLDER */
 }
 
 static TypeId intern_fn_ptr_type(SemaModule *m, bool is_unsafe,
@@ -912,9 +1003,171 @@ const char *sema_type_name(const SemaModule *sema, TypeId id, char *buf,
                                   : "<trait>");
         return buf;
     }
+    case TY_SELF_PARAM:
+        (void)snprintf(buf, buf_size, "Self");
+        return buf;
     }
     (void)snprintf(buf, buf_size, "<unknown>");
     return buf;
+}
+
+static bool type_contains_self_placeholder(const SemaModule *sema, TypeId id,
+                                           int depth) {
+    if (depth > 32) {
+        return false;
+    }
+    const Type *t = sema_get_type(sema, id);
+    if (t == NULL) {
+        return false;
+    }
+    switch (t->kind) {
+    case TY_SELF_PARAM:
+        return true;
+    case TY_PTR:
+        return type_contains_self_placeholder(sema, t->ptr_pointee, depth + 1);
+    case TY_REF:
+        return type_contains_self_placeholder(sema, t->ref_inner, depth + 1);
+    case TY_OPTION:
+        return type_contains_self_placeholder(sema, t->opt_inner, depth + 1);
+    case TY_RESULT:
+        return type_contains_self_placeholder(sema, t->res_ok, depth + 1) ||
+               type_contains_self_placeholder(sema, t->res_err, depth + 1);
+    case TY_ARRAY:
+        return type_contains_self_placeholder(sema, t->array_elem, depth + 1);
+    case TY_SLICE:
+        return type_contains_self_placeholder(sema, t->slice_elem, depth + 1);
+    case TY_FN_PTR:
+        if (type_contains_self_placeholder(sema, t->fn_ret, depth + 1)) {
+            return true;
+        }
+        for (size_t i = 0; i < t->fn_param_count; i++) {
+            if (type_contains_self_placeholder(sema, t->fn_params[i],
+                                               depth + 1)) {
+                return true;
+            }
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
+static const char *sema_type_mangle(const SemaModule *sema, TypeId id,
+                                    char *buf, size_t buf_size) {
+    const Type *t = sema_get_type(sema, id);
+    if (t == NULL) {
+        (void)snprintf(buf, buf_size, "err");
+        return buf;
+    }
+    switch (t->kind) {
+    case TY_UNIT:
+        (void)snprintf(buf, buf_size, "unit");
+        return buf;
+    case TY_BOOL:
+        (void)snprintf(buf, buf_size, "bool");
+        return buf;
+    case TY_I8:
+        (void)snprintf(buf, buf_size, "i8");
+        return buf;
+    case TY_I16:
+        (void)snprintf(buf, buf_size, "i16");
+        return buf;
+    case TY_I32:
+        (void)snprintf(buf, buf_size, "i32");
+        return buf;
+    case TY_I64:
+        (void)snprintf(buf, buf_size, "i64");
+        return buf;
+    case TY_ISIZE:
+        (void)snprintf(buf, buf_size, "isize");
+        return buf;
+    case TY_U8:
+        (void)snprintf(buf, buf_size, "u8");
+        return buf;
+    case TY_U16:
+        (void)snprintf(buf, buf_size, "u16");
+        return buf;
+    case TY_U32:
+        (void)snprintf(buf, buf_size, "u32");
+        return buf;
+    case TY_U64:
+        (void)snprintf(buf, buf_size, "u64");
+        return buf;
+    case TY_USIZE:
+        (void)snprintf(buf, buf_size, "usize");
+        return buf;
+    case TY_F32:
+        (void)snprintf(buf, buf_size, "f32");
+        return buf;
+    case TY_F64:
+        (void)snprintf(buf, buf_size, "f64");
+        return buf;
+    case TY_STRUCT: {
+        const SemaStruct *s = sema_get_struct(sema, t->def_id);
+        (void)snprintf(buf, buf_size, "%s",
+                       s != NULL ? interner_cstr(sema->interner, s->name)
+                                 : "struct");
+        return buf;
+    }
+    case TY_ENUM: {
+        const SemaEnum *e = sema_get_enum(sema, t->def_id);
+        (void)snprintf(buf, buf_size, "%s",
+                       e != NULL ? interner_cstr(sema->interner, e->name)
+                                 : "enum");
+        return buf;
+    }
+    case TY_PTR: {
+        char inner[64];
+        sema_type_mangle(sema, t->ptr_pointee, inner, sizeof(inner));
+        (void)snprintf(buf, buf_size, "ptr_%s_%s",
+                       t->ptr_is_mut ? "mut" : "const", inner);
+        return buf;
+    }
+    case TY_REF: {
+        if (id == TYPE_STR_REF) {
+            (void)snprintf(buf, buf_size, "ref_str");
+            return buf;
+        }
+        char inner[64];
+        sema_type_mangle(sema, t->ref_inner, inner, sizeof(inner));
+        (void)snprintf(buf, buf_size, "%s_%s",
+                       t->ref_is_mut ? "mut" : "ref", inner);
+        return buf;
+    }
+    case TY_SLICE: {
+        char elem[64];
+        sema_type_mangle(sema, t->slice_elem, elem, sizeof(elem));
+        (void)snprintf(buf, buf_size, "slice_%s", elem);
+        return buf;
+    }
+    case TY_ARRAY: {
+        char elem[64];
+        sema_type_mangle(sema, t->array_elem, elem, sizeof(elem));
+        (void)snprintf(buf, buf_size, "arr_%llu_%s",
+                       (unsigned long long)t->array_len, elem);
+        return buf;
+    }
+    case TY_OPTION: {
+        char inner[64];
+        sema_type_mangle(sema, t->opt_inner, inner, sizeof(inner));
+        (void)snprintf(buf, buf_size, "opt_%s", inner);
+        return buf;
+    }
+    case TY_RESULT: {
+        char okb[48];
+        char errb[48];
+        sema_type_mangle(sema, t->res_ok, okb, sizeof(okb));
+        sema_type_mangle(sema, t->res_err, errb, sizeof(errb));
+        (void)snprintf(buf, buf_size, "res_%s_%s", okb, errb);
+        return buf;
+    }
+    case TY_FN_PTR:
+        (void)snprintf(buf, buf_size, "fn_%u", id);
+        return buf;
+    default:
+        (void)snprintf(buf, buf_size, "ty_%u", id);
+        return buf;
+    }
 }
 
 static bool is_int_type(TypeId id) {
@@ -1190,6 +1443,9 @@ static TypeId resolve_ast_type(SemaCtx *ctx, const AstType *ty) {
             return TYPE_ERROR;
         }
         if (name == ctx->sym_self_type) {
+            if (ctx->in_trait_def) {
+                return TYPE_SELF_PLACEHOLDER;
+            }
             if (ctx->cur_self_type == TYPE_ERROR) {
                 diag_error(ctx->diags, "E0302", ty->span,
                            "'Self' can only be used inside an impl block");
@@ -1366,6 +1622,14 @@ static TypeId resolve_ast_type(SemaCtx *ctx, const AstType *ty) {
             diag_error(ctx->diags, "E0302", ty->as.dyn.trait_span,
                        "unknown trait '%s'",
                        interner_cstr(ctx->interner, ty->as.dyn.trait_name));
+            return TYPE_ERROR;
+        }
+        if (!tr->is_object_safe) {
+            diag_error(ctx->diags, "E0304", ty->as.dyn.trait_span,
+                       "trait '%s' is not object-safe (cannot be used as "
+                       "'dyn %s')",
+                       interner_cstr(ctx->interner, tr->name),
+                       interner_cstr(ctx->interner, tr->name));
             return TYPE_ERROR;
         }
         return intern_dyn_type(ctx->mod, tr->id);
@@ -1754,6 +2018,26 @@ static SemaFn *lookup_named_method(SemaCtx *ctx, SymId type_name,
         return NULL;
     }
     return lookup_fn(ctx, msym);
+}
+
+static SemaFn *lookup_method_for_type(SemaCtx *ctx, TypeId target_type,
+                                      SymId method_name) {
+    if (target_type == TYPE_ERROR || method_name == SYM_INVALID) {
+        return NULL;
+    }
+    SemaFn *trait_match = NULL;
+    for (size_t i = 0; i < ctx->mod->fn_count; i++) {
+        SemaFn *fn = &ctx->mod->fns[i];
+        if (fn->self_type == target_type && fn->method_name == method_name) {
+            if (!fn->is_trait_method) {
+                return fn;
+            }
+            if (trait_match == NULL) {
+                trait_match = fn;
+            }
+        }
+    }
+    return trait_match;
 }
 
 static SemaFn *lookup_struct_method(SemaCtx *ctx, const SemaStruct *s,
@@ -2200,34 +2484,28 @@ static TypeId check_call(SemaCtx *ctx, const AstExpr *expr, TypeId expected) {
             }
         }
 
-        /* Struct or enum instance method call: `obj.method(args...)` */
+        /* Instance method call on any type with an inherent or trait `impl`:
+         * first match exact receiver type `base_ty` (e.g. `s.byte_len()` on
+         * `impl Len for &str`, `x.hash()` on `impl Hash for i32`, `o.unwrap()`
+         * on `impl Option<i32>`), then fall back to auto-deref `bt->ref_inner`
+         * (e.g. `(&x).hash()`, `(&s).byte_len()`, `r.method()`). */
+        TypeId owner_ty = base_ty;
+        SemaFn *fn = lookup_method_for_type(ctx, base_ty, mname);
+        if (fn == NULL && bt->kind == TY_REF) {
+            fn = lookup_method_for_type(ctx, bt->ref_inner, mname);
+            if (fn != NULL) {
+                owner_ty = bt->ref_inner;
+            }
+        }
+
         const Type *st_ty = bt;
         if (bt->kind == TY_REF) {
             st_ty = sema_get_type(ctx->mod, bt->ref_inner);
         }
-        if (st_ty == NULL ||
-            (st_ty->kind != TY_STRUCT && st_ty->kind != TY_ENUM)) {
-            char tbuf[64];
-            sema_type_name(ctx->mod, base_ty, tbuf, sizeof(tbuf));
-            diag_error(ctx->diags, "E0308", callee->as.field.field_span,
-                       "no method '%s' found for type '%s'",
-                       interner_cstr(ctx->interner, mname), tbuf);
-            expr_map_put(ctx->mod, expr, TYPE_ERROR, 0, 0);
-            return TYPE_ERROR;
-        }
-        SymId owner_type_name = SYM_INVALID;
-        const char *owner_kind_str = "struct";
         const SemaStruct *owner_struct = NULL;
-        if (st_ty->kind == TY_STRUCT) {
+        if (st_ty != NULL && st_ty->kind == TY_STRUCT) {
             owner_struct = sema_get_struct(ctx->mod, st_ty->def_id);
-            owner_type_name = owner_struct != NULL ? owner_struct->name
-                                                   : SYM_INVALID;
-        } else {
-            const SemaEnum *e = sema_get_enum(ctx->mod, st_ty->def_id);
-            owner_type_name = e != NULL ? e->name : SYM_INVALID;
-            owner_kind_str = "enum";
         }
-        SemaFn *fn = lookup_named_method(ctx, owner_type_name, mname);
         if (fn == NULL && owner_struct != NULL) {
             /* Fall back to calling a function-pointer struct field: `s.cb(args...)` */
             for (size_t fi = 0; fi < owner_struct->field_count; fi++) {
@@ -2243,10 +2521,29 @@ static TypeId check_call(SemaCtx *ctx, const AstExpr *expr, TypeId expected) {
             }
         }
         if (fn == NULL || fn->param_count == 0) {
-            diag_error(ctx->diags, "E0308", callee->as.field.field_span,
-                       "%s '%s' has no method '%s'", owner_kind_str,
-                       interner_cstr(ctx->interner, owner_type_name),
-                       interner_cstr(ctx->interner, mname));
+            if (st_ty != NULL &&
+                (st_ty->kind == TY_STRUCT || st_ty->kind == TY_ENUM)) {
+                SymId owner_type_name = SYM_INVALID;
+                const char *owner_kind_str = "struct";
+                if (st_ty->kind == TY_STRUCT) {
+                    owner_type_name =
+                        owner_struct != NULL ? owner_struct->name : SYM_INVALID;
+                } else {
+                    const SemaEnum *e = sema_get_enum(ctx->mod, st_ty->def_id);
+                    owner_type_name = e != NULL ? e->name : SYM_INVALID;
+                    owner_kind_str = "enum";
+                }
+                diag_error(ctx->diags, "E0308", callee->as.field.field_span,
+                           "%s '%s' has no method '%s'", owner_kind_str,
+                           interner_cstr(ctx->interner, owner_type_name),
+                           interner_cstr(ctx->interner, mname));
+            } else {
+                char tbuf[64];
+                sema_type_name(ctx->mod, base_ty, tbuf, sizeof(tbuf));
+                diag_error(ctx->diags, "E0308", callee->as.field.field_span,
+                           "no method '%s' found for type '%s'",
+                           interner_cstr(ctx->interner, mname), tbuf);
+            }
             expr_map_put(ctx->mod, expr, TYPE_ERROR, 0, 0);
             return TYPE_ERROR;
         }
@@ -2255,10 +2552,11 @@ static TypeId check_call(SemaCtx *ctx, const AstExpr *expr, TypeId expected) {
          * 2=&mut base, 3=&(*base)) */
         if (!fn->is_pub && !fn->is_trait_method &&
             ctx->cur_mod_id != fn->owner_mod_id) {
+            char tbuf[64];
+            sema_type_name(ctx->mod, owner_ty, tbuf, sizeof(tbuf));
             diag_error(ctx->diags, "E0311", callee->as.field.field_span,
-                       "method '%s' of %s '%s' is private",
-                       interner_cstr(ctx->interner, mname), owner_kind_str,
-                       interner_cstr(ctx->interner, owner_type_name));
+                       "method '%s' of type '%s' is private",
+                       interner_cstr(ctx->interner, mname), tbuf);
         }
         if (fn->is_unsafe && ctx->unsafe_depth == 0) {
             diag_error(ctx->diags, "E0304", expr->span,
@@ -2271,8 +2569,7 @@ static TypeId check_call(SemaCtx *ctx, const AstExpr *expr, TypeId expected) {
         uint32_t self_mode = 0;
         if (base_ty == self_param_ty) {
             self_mode = 0;
-        } else if ((bt->kind == TY_STRUCT || bt->kind == TY_ENUM) &&
-                   spt != NULL && spt->kind == TY_REF &&
+        } else if (spt != NULL && spt->kind == TY_REF &&
                    spt->ref_inner == base_ty) {
             if (spt->ref_is_mut) {
                 if (!expr_is_mutable_place(ctx, base)) {
@@ -3421,8 +3718,20 @@ static TypeId check_expr_inner(SemaCtx *ctx, const AstExpr *expr,
     return TYPE_ERROR;
 }
 
+#define SEMA_MAX_DEPTH 512u
+
 static TypeId check_expr(SemaCtx *ctx, const AstExpr *expr, TypeId expected) {
+    if (expr == NULL) {
+        return TYPE_ERROR;
+    }
+    if (ctx->walk_depth >= SEMA_MAX_DEPTH) {
+        diag_error(ctx->diags, "E0304", expr->span,
+                   "maximum expression nesting depth exceeded");
+        return TYPE_ERROR;
+    }
+    ctx->walk_depth++;
     TypeId ty = check_expr_inner(ctx, expr, expected);
+    ctx->walk_depth--;
     if (ty == TYPE_ERROR || expected == TYPE_ERROR || ty == expected) {
         return ty;
     }
@@ -4486,11 +4795,14 @@ SemaModule *sema_check_module(const AstModule *mod, Arena *arena,
     }
 
     /* Pass 1a-traits: resolve trait method receiver/param/return signatures */
+    ctx.in_trait_def = true;
     for (size_t i = 0; i < sm->trait_count; i++) {
         SemaTrait *tr = &sm->traits[i];
+        tr->is_object_safe = true;
         for (size_t m = 0; m < tr->method_count; m++) {
             SemaTraitMethod *tm = &tr->methods[m];
             const AstItem *mast = tm->ast;
+            bool method_obj_safe = false;
             if (mast->param_count > 0) {
                 tm->param_types =
                     ARENA_NEW_ARRAY(arena, TypeId, mast->param_count);
@@ -4502,6 +4814,7 @@ SemaModule *sema_check_module(const AstModule *mod, Arena *arena,
                     tm->has_self_ref = true;
                     tm->self_is_mut = p0->as.ref.is_mut;
                     tm->param_types[0] = TYPE_ERROR;
+                    method_obj_safe = true;
                 } else {
                     tm->has_self_ref = false;
                     tm->param_types[0] = resolve_ast_type(&ctx, p0);
@@ -4509,11 +4822,23 @@ SemaModule *sema_check_module(const AstModule *mod, Arena *arena,
                 for (size_t p = 1; p < mast->param_count; p++) {
                     tm->param_types[p] =
                         resolve_ast_type(&ctx, mast->params[p].type);
+                    if (type_contains_self_placeholder(sm, tm->param_types[p],
+                                                       0)) {
+                        method_obj_safe = false;
+                    }
                 }
             }
             tm->ret_type = resolve_ast_type(&ctx, mast->ret_type);
+            if (type_contains_self_placeholder(sm, tm->ret_type, 0)) {
+                method_obj_safe = false;
+            }
+            tm->is_object_safe = method_obj_safe;
+            if (!method_obj_safe) {
+                tr->is_object_safe = false;
+            }
         }
     }
+    ctx.in_trait_def = false;
 
     /* Pass 1a-consts: register and type-check top-level `const` and `static` items. */
     for (size_t i = 0; i < mod->item_count; i++) {
@@ -4559,13 +4884,36 @@ SemaModule *sema_check_module(const AstModule *mod, Arena *arena,
             }
             SemaStruct *target_struct = NULL;
             SemaEnum *target_enum = NULL;
-            TypeId target_type = lookup_impl_target_type(
-                &ctx, item->name, &target_struct, &target_enum);
-            if (target_type == TYPE_ERROR ||
-                (tr == NULL && target_struct == NULL && target_enum == NULL)) {
-                diag_error(diags, "E0302", item->name_span,
-                           "impl target '%s' is not a declared struct or enum",
-                           interner_cstr(interner, item->name));
+            TypeId target_type = TYPE_ERROR;
+            if (item->target_type != NULL) {
+                ctx.cur_lifetimes = item->lifetime_params;
+                ctx.cur_lifetime_count = item->lifetime_param_count;
+                target_type = resolve_ast_type(&ctx, item->target_type);
+                ctx.cur_lifetimes = NULL;
+                ctx.cur_lifetime_count = 0;
+                const Type *tt = sema_get_type(sm, target_type);
+                if (tt != NULL && tt->kind == TY_STRUCT) {
+                    target_struct = &sm->structs[tt->def_id];
+                } else if (tt != NULL && tt->kind == TY_ENUM) {
+                    target_enum = &sm->enums[tt->def_id];
+                }
+            } else {
+                target_type = lookup_impl_target_type(
+                    &ctx, item->name, &target_struct, &target_enum);
+            }
+            const Type *resolved_tt = sema_get_type(sm, target_type);
+            if (target_type == TYPE_ERROR || resolved_tt == NULL ||
+                resolved_tt->kind == TY_DYN ||
+                (tr == NULL && target_struct == NULL && target_enum == NULL &&
+                 resolved_tt->kind != TY_OPTION &&
+                 resolved_tt->kind != TY_RESULT &&
+                 resolved_tt->kind != TY_REF)) {
+                if (item->target_type == NULL) {
+                    diag_error(
+                        diags, "E0302", item->name_span,
+                        "impl target '%s' is not a declared struct or enum",
+                        interner_cstr(interner, item->name));
+                }
                 continue;
             }
 
@@ -4573,10 +4921,11 @@ SemaModule *sema_check_module(const AstModule *mod, Arena *arena,
             bool *seen_trait_methods = NULL;
             if (tr != NULL) {
                 if (sema_find_trait_impl(sm, tr->id, target_type) != NULL) {
+                    char tbuf[64];
+                    sema_type_name(sm, target_type, tbuf, sizeof(tbuf));
                     diag_error(diags, "E0301", item->span,
                                "duplicate implementation of trait '%s' for '%s'",
-                               interner_cstr(interner, tr->name),
-                               interner_cstr(interner, item->name));
+                               interner_cstr(interner, tr->name), tbuf);
                     continue;
                 }
                 timpl = &sm->trait_impls[sm->trait_impl_count++];
@@ -4595,14 +4944,14 @@ SemaModule *sema_check_module(const AstModule *mod, Arena *arena,
             ctx.cur_outer_lifetimes = item->lifetime_params;
             ctx.cur_outer_lifetime_count = item->lifetime_param_count;
             const char *target_cname = NULL;
-            char target_tbuf[64];
+            char target_tbuf[128];
             if (target_struct != NULL) {
                 target_cname = interner_cstr(interner, target_struct->name);
             } else if (target_enum != NULL) {
                 target_cname = interner_cstr(interner, target_enum->name);
             } else {
-                target_cname =
-                    sema_type_name(sm, target_type, target_tbuf, sizeof(target_tbuf));
+                target_cname = sema_type_mangle(sm, target_type, target_tbuf,
+                                                sizeof(target_tbuf));
             }
             for (size_t m = 0; m < item->method_count; m++) {
                 const AstItem *method = item->methods[m];
@@ -4621,10 +4970,11 @@ SemaModule *sema_check_module(const AstModule *mod, Arena *arena,
                         msym = interner_intern_cstr(interner, mangled);
                     }
                     if (lookup_fn(&ctx, msym) != NULL) {
+                        char tbuf[64];
+                        sema_type_name(sm, target_type, tbuf, sizeof(tbuf));
                         diag_error(diags, "E0301", method->name_span,
                                    "duplicate method '%s' on type '%s'",
-                                   interner_cstr(interner, method->name),
-                                   interner_cstr(interner, item->name));
+                                   interner_cstr(interner, method->name), tbuf);
                         continue;
                     }
                 }
@@ -4636,6 +4986,7 @@ SemaModule *sema_check_module(const AstModule *mod, Arena *arena,
                 fn->id = (uint32_t)sm->fn_count;
                 fn->ast = method;
                 fn->name = msym;
+                fn->method_name = method->name;
                 fn->is_extern = false;
                 fn->is_unsafe = method->is_unsafe;
                 fn->is_pub = method->is_pub;
@@ -5108,6 +5459,7 @@ static bool type_needs_drop_rec(const SemaModule *sema, TypeId id, int depth) {
                type_needs_drop_rec(sema, t->array_elem, depth + 1);
     case TY_SLICE:
     case TY_DYN:
+    case TY_SELF_PARAM:
         return false;
     }
     return false;
@@ -5143,6 +5495,7 @@ static bool type_is_copy_rec(const SemaModule *sema, TypeId id, int depth) {
     case TY_F64:
     case TY_PTR:
     case TY_FN_PTR:
+    case TY_SELF_PARAM:
         return true;
     case TY_REF:
         /* Shared `&T` is Copy; mutable `&mut T` is move-only to prevent aliasing. */

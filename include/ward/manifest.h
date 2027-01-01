@@ -60,6 +60,9 @@ ScrollManifest *scroll_manifest_parse(FileId fid, const SourceMap *sm,
 ScrollManifest *scroll_manifest_load(const char *dir, SourceMap *sm,
                                      Arena *arena, DiagBag *diags);
 
+bool scroll_name_is_valid(const char *name);
+bool scroll_member_path_is_valid(const char *path);
+
 bool scroll_manifest_has_feature(const ScrollManifest *m, const char *name);
 
 /* Collect enabled feature names into an arena-allocated array for ComptimeConfig. */
