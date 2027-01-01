@@ -1052,6 +1052,86 @@ TEST(test_parse_generic_comptime_impl_blocks) {
     }
 }
 
+TEST(test_parse_comptime_multi_trait_bounds) {
+    /* Valid: multi-trait bounds on fn, -> type fn, qualified traits, and impl(comptime ...) */
+    {
+        const char *src =
+            "fn Pair(comptime K: Hash + Eq) -> type {\n"
+            "    return struct { key: K };\n"
+            "}\n"
+            "fn check(comptime K: core::hash::Hash + core::cmp::Eq + Copy, x: &K) -> bool {\n"
+            "    return true;\n"
+            "}\n"
+            "impl(comptime K: Hash + Eq) Hash for Option<K> {\n"
+            "    fn hash(self: &Self) -> u64 { return 0; }\n"
+            "}\n";
+        ParseFixture fx;
+        fixture_init(&fx, src);
+        AstModule *mod = parser_parse_module(&fx.parser);
+        ASSERT_NOT_NULL(mod);
+        ASSERT_FALSE(diag_has_errors(&fx.diags));
+        ASSERT_EQ_SIZE(mod->item_count, 3);
+
+        ASSERT_EQ_SIZE(mod->items[0]->param_count, 1);
+        ASSERT_EQ_SIZE(mod->items[0]->params[0].extra_bound_count, 1);
+
+        ASSERT_EQ_SIZE(mod->items[1]->param_count, 2);
+        ASSERT_EQ_SIZE(mod->items[1]->params[0].extra_bound_count, 2);
+
+        ASSERT_EQ_SIZE(mod->items[2]->param_count, 1);
+        ASSERT_EQ_SIZE(mod->items[2]->params[0].extra_bound_count, 1);
+
+        char buf[1024];
+        size_t len = ast_dump_module(mod, &fx.interner, buf, sizeof(buf));
+        ASSERT_TRUE(len > 0);
+        ASSERT_STR_CONTAINS(buf, "(comptime K (+ Hash Eq))");
+        ASSERT_STR_CONTAINS(buf, "(comptime K (+ core::hash::Hash core::cmp::Eq Copy))");
+        fixture_free(&fx);
+    }
+
+    /* Negative: runtime param cannot use `+` trait bounds */
+    {
+        const char *src = "fn bad(x: Hash + Eq) -> bool { return true; }\n";
+        ParseFixture fx;
+        fixture_init(&fx, src);
+        (void)parser_parse_module(&fx.parser);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0201");
+        fixture_free(&fx);
+    }
+
+    /* Negative: trailing `+` without second trait */
+    {
+        const char *src = "fn bad(comptime K: Hash +) -> bool { return true; }\n";
+        ParseFixture fx;
+        fixture_init(&fx, src);
+        (void)parser_parse_module(&fx.parser);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0202");
+        fixture_free(&fx);
+    }
+
+    /* Negative: non-trait type before or after `+` */
+    {
+        const char *src = "fn bad(comptime K: &i32 + Eq) -> bool { return true; }\n";
+        ParseFixture fx;
+        fixture_init(&fx, src);
+        (void)parser_parse_module(&fx.parser);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0201");
+        fixture_free(&fx);
+    }
+    {
+        const char *src = "fn bad(comptime K: Hash + &i32) -> bool { return true; }\n";
+        ParseFixture fx;
+        fixture_init(&fx, src);
+        (void)parser_parse_module(&fx.parser);
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0201");
+        fixture_free(&fx);
+    }
+}
+
 int main(void) {
     RUN_TEST(test_parse_pratt_precedence_and_associativity);
     RUN_TEST(test_parse_extern_c_and_pointer_types);
@@ -1081,5 +1161,6 @@ int main(void) {
     RUN_TEST(test_parse_type_aliases_and_use_as_renaming);
     RUN_TEST(test_parse_ward04_nesting_depth_limits);
     RUN_TEST(test_parse_generic_comptime_impl_blocks);
+    RUN_TEST(test_parse_comptime_multi_trait_bounds);
     return TEST_REPORT("parser");
 }

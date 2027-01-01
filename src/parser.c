@@ -2739,6 +2739,60 @@ static bool parse_lifetime_params(Parser *p, SymId **out_syms,
     return true;
 }
 
+static bool ast_type_is_plain_trait_path(const AstType *ty) {
+    return ty != NULL && ty->kind == AST_TYPE_NAMED &&
+           ty->as.named.type_arg_count == 0 &&
+           ty->as.named.lifetime_arg_count == 0;
+}
+
+static bool parse_comptime_extra_bounds(Parser *p, AstType *first_ty,
+                                        AstType ***out_bounds,
+                                        size_t *out_count, Span *io_end_span) {
+    *out_bounds = NULL;
+    *out_count = 0;
+    if (!check(p, TOK_PLUS)) {
+        return true;
+    }
+    if (!ast_type_is_plain_trait_path(first_ty)) {
+        diag_error(p->diags, "E0201", first_ty->span,
+                   "expected trait name before '+' in comptime bound");
+        return false;
+    }
+
+    AstType **bounds = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+    while (match(p, TOK_PLUS)) {
+        AstType *bty = parse_type(p);
+        if (bty == NULL) {
+            return false;
+        }
+        if (!ast_type_is_plain_trait_path(bty)) {
+            diag_error(p->diags, "E0201", bty->span,
+                       "expected trait name after '+' in comptime bound");
+            return false;
+        }
+        if (count == cap) {
+            size_t ncap = cap == 0 ? 4 : cap * 2;
+            AstType **next = ARENA_NEW_ARRAY(p->arena, AstType *, ncap);
+            if (next == NULL) {
+                return false;
+            }
+            if (count > 0) {
+                memcpy(next, bounds, count * sizeof(AstType *));
+            }
+            bounds = next;
+            cap = ncap;
+        }
+        bounds[count++] = bty;
+        *io_end_span = bty->span;
+    }
+
+    *out_bounds = bounds;
+    *out_count = count;
+    return true;
+}
+
 static bool parse_param_list(Parser *p, AstParam **out_params,
                              size_t *out_count) {
     *out_params = NULL;
@@ -2762,6 +2816,8 @@ static bool parse_param_list(Parser *p, AstParam **out_params,
             SymId pname = SYM_INVALID;
             Span pname_span = p->cur.span;
             AstType *ptype = NULL;
+            AstType **extra_bounds = NULL;
+            size_t extra_bound_count = 0;
             Span full_span = param_start;
 
             /* Support `&self`, `&mut self`, `&'a self`, `&'a mut self` shorthand */
@@ -2812,7 +2868,15 @@ static bool parse_param_list(Parser *p, AstParam **out_params,
                 if (ptype == NULL) {
                     return false;
                 }
-                full_span = span_merge(pname_span, ptype->span);
+                Span end_span = ptype->span;
+                if (is_comptime) {
+                    if (!parse_comptime_extra_bounds(p, ptype, &extra_bounds,
+                                                     &extra_bound_count,
+                                                     &end_span)) {
+                        return false;
+                    }
+                }
+                full_span = span_merge(pname_span, end_span);
             }
 
             if (count == cap) {
@@ -2831,6 +2895,8 @@ static bool parse_param_list(Parser *p, AstParam **out_params,
             params[count].name = pname;
             params[count].name_span = pname_span;
             params[count].type = ptype;
+            params[count].extra_bounds = extra_bounds;
+            params[count].extra_bound_count = extra_bound_count;
             params[count].span = is_comptime ? span_merge(param_start, full_span)
                                              : full_span;
             count++;
@@ -3255,6 +3321,14 @@ static AstItem *parse_impl_item(Parser *p) {
                 if (ptype == NULL) {
                     return NULL;
                 }
+                AstType **extra_bounds = NULL;
+                size_t extra_bound_count = 0;
+                Span end_span = ptype->span;
+                if (!parse_comptime_extra_bounds(p, ptype, &extra_bounds,
+                                                 &extra_bound_count,
+                                                 &end_span)) {
+                    return NULL;
+                }
                 if (impl_param_count == impl_param_cap) {
                     size_t ncap =
                         impl_param_cap == 0 ? 4 : impl_param_cap * 2;
@@ -3274,8 +3348,11 @@ static AstItem *parse_impl_item(Parser *p) {
                 impl_params[impl_param_count].name = pname;
                 impl_params[impl_param_count].name_span = pname_span;
                 impl_params[impl_param_count].type = ptype;
+                impl_params[impl_param_count].extra_bounds = extra_bounds;
+                impl_params[impl_param_count].extra_bound_count =
+                    extra_bound_count;
                 impl_params[impl_param_count].span =
-                    span_merge(pstart, ptype->span);
+                    span_merge(pstart, end_span);
                 impl_param_count++;
                 if (!match(p, TOK_COMMA)) {
                     break;

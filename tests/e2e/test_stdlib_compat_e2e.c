@@ -581,6 +581,142 @@ TEST(test_e2e_generic_impl_cross_module_visibility) {
     (void)ward_plat_rm_rf(dir);
 }
 
+/* 8. Multi-trait bounds (`comptime K: Hash + Eq`), matching ward-std
+ * `tests/repro/comptime_multi_trait_bound.wd`, plus cross-module qualified
+ * multi-trait bounds and private trait rejection (`E0311`). */
+TEST(test_e2e_comptime_multi_trait_bounds_and_cross_module) {
+    /* Exact reproducer from ward-std tests/repro/comptime_multi_trait_bound.wd */
+    {
+        char out[512];
+        char err[2048];
+        const char *src =
+            "extern \"C\" fn puts(s: *const u8) -> i32;\n"
+            "trait Hash {\n"
+            "    fn hash(self: &Self) -> u64;\n"
+            "}\n"
+            "trait Eq {\n"
+            "    fn eq(self: &Self, other: &Self) -> bool;\n"
+            "}\n"
+            "impl Hash for i32 {\n"
+            "    fn hash(self: &Self) -> u64 {\n"
+            "        return *self as u64;\n"
+            "    }\n"
+            "}\n"
+            "impl Eq for i32 {\n"
+            "    fn eq(self: &Self, other: &Self) -> bool {\n"
+            "        return *self == *other;\n"
+            "    }\n"
+            "}\n"
+            "fn Pair(comptime K: Hash + Eq) -> type {\n"
+            "    return struct {\n"
+            "        key: K,\n"
+            "        pub fn matches(self: &Self, other: &K) -> bool {\n"
+            "            return self.key.hash() == other.hash() && self.key.eq(other);\n"
+            "        }\n"
+            "    };\n"
+            "}\n"
+            "type IntPair = Pair(i32);\n"
+            "fn main() -> i32 {\n"
+            "    let p: IntPair = IntPair { key: 42 };\n"
+            "    let q: i32 = 42;\n"
+            "    if !p.matches(&q) {\n"
+            "        return 1;\n"
+            "    }\n"
+            "    unsafe {\n"
+            "        puts(\"multi-trait ok\");\n"
+            "    }\n"
+            "    return 0;\n"
+            "}\n";
+        int rc = run_wd_src(src, false, out, sizeof(out), err, sizeof(err));
+        if (rc != 0) {
+            fprintf(stderr, "multi-trait bound repro failed (rc=%d):\n%s\n", rc,
+                    err);
+        }
+        ASSERT_EQ_INT(rc, 0);
+        ASSERT_STREQ(out, "multi-trait ok\n");
+        ASSERT_STREQ(err, "");
+    }
+
+    /* Cross-module qualified multi-trait bounds + private trait E0311 */
+    {
+        char dir_tmpl[] = "/tmp/ward_mbound_XXXXXX";
+        char *dir = mkdtemp(dir_tmpl);
+        ASSERT_NOT_NULL(dir);
+
+        char traits_path[256];
+        char main_path[256];
+        (void)snprintf(traits_path, sizeof(traits_path), "%s/traits.wd", dir);
+        (void)snprintf(main_path, sizeof(main_path), "%s/main.wd", dir);
+
+        const char *traits_src =
+            "pub trait Hash { fn hash(self: &Self) -> u64; }\n"
+            "pub trait Eq { fn eq(self: &Self, other: &Self) -> bool; }\n"
+            "trait Secret { fn secret(self: &Self) -> i32; }\n"
+            "impl Hash for i32 { fn hash(self: &Self) -> u64 { return *self as u64; } }\n"
+            "impl Eq for i32 { fn eq(self: &Self, other: &Self) -> bool { return *self == *other; } }\n"
+            "impl Secret for i32 { fn secret(self: &Self) -> i32 { return *self; } }\n";
+
+        FILE *tf = fopen(traits_path, "wb");
+        ASSERT_NOT_NULL(tf);
+        (void)fwrite(traits_src, 1, strlen(traits_src), tf);
+        fclose(tf);
+
+        /* Valid qualified multi-trait bound */
+        {
+            const char *main_src =
+                "mod traits;\n"
+                "fn check(comptime K: traits::Hash + traits::Eq, a: &K, b: &K) -> bool {\n"
+                "    return a.hash() == b.hash() && a.eq(b);\n"
+                "}\n"
+                "fn main() -> i32 {\n"
+                "    let x: i32 = 7;\n"
+                "    let y: i32 = 7;\n"
+                "    if check(i32, &x, &y) { return 42; }\n"
+                "    return 1;\n"
+                "}\n";
+            FILE *mf = fopen(main_path, "wb");
+            ASSERT_NOT_NULL(mf);
+            (void)fwrite(main_src, 1, strlen(main_src), mf);
+            fclose(mf);
+
+            char out[512];
+            char err[2048];
+            const char *ward = get_ward_bin();
+            const char *argv[] = {ward, "run", main_path, NULL};
+            int rc = run_ward(argv, out, sizeof(out), err, sizeof(err));
+            ASSERT_EQ_INT(rc, 42);
+            ASSERT_STREQ(err, "");
+        }
+
+        /* Private second trait bound must fail with E0311 */
+        {
+            const char *bad_src =
+                "mod traits;\n"
+                "fn check(comptime K: traits::Hash + traits::Secret, a: &K) -> u64 {\n"
+                "    return a.hash();\n"
+                "}\n"
+                "fn main() -> i32 {\n"
+                "    let x: i32 = 7;\n"
+                "    return check(i32, &x) as i32;\n"
+                "}\n";
+            FILE *mf = fopen(main_path, "wb");
+            ASSERT_NOT_NULL(mf);
+            (void)fwrite(bad_src, 1, strlen(bad_src), mf);
+            fclose(mf);
+
+            char out[512];
+            char err[2048];
+            const char *ward = get_ward_bin();
+            const char *argv[] = {ward, "check", main_path, NULL};
+            int rc = run_ward(argv, out, sizeof(out), err, sizeof(err));
+            ASSERT_NE(rc, 0);
+            ASSERT_STR_CONTAINS(err, "E0311");
+        }
+
+        (void)ward_plat_rm_rf(dir);
+    }
+}
+
 int main(void) {
     RUN_TEST(test_e2e_trait_non_receiver_self_and_object_safety);
     RUN_TEST(test_e2e_primitive_trait_method_calls);
@@ -589,5 +725,6 @@ int main(void) {
     RUN_TEST(test_e2e_impl_on_concrete_option_and_result);
     RUN_TEST(test_e2e_generic_impl_option_result_and_lifetimes);
     RUN_TEST(test_e2e_generic_impl_cross_module_visibility);
+    RUN_TEST(test_e2e_comptime_multi_trait_bounds_and_cross_module);
     return TEST_REPORT("stdlib_compat_e2e");
 }

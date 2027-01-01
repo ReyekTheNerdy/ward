@@ -379,6 +379,8 @@ struct AstParam {
     SymId name;
     Span name_span;
     AstType *type;
+    AstType **extra_bounds;   /* additional `+ Trait` bounds for comptime params */
+    size_t extra_bound_count;
     Span span;
 };
 

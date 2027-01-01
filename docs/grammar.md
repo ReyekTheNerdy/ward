@@ -98,7 +98,9 @@ TraitMethodSig     ::= "fn" IDENT LifetimeParams? "(" ParamList? ")" ( "->" Type
 
 ImplBlock          ::= "impl" LifetimeParams? ImplComptimeParams? LifetimeParams? ( QualIdent "for" )? Type "{" FnDecl* "}"
 ImplComptimeParams ::= "(" ComptimeParam ( "," ComptimeParam )* ","? ")"
-ComptimeParam      ::= "comptime" IDENT ":" Type
+ComptimeParam      ::= "comptime" IDENT ":" ComptimeParamType
+ComptimeParamType  ::= QualIdent ( "+" QualIdent )+
+                     | Type
 
 LifetimeParams     ::= "<" ( LIFETIME ( "," LIFETIME )* ","? )? ">"
 GenericArgList     ::= GenericArg ( "," GenericArg )* ","?
@@ -106,7 +108,8 @@ GenericArg         ::= LIFETIME | Type
 
 ParamList          ::= Param ( "," Param )* ","?
 Param              ::= "&" LIFETIME? "mut"? "self"
-                     | "comptime"? IDENT ":" Type
+                     | ComptimeParam
+                     | IDENT ":" Type
 
 Type               ::= "(" ")"
                      | "type"

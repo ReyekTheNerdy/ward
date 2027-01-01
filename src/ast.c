@@ -708,6 +708,20 @@ static void dump_stmt(AstWriter *w, const AstStmt *stmt, int depth) {
     }
 }
 
+static void dump_param_type(AstWriter *w, const AstParam *param) {
+    if (param->extra_bound_count > 0) {
+        aw_puts(w, "(+ ");
+        dump_type(w, param->type);
+        for (size_t b = 0; b < param->extra_bound_count; b++) {
+            aw_putc(w, ' ');
+            dump_type(w, param->extra_bounds[b]);
+        }
+        aw_putc(w, ')');
+    } else {
+        dump_type(w, param->type);
+    }
+}
+
 static void dump_params(AstWriter *w, const AstParam *params, size_t count) {
     aw_putc(w, '(');
     for (size_t i = 0; i < count; i++) {
@@ -720,7 +734,7 @@ static void dump_params(AstWriter *w, const AstParam *params, size_t count) {
         }
         aw_sym(w, params[i].name);
         aw_putc(w, ' ');
-        dump_type(w, params[i].type);
+        dump_param_type(w, &params[i]);
         aw_putc(w, ')');
     }
     aw_putc(w, ')');
@@ -825,7 +839,7 @@ static void dump_item(AstWriter *w, const AstItem *item, int depth) {
                 aw_puts(w, "(comptime ");
                 aw_sym(w, item->params[i].name);
                 aw_putc(w, ' ');
-                dump_type(w, item->params[i].type);
+                dump_param_type(w, &item->params[i]);
                 aw_puts(w, ") ");
             }
         }
@@ -1346,6 +1360,16 @@ AstItem *ast_clone_fn_item(Arena *arena, const AstItem *fn, SymId new_name,
                 out->params[idx] = fn->params[i];
                 if (strip_comptime_params) {
                     out->params[idx].is_comptime = false;
+                    out->params[idx].extra_bounds = NULL;
+                    out->params[idx].extra_bound_count = 0;
+                } else if (fn->params[i].extra_bound_count > 0) {
+                    size_t bn = fn->params[i].extra_bound_count;
+                    out->params[idx].extra_bounds =
+                        ARENA_NEW_ARRAY(arena, AstType *, bn);
+                    for (size_t b = 0; b < bn; b++) {
+                        out->params[idx].extra_bounds[b] =
+                            clone_type(arena, fn->params[i].extra_bounds[b]);
+                    }
                 }
                 out->params[idx].type = clone_type(arena, fn->params[i].type);
                 idx++;

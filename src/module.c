@@ -1184,6 +1184,9 @@ static void rw_fn_item(RewriteCtx *rc, AstItem *fn, bool rename_top) {
     size_t saved = rc->local_count;
     for (size_t p = 0; p < fn->param_count; p++) {
         rw_type(rc, fn->params[p].type);
+        for (size_t b = 0; b < fn->params[p].extra_bound_count; b++) {
+            rw_type(rc, fn->params[p].extra_bounds[b]);
+        }
         rw_push_local(rc, fn->params[p].name);
     }
     rw_type(rc, fn->ret_type);
@@ -1244,6 +1247,9 @@ static void rewrite_module_ast(ModLoader *ld, ModDef *m) {
             size_t saved_locals = rc.local_count;
             for (size_t p = 0; p < item->param_count; p++) {
                 rw_type(&rc, item->params[p].type);
+                for (size_t b = 0; b < item->params[p].extra_bound_count; b++) {
+                    rw_type(&rc, item->params[p].extra_bounds[b]);
+                }
                 rw_push_local(&rc, item->params[p].name);
             }
             if (item->target_type != NULL) {

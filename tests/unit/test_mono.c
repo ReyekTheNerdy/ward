@@ -1097,6 +1097,190 @@ TEST(test_mono_generic_impl_map_arrays_repeated_params_and_drops) {
     fixture_free(&fx);
 }
 
+TEST(test_mono_comptime_multi_trait_bounds) {
+    /* Positive: multi-trait bounds on `-> type` fn, regular generic fn,
+     * literal `()` arg coercion, and `impl(comptime T: Hash + Eq)` templates
+     * resolved during Pass 0 type alias expansion. */
+    {
+        MonoFixture fx;
+        fixture_run(
+            &fx,
+            "trait Hash { fn hash(self: &Self) -> u64; }\n"
+            "trait Eq { fn eq(self: &Self, other: &Self) -> bool; }\n"
+            "trait Keyed { fn score(self: &Self) -> i32; }\n"
+            "impl Hash for i32 {\n"
+            "    fn hash(self: &Self) -> u64 { return *self as u64; }\n"
+            "}\n"
+            "impl Eq for i32 {\n"
+            "    fn eq(self: &Self, other: &Self) -> bool { return *self == *other; }\n"
+            "}\n"
+            "impl Hash for () {\n"
+            "    fn hash(self: &Self) -> u64 { return 7; }\n"
+            "}\n"
+            "impl Eq for () {\n"
+            "    fn eq(self: &Self, other: &Self) -> bool { return true; }\n"
+            "}\n"
+            "impl(comptime T: Hash) Hash for Option<T> {\n"
+            "    fn hash(self: &Self) -> u64 {\n"
+            "        return match self {\n"
+            "            Some(v) => v.hash() + 1,\n"
+            "            None => 0,\n"
+            "        };\n"
+            "    }\n"
+            "}\n"
+            "impl(comptime T: Eq) Eq for Option<T> {\n"
+            "    fn eq(self: &Self, other: &Self) -> bool {\n"
+            "        return match self {\n"
+            "            Some(a) => match other {\n"
+            "                Some(b) => a.eq(b),\n"
+            "                None => false,\n"
+            "            },\n"
+            "            None => match other {\n"
+            "                Some(_) => false,\n"
+            "                None => true,\n"
+            "            },\n"
+            "        };\n"
+            "    }\n"
+            "}\n"
+            "impl(comptime T: Hash + Eq) Keyed for Option<T> {\n"
+            "    fn score(self: &Self) -> i32 {\n"
+            "        return (self.hash() as i32) + 10;\n"
+            "    }\n"
+            "}\n"
+            "fn Pair(comptime K: Hash + Eq) -> type {\n"
+            "    return struct {\n"
+            "        key: K,\n"
+            "        pub fn matches(self: &Self, other: &K) -> bool {\n"
+            "            return self.key.hash() == other.hash() && self.key.eq(other);\n"
+            "        }\n"
+            "    };\n"
+            "}\n"
+            "fn same_hash_eq(comptime K: Hash + Eq, a: &K, b: &K) -> bool {\n"
+            "    return a.hash() == b.hash() && a.eq(b);\n"
+            "}\n"
+            "type IntPair = Pair(i32);\n"
+            "type OptPair = Pair(Option<i32>);\n"
+            "fn main() -> i32 {\n"
+            "    let p: IntPair = IntPair { key: 20 };\n"
+            "    let q: i32 = 20;\n"
+            "    if !p.matches(&q) { return 1; }\n"
+            "    let o1: Option<i32> = Some(31);\n"
+            "    let o2: Option<i32> = Some(31);\n"
+            "    let op: OptPair = OptPair { key: o1 };\n"
+            "    if !op.matches(&o2) { return 2; }\n"
+            "    let u: () = ();\n"
+            "    if !same_hash_eq((), &u, &u) { return 3; }\n"
+            "    return o2.score();\n" /* (31 + 1) + 10 = 42 */
+            "}\n");
+
+        ASSERT_TRUE(fx.mono_ok);
+        ASSERT_TRUE(fx.sema_ok);
+        ASSERT_TRUE(fx.borrowck_ok);
+        ASSERT_FALSE(diag_has_errors(&fx.diags));
+        ASSERT_NOT_NULL(fx.mir);
+
+        char c_buf[32768];
+        ASSERT_EQ_INT(compile_and_exec_mir(fx.mir, c_buf, sizeof(c_buf)), 42);
+        fixture_free(&fx);
+    }
+
+    /* Negative: `-> type` fn rejects type missing second trait (`Eq`) */
+    {
+        MonoFixture fx;
+        fixture_run(
+            &fx,
+            "trait Hash { fn hash(self: &Self) -> u64; }\n"
+            "trait Eq { fn eq(self: &Self, other: &Self) -> bool; }\n"
+            "struct OnlyHash { x: i32 }\n"
+            "impl Hash for OnlyHash {\n"
+            "    fn hash(self: &Self) -> u64 { return self.x as u64; }\n"
+            "}\n"
+            "fn Pair(comptime K: Hash + Eq) -> type {\n"
+            "    return struct { key: K };\n"
+            "}\n"
+            "type Bad = Pair(OnlyHash);\n"
+            "fn main() -> i32 { return 0; }\n");
+
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0504");
+        ASSERT_STR_CONTAINS(fx.diags.items[0].message, "Eq");
+        fixture_free(&fx);
+    }
+
+    /* Negative: regular generic fn rejects type missing first trait (`Hash`) */
+    {
+        MonoFixture fx;
+        fixture_run(
+            &fx,
+            "trait Hash { fn hash(self: &Self) -> u64; }\n"
+            "trait Eq { fn eq(self: &Self, other: &Self) -> bool; }\n"
+            "struct OnlyEq { x: i32 }\n"
+            "impl Eq for OnlyEq {\n"
+            "    fn eq(self: &Self, other: &Self) -> bool { return self.x == other.x; }\n"
+            "}\n"
+            "fn check(comptime K: Hash + Eq, a: &K, b: &K) -> bool {\n"
+            "    return a.eq(b);\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "    let a: OnlyEq = OnlyEq { x: 1 };\n"
+            "    let b: OnlyEq = OnlyEq { x: 1 };\n"
+            "    if check(OnlyEq, &a, &b) { return 0; }\n"
+            "    return 1;\n"
+            "}\n");
+
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0504");
+        ASSERT_STR_CONTAINS(fx.diags.items[0].message, "Hash");
+        fixture_free(&fx);
+    }
+
+    /* Negative: unknown trait in multi-trait bound */
+    {
+        MonoFixture fx;
+        fixture_run(
+            &fx,
+            "trait Hash { fn hash(self: &Self) -> u64; }\n"
+            "impl Hash for i32 { fn hash(self: &Self) -> u64 { return 0; } }\n"
+            "fn check(comptime K: Hash + NoSuchTrait, a: &K) -> u64 {\n"
+            "    return a.hash();\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "    let x: i32 = 1;\n"
+            "    return check(i32, &x) as i32;\n"
+            "}\n");
+
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0504");
+        ASSERT_STR_CONTAINS(fx.diags.items[0].message, "NoSuchTrait");
+        fixture_free(&fx);
+    }
+
+    /* Negative: impl(comptime T: Hash + Eq) does not match Option<OnlyHash> */
+    {
+        MonoFixture fx;
+        fixture_run(
+            &fx,
+            "trait Hash { fn hash(self: &Self) -> u64; }\n"
+            "trait Eq { fn eq(self: &Self, other: &Self) -> bool; }\n"
+            "trait Keyed { fn score(self: &Self) -> i32; }\n"
+            "struct OnlyHash { x: i32 }\n"
+            "impl Hash for OnlyHash { fn hash(self: &Self) -> u64 { return 1; } }\n"
+            "impl(comptime T: Hash + Eq) Keyed for Option<T> {\n"
+            "    fn score(self: &Self) -> i32 { return 1; }\n"
+            "}\n"
+            "fn need_keyed(comptime T: Keyed, x: &T) -> i32 { return x.score(); }\n"
+            "fn main() -> i32 {\n"
+            "    let o: Option<OnlyHash> = None;\n"
+            "    return need_keyed(Option<OnlyHash>, &o);\n"
+            "}\n");
+
+        ASSERT_TRUE(diag_has_errors(&fx.diags));
+        ASSERT_STREQ(fx.diags.items[0].code, "E0504");
+        ASSERT_STR_CONTAINS(fx.diags.items[0].message, "Keyed");
+        fixture_free(&fx);
+    }
+}
+
 int main(void) {
     RUN_TEST(test_mono_generic_max_i32_and_u8);
     RUN_TEST(test_mono_comptime_value_param_nested_and_recursive);
@@ -1112,5 +1296,6 @@ int main(void) {
     RUN_TEST(test_mono_enum_generic_methods_and_bounded_comptime);
     RUN_TEST(test_mono_generic_impl_option_result_lazy_and_traits);
     RUN_TEST(test_mono_generic_impl_map_arrays_repeated_params_and_drops);
+    RUN_TEST(test_mono_comptime_multi_trait_bounds);
     return TEST_REPORT("mono");
 }

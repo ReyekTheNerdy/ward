@@ -950,6 +950,8 @@ static uint32_t ct_resolve_ast_type(CtCtx *ctx, const AstType *ty);
 static AstType *ct_type_to_ast(CtCtx *ctx, uint32_t tid, Span span);
 static AstType *expand_type(CtCtx *ctx, AstType *ty);
 static AstBlock *expand_block(CtCtx *ctx, AstBlock *block);
+static bool ct_validate_comptime_arg(CtCtx *ctx, const AstParam *param,
+                                     CtVal val, Span span);
 
 static void ct_type_format(const CtCtx *ctx, uint32_t tid, char *buf,
                            size_t buf_size, bool mangled) {
@@ -1967,12 +1969,22 @@ static CtVal ct_eval_type_intrinsic(CtCtx *ctx, uint32_t tid, SymId method,
     return ct_err();
 }
 
+static bool ct_param_is_trait_bounded(const CtCtx *ctx, const AstParam *param) {
+    if (param == NULL || param->type == NULL) {
+        return false;
+    }
+    if (param->extra_bound_count > 0) {
+        return true;
+    }
+    return param->type->kind == AST_TYPE_NAMED &&
+           ct_find_trait(ctx, param->type->as.named.name) != NULL;
+}
+
 static CtVal ct_coerce_comptime_arg(const CtCtx *ctx, const AstParam *param,
                                     CtVal val) {
     if (val.kind == CT_UNIT && param != NULL && param->type != NULL) {
         if (param->type->kind == AST_TYPE_TYPE ||
-            (param->type->kind == AST_TYPE_NAMED &&
-             ct_find_trait(ctx, param->type->as.named.name) != NULL)) {
+            ct_param_is_trait_bounded(ctx, param)) {
             return ct_type_val(CT_TYID_UNIT);
         }
     }
@@ -2016,6 +2028,14 @@ static CtVal ct_eval_fn_invocation(CtCtx *ctx, const AstItem *fn,
     arg_vals = norm_args;
 
     bool is_type_fn = (fn->ret_type != NULL && fn->ret_type->kind == AST_TYPE_TYPE);
+    for (size_t i = 0; i < arg_count; i++) {
+        if (is_type_fn || fn->params[i].is_comptime) {
+            if (!ct_validate_comptime_arg(ctx, &fn->params[i], arg_vals[i],
+                                          span)) {
+                return ct_err();
+            }
+        }
+    }
     if (is_type_fn) {
         /* Memoize `(fn_name, arg_vals)` -> canonical TypeId */
         for (size_t i = 0; i < ctx->memo_count; i++) {
@@ -3520,17 +3540,37 @@ static bool ct_validate_comptime_arg(CtCtx *ctx, const AstParam *param,
         }
         return true;
     }
-    if (param->type->kind == AST_TYPE_NAMED) {
-        SymId tname = param->type->as.named.name;
-        if (ct_find_trait(ctx, tname) != NULL) {
-            if (val.kind != CT_TYPE) {
-                diag_error(ctx->diags, "E0504", span,
-                           "expected type argument for trait-bounded comptime "
-                           "parameter '%s: %s'",
-                           interner_cstr(ctx->interner, param->name),
-                           interner_cstr(ctx->interner, tname));
+    if (ct_param_is_trait_bounded(ctx, param)) {
+        size_t bound_count = 1 + param->extra_bound_count;
+        for (size_t b = 0; b < bound_count; b++) {
+            const AstType *bty =
+                (b == 0) ? param->type : param->extra_bounds[b - 1];
+            if (bty == NULL || bty->kind != AST_TYPE_NAMED ||
+                ct_find_trait(ctx, bty->as.named.name) == NULL) {
+                const char *bname =
+                    (bty != NULL && bty->kind == AST_TYPE_NAMED)
+                        ? interner_cstr(ctx->interner, bty->as.named.name)
+                        : "<invalid>";
+                diag_error(ctx->diags, "E0504",
+                           bty != NULL ? bty->span : span,
+                           "unknown trait '%s' in comptime bound for '%s'",
+                           bname, interner_cstr(ctx->interner, param->name));
                 return false;
             }
+        }
+        if (val.kind != CT_TYPE) {
+            diag_error(ctx->diags, "E0504", span,
+                       "expected type argument for trait-bounded comptime "
+                       "parameter '%s: %s'",
+                       interner_cstr(ctx->interner, param->name),
+                       interner_cstr(ctx->interner,
+                                     param->type->as.named.name));
+            return false;
+        }
+        for (size_t b = 0; b < bound_count; b++) {
+            const AstType *bty =
+                (b == 0) ? param->type : param->extra_bounds[b - 1];
+            SymId tname = bty->as.named.name;
             if (!ct_type_implements_trait(ctx, val.as.type_id, tname)) {
                 char tbuf[128];
                 ct_type_format(ctx, val.as.type_id, tbuf, sizeof(tbuf), false);
@@ -3539,8 +3579,11 @@ static bool ct_validate_comptime_arg(CtCtx *ctx, const AstParam *param,
                            interner_cstr(ctx->interner, tname));
                 return false;
             }
-            return true;
         }
+        return true;
+    }
+    if (param->type->kind == AST_TYPE_NAMED) {
+        SymId tname = param->type->as.named.name;
         if (tname == ctx->sym_bool) {
             if (val.kind != CT_BOOL) {
                 diag_error(ctx->diags, "E0504", span,
@@ -4228,12 +4271,27 @@ static bool ct_comptime_arg_matches_param(CtCtx *ctx, const AstParam *param,
     if (param->type == NULL || param->type->kind == AST_TYPE_TYPE) {
         return val.kind == CT_TYPE;
     }
+    if (ct_param_is_trait_bounded(ctx, param)) {
+        if (val.kind != CT_TYPE) {
+            return false;
+        }
+        size_t bound_count = 1 + param->extra_bound_count;
+        for (size_t b = 0; b < bound_count; b++) {
+            const AstType *bty =
+                (b == 0) ? param->type : param->extra_bounds[b - 1];
+            if (bty == NULL || bty->kind != AST_TYPE_NAMED ||
+                ct_find_trait(ctx, bty->as.named.name) == NULL) {
+                return false;
+            }
+            if (!ct_type_implements_trait(ctx, val.as.type_id,
+                                          bty->as.named.name)) {
+                return false;
+            }
+        }
+        return true;
+    }
     if (param->type->kind == AST_TYPE_NAMED) {
         SymId tname = param->type->as.named.name;
-        if (ct_find_trait(ctx, tname) != NULL) {
-            return val.kind == CT_TYPE &&
-                   ct_type_implements_trait(ctx, val.as.type_id, tname);
-        }
         if (tname == ctx->sym_bool) {
             return val.kind == CT_BOOL;
         }
@@ -5650,6 +5708,16 @@ AstModule *comptime_eval_module_full(AstModule *ast, Arena *arena,
 
     ct_init_builtin_types(&ctx);
 
+    /* Pre-pass: register parameterized `impl(comptime ...)` templates before
+     * Pass 0 so trait-bound checks in type aliases (e.g.
+     * `type OptPair = Pair(Option<i32>);`) can resolve conditional impls. */
+    for (size_t i = 0; i < ast->item_count; i++) {
+        AstItem *item = ast->items[i];
+        if (impl_is_comptime_template(item)) {
+            ct_register_impl_template(&ctx, item);
+        }
+    }
+
     /* Pass 0: expand type-alias RHS types (e.g. `type IntPair = Pair(i32);`) */
     for (size_t i = 0; i < ast->item_count; i++) {
         AstItem *item = ast->items[i];
@@ -5701,8 +5769,7 @@ AstModule *comptime_eval_module_full(AstModule *ast, Arena *arena,
             continue;
         }
         if (impl_is_comptime_template(item)) {
-            ct_register_impl_template(&ctx, item);
-            continue;
+            continue; /* registered in pre-pass */
         }
         if (item->target_type != NULL) {
             AstType *expanded = expand_type(&ctx, item->target_type);
